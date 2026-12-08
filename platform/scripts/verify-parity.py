@@ -82,6 +82,38 @@ def sitemap_locs(body):
     return {html.unescape(m.strip()) for m in re.findall(r'<loc>\s*(.*?)\s*</loc>', text, re.S)}
 
 
+def parse_cache_control(value):
+    """Directive name (lowercase) -> value or None; quotes around a value are dropped."""
+    out = {}
+    for part in (value or '').split(','):
+        name, sep, arg = part.strip().partition('=')
+        if name:
+            out[name.strip().lower()] = arg.strip().strip('"') if sep else None
+    return out
+
+
+def _max_age(directives):
+    try:
+        return int(directives['max-age'])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def cache_failures(path, old_value, new_value):
+    """The new host may not cache longer in browsers than Pages does, nor mark anything immutable."""
+    old, new = parse_cache_control(old_value), parse_cache_control(new_value)
+    out = []
+    if 'immutable' in new:
+        out.append('%s: cache-control on the new host is immutable (%s)' % (path, new_value))
+    limit = _max_age(old)
+    if limit is not None:
+        got = _max_age(new)
+        if got is None or got > limit:
+            out.append('%s: cache-control max-age old=%s new=%s (old %s, new %s)'
+                       % (path, limit, 'missing' if got is None else got, old_value, new_value))
+    return out
+
+
 def hidden_segment(path):
     return any(seg.startswith(('.', '_')) for seg in path.split('/') if seg)
 
@@ -170,6 +202,8 @@ def compare(path, old, new, expect404, info=None):
         a, b = location_path(old.headers.get('location')), location_path(new.headers.get('location'))
         return [] if a == b else ['%s: location old=%s new=%s' % (path, a, b)]
     out = []
+    if old.status == 200:
+        out += cache_failures(path, old.headers.get('cache-control'), new.headers.get('cache-control'))
     a, b = old.headers.get('content-type'), new.headers.get('content-type')
     if norm_content_type(a) != norm_content_type(b):
         out.append('%s: content-type old=%s new=%s' % (path, a, b))

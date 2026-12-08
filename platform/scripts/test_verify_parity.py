@@ -159,6 +159,50 @@ class Compare(unittest.TestCase):
         self.assertIn('https://h/z/', info[0])
 
 
+class CacheControl(unittest.TestCase):
+    PAGES = 'max-age=600'
+
+    def test_deck_header_within_the_pages_lifetime_passes(self):
+        old = ok(b'x', cache_control=self.PAGES)
+        new = ok(b'x', cache_control='public, max-age=600, s-maxage=31536000')
+        self.assertEqual(vp.compare('/d/a.html', old, new, False), [])
+        self.assertEqual(vp.compare('/d/a.html', old, ok(b'x', cache_control='Public, MAX-AGE=300'), False), [])
+
+    def test_immutable_fails(self):
+        old = ok(b'x', cache_control=self.PAGES)
+        new = ok(b'x', cache_control='public, max-age=300, immutable')
+        f = vp.compare('/d/a.html', old, new, False)
+        self.assertEqual(len(f), 1)
+        self.assertIn('immutable', f[0])
+        # Even when Pages sends no max-age at all.
+        self.assertEqual(len(vp.compare('/d/a.html', ok(b'x'), ok(b'x', cache_control='Immutable'), False)), 1)
+
+    def test_longer_browser_max_age_fails(self):
+        old = ok(b'x', cache_control=self.PAGES)
+        new = ok(b'x', cache_control='public, max-age=31536000')
+        f = vp.compare('/d/a.html', old, new, False)
+        self.assertEqual(len(f), 1)
+        self.assertIn('max-age', f[0])
+        self.assertIn('31536000', f[0])
+
+    def test_missing_browser_max_age_fails(self):
+        old = ok(b'x', cache_control=self.PAGES)
+        for header in (None, 'public', 's-maxage=60'):
+            new = ok(b'x', **({} if header is None else {'cache_control': header}))
+            self.assertEqual(len(vp.compare('/d/a.html', old, new, False)), 1, header)
+
+    def test_only_compared_when_old_is_200(self):
+        old = R(301, {'location': '/d/', 'cache-control': self.PAGES}, b'')
+        new = R(301, {'location': '/d/', 'cache-control': 'max-age=31536000, immutable'}, b'')
+        self.assertEqual(vp.compare('/d', old, new, False), [])
+
+    def test_parse_cache_control(self):
+        self.assertEqual(vp.parse_cache_control('public, max-age=600, s-maxage=31536000'),
+                         {'public': None, 'max-age': '600', 's-maxage': '31536000'})
+        self.assertEqual(vp.parse_cache_control(' MAX-AGE="60" ,Immutable'), {'max-age': '60', 'immutable': None})
+        self.assertEqual(vp.parse_cache_control(None), {})
+
+
 class Classifications(unittest.TestCase):
     TRACKED = ['index.html', 'common/t.css', 'deck-a/index.html', 'deck-a/notes.md', 'deck-a/_p.md',
                'deck-a/img/p.png', 'deck-a/docs/index.html', 'deck-a/research.html', 'deck-a/research/r.md',

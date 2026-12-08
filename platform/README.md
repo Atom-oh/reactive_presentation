@@ -96,7 +96,7 @@ platform/cli/remarp --base-url <base> import .
 
 ## Parity check
 
-Compares the live GitHub Pages site with the platform host on the migrated set (status, `Content-Type`, `Location`, SHA-256 of the body; `sitemap.xml` by its `<loc>` set; every `../` link in migrated HTML):
+Compares the live GitHub Pages site with the platform host on the migrated set (status, `Content-Type`, `Location`, SHA-256 of the body; `sitemap.xml` by its `<loc>` set; every `../` link in migrated HTML). Where Pages answers 200 it also checks `Cache-Control`: the platform fails if it sends `immutable` or a browser `max-age` longer than Pages' (or none when Pages sends one):
 
 ```bash
 python3 -I platform/scripts/verify-parity.py --old https://presentation.atomai.click --new <base> --repo .

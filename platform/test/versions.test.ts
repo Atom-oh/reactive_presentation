@@ -322,7 +322,7 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
       CopySource: `${BUCKET}/blobs/${files[1].sha256}`,
       MetadataDirective: 'REPLACE',
       ContentType: 'text/css; charset=utf-8',
-      CacheControl: 'public, max-age=31536000, immutable',
+      CacheControl: 'public, max-age=600, s-maxage=31536000',
     });
     expect(byPath[`decks/deck-a/${vid}/index.html`].ContentType).toBe('text/html; charset=utf-8');
     expect(copies()).toHaveLength(3);

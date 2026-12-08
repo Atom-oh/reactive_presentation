@@ -30,7 +30,8 @@ import {
 
 const S3_CONCURRENCY = 32;
 const PRESIGN_SECONDS = 15 * 60;
-const IMMUTABLE = 'public, max-age=31536000, immutable';
+// Only the edge key carries the vid; browsers see the stable /<slug>/ URL, so they must revalidate.
+const DECK_OBJECT_CACHE = 'public, max-age=600, s-maxage=31536000';
 const SHORT_CACHE = 'public, max-age=300';
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 // v4 only: its leading 8 hex are random, which the vid relies on (v7 starts with a timestamp).
@@ -278,7 +279,7 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
   const manifestJson = JSON.stringify(manifest);
   await claimVid(slug, vid, manifestJson);
   // A losing commit leaves this prefix orphaned; it is never routed.
-  await copyBlobs(manifest, `decks/${slug}/${vid}/`, IMMUTABLE);
+  await copyBlobs(manifest, `decks/${slug}/${vid}/`, DECK_OBJECT_CACHE);
 
   const version: VersionItem = {
     slug,

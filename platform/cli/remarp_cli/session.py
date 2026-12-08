@@ -9,6 +9,7 @@ import json
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Callable, Optional, Tuple
 
@@ -34,6 +35,10 @@ class NotLoggedIn(CliError):
     pass
 
 
+class RedirectRefused(NetworkError):
+    pass
+
+
 class CognitoError(CliError):
     def __init__(self, type_: str, message: str):
         super().__init__('%s: %s' % (type_, message) if message else type_)
@@ -49,16 +54,31 @@ def utc_now() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Returning None makes urllib raise HTTPError for the 3xx instead of following it.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# No endpoint redirects, and following one would copy X-Remarp-Token to the target.
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def http_transport(method: str, url: str, headers: dict, body: Optional[bytes]) -> Tuple[int, bytes]:
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        with _OPENER.open(req, timeout=TIMEOUT) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:  # subclass of URLError: must come first
         try:
-            return e.code, e.read()
-        except (http.client.HTTPException, OSError):
-            return e.code, b''
+            if 300 <= e.code < 400:
+                target = urllib.parse.urljoin(url, e.headers.get('Location') or '')
+                raise RedirectRefused('%s %s answered HTTP %d redirecting to %s; refusing to follow'
+                                      % (method, url, e.code, urllib.parse.urlsplit(target).netloc or '?'))
+            try:
+                return e.code, e.read()
+            except (http.client.HTTPException, OSError):
+                return e.code, b''
         finally:
             e.close()
     except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
@@ -66,7 +86,13 @@ def http_transport(method: str, url: str, headers: dict, body: Optional[bytes]) 
 
 
 def normalize_base_url(base_url: str) -> str:
-    return base_url.rstrip('/')
+    """Strips the trailing slash; refuses anything but https (plain http only for loopback)."""
+    base = base_url.rstrip('/')
+    parts = urllib.parse.urlsplit(base)
+    local = parts.scheme == 'http' and parts.hostname in ('localhost', '127.0.0.1')
+    if not (parts.scheme == 'https' or local) or not parts.hostname:
+        raise CliError('base URL must be https:// (got %r)' % base_url)
+    return base
 
 
 def credentials_path() -> str:
@@ -82,6 +108,8 @@ def _load_all() -> dict:
             data = json.load(f)
     except FileNotFoundError:
         return {}
+    except OSError as e:
+        raise CliError('cannot read %s: %s' % (path, e.strerror or e)) from e
     except ValueError as e:
         raise CliError('%s is not valid JSON (%s); delete it and sign in again' % (path, e)) from e
     if not isinstance(data, dict):
@@ -91,6 +119,13 @@ def _load_all() -> dict:
 
 def _save_all(data: dict) -> None:
     path = credentials_path()
+    try:
+        _write_private(path, data)
+    except OSError as e:
+        raise CliError('cannot write %s: %s' % (path, e.strerror or e)) from e
+
+
+def _write_private(path: str, data: dict) -> None:
     folder = os.path.dirname(path)
     os.makedirs(folder, mode=0o700, exist_ok=True)
     os.chmod(folder, 0o700)
@@ -110,6 +145,10 @@ def _save_all(data: dict) -> None:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+
+
+def _describe(e: Exception) -> str:
+    return 'missing %s' % e if isinstance(e, KeyError) else str(e) or type(e).__name__
 
 
 def _jwt_exp(token: str) -> Optional[int]:
@@ -152,7 +191,10 @@ class Session:
     def entry(self) -> Optional[dict]:
         entry = _load_all().get(self.base_url)
         keys = ('idToken', 'refreshToken', 'expiresAt', 'username')
-        return entry if isinstance(entry, dict) and all(k in entry for k in keys) else None
+        if not (isinstance(entry, dict) and all(k in entry for k in keys)
+                and isinstance(entry['expiresAt'], (int, float))):
+            return None
+        return entry
 
     def login(self, username: str, password: str,
               new_password: Optional[Callable[[], str]] = None) -> None:
@@ -170,7 +212,10 @@ class Session:
             name = resp.get('ChallengeName')
             params = resp.get('ChallengeParameters') or {}
             if name == 'PASSWORD_VERIFIER' and user_id is None:
-                responses = client.answer(params, password, self._now())
+                try:
+                    responses = client.answer(params, password, self._now())
+                except (KeyError, ValueError, TypeError) as e:  # includes the B % N and u == 0 refusals
+                    raise CliError('refusing a malformed PASSWORD_VERIFIER challenge: %s' % _describe(e)) from e
                 user_id = responses['USERNAME']
             elif name == 'NEW_PASSWORD_REQUIRED':
                 responses = self._new_password_responses(params, user_id, new_password)
@@ -188,15 +233,21 @@ class Session:
     @staticmethod
     def _new_password_responses(params: dict, user_id: Optional[str],
                                 new_password: Optional[Callable[[], str]]) -> dict:
-        have = json.loads(params.get('userAttributes') or '{}')
-        required = json.loads(params.get('requiredAttributes') or '[]')
-        missing = [a.split('.', 1)[-1] for a in required if a.split('.', 1)[-1] not in have]
+        try:
+            have = json.loads(params.get('userAttributes') or '{}')
+            required = json.loads(params.get('requiredAttributes') or '[]')
+            missing = [a.split('.', 1)[-1] for a in required if a.split('.', 1)[-1] not in have]
+            target = params.get('USER_ID_FOR_SRP') or user_id
+            if not isinstance(have, dict) or not isinstance(target, str):
+                raise ValueError('userAttributes or USER_ID_FOR_SRP')
+        except (ValueError, TypeError, AttributeError) as e:
+            raise CliError('refusing a malformed NEW_PASSWORD_REQUIRED challenge: %s' % _describe(e)) from e
         if missing:
             raise CliError('the account is missing required attributes (%s); ask an admin to set them'
                            % ', '.join(missing))
         if new_password is None:
             raise CliError('a new password is required; sign in with `remarp login`')
-        return {'USERNAME': params.get('USER_ID_FOR_SRP') or user_id, 'NEW_PASSWORD': new_password()}
+        return {'USERNAME': target, 'NEW_PASSWORD': new_password()}
 
     def id_token(self) -> str:
         entry = self.entry()

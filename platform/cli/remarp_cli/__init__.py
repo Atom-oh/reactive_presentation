@@ -5,7 +5,6 @@ import argparse
 import getpass
 import os
 import sys
-import urllib.parse
 from typing import List, Optional
 
 from .api import Api
@@ -15,12 +14,7 @@ DEFAULT_BASE_URL = 'https://presentation.atomai.click'
 
 
 def resolve_base_url(flag: Optional[str]) -> str:
-    base = normalize_base_url(flag or os.environ.get('REMARP_BASE_URL') or DEFAULT_BASE_URL)
-    parts = urllib.parse.urlsplit(base)
-    local = parts.scheme == 'http' and parts.hostname in ('localhost', '127.0.0.1')
-    if not (parts.scheme == 'https' or local) or not parts.hostname:
-        raise CliError('base URL must be https:// (got %r)' % base)
-    return base
+    return normalize_base_url(flag or os.environ.get('REMARP_BASE_URL') or DEFAULT_BASE_URL)
 
 
 def _prompt_new_password() -> str:

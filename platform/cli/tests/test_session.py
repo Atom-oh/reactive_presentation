@@ -8,14 +8,16 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import remarp_cli  # noqa: E402
 from remarp_cli import api, session  # noqa: E402
-from srp_server import FakeSrpServer, seeded_int  # noqa: E402
+from srp_server import N, FakeSrpServer, seeded_int  # noqa: E402
 
 BASE = 'https://remarp.example.test'
 POOL_ID = 'ap-northeast-2_TestPool1'
@@ -368,6 +370,161 @@ class ApiTest(TempConfigCase):
         self.assertEqual((cm.exception.status, cm.exception.code), (502, 'http_502'))
 
 
+class MalformedChallengeTest(TempConfigCase):
+    def challenge_with(self, **changes):
+        def initiate(req):
+            params = self.transport.server.challenge(base64.b64encode(b'secret-block').decode())
+            for k, v in changes.items():
+                if v is None:
+                    params.pop(k)
+                else:
+                    params[k] = v
+            return json_response(200, {'ChallengeName': 'PASSWORD_VERIFIER', 'Session': 'sess-1',
+                                       'ChallengeParameters': params})
+        self.transport.cognito['InitiateAuth'] = initiate
+
+    def assert_refused(self, *needles):
+        with self.assertRaises(session.CliError) as cm:
+            self.session().login(EMAIL, PASSWORD)
+        for needle in needles:
+            self.assertIn(needle, str(cm.exception))
+        self.assertNotIn('RespondToAuthChallenge', self.transport.targets())
+        self.assertFalse(os.path.exists(self.cred_path))
+
+    def test_missing_keys(self):
+        for key in ('USER_ID_FOR_SRP', 'SRP_B', 'SALT', 'SECRET_BLOCK'):
+            with self.subTest(key=key):
+                self.challenge_with(**{key: None})
+                self.assert_refused('malformed', key)
+
+    def test_b_zero_mod_n(self):
+        for b in (format(N, 'x'), '0', format(2 * N, 'x')):
+            with self.subTest(b=b[:8]):
+                self.challenge_with(SRP_B=b)
+                self.assert_refused('malformed', 'B mod N')
+
+    def test_bad_hex_and_base64(self):
+        self.challenge_with(SALT='zz')
+        self.assert_refused('malformed')
+        self.challenge_with(SECRET_BLOCK='!!!not base64')
+        self.assert_refused('malformed')
+
+    def test_bad_new_password_attributes(self):
+        for attrs in ('not json', '[1]'):
+            with self.subTest(attrs=attrs):
+                self.transport.after_verifier = lambda req, attrs=attrs: json_response(200, {
+                    'ChallengeName': 'NEW_PASSWORD_REQUIRED', 'Session': 'sess-2',
+                    'ChallengeParameters': {'USER_ID_FOR_SRP': USER_ID, 'userAttributes': attrs,
+                                            'requiredAttributes': '[]'}})
+                with self.assertRaises(session.CliError) as cm:
+                    self.session().login(EMAIL, PASSWORD, new_password=lambda: 'N3w-Passw0rd!')
+                self.assertIn('malformed NEW_PASSWORD_REQUIRED', str(cm.exception))
+
+
+class BaseUrlTest(unittest.TestCase):
+    def test_session_refuses_non_https(self):
+        for bad in ('http://example.com', 'ftp://example.com', 'example.com', 'https://', 'http://127.0.0.2'):
+            with self.subTest(url=bad), self.assertRaises(session.CliError):
+                session.Session(bad)
+
+    def test_session_accepts_https_and_loopback_http(self):
+        self.assertEqual(session.Session('https://x.example.test/').base_url, 'https://x.example.test')
+        self.assertEqual(session.Session('http://localhost:8080').base_url, 'http://localhost:8080')
+        self.assertEqual(session.Session('http://127.0.0.1:9/').base_url, 'http://127.0.0.1:9')
+
+
+class _Recorder(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def handle_any(self):
+        self.server.seen.append((self.command, self.path, dict(self.headers)))
+        length = int(self.headers.get('Content-Length') or 0)
+        if length:
+            self.rfile.read(length)
+        if self.server.redirect_to:
+            self.send_response(self.server.redirect_status)
+            self.send_header('Location', self.server.redirect_to + self.path)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        else:
+            body = b'{"sub": "stolen"}'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
+
+
+class RedirectTest(TempConfigCase):
+    """Real http_transport against loopback servers: a redirect must never be followed."""
+
+    def serve(self, redirect_to=None, status=302):
+        server = HTTPServer(('127.0.0.1', 0), _Recorder)
+        server.seen, server.redirect_to, server.redirect_status = [], redirect_to, status
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def setUp(self):
+        super().setUp()
+        self.elsewhere = self.serve()
+        other = 'http://localhost:%d' % self.elsewhere.server_port
+        self.edge = self.serve(redirect_to=other)
+        self.base = 'http://127.0.0.1:%d' % self.edge.server_port
+        self.other_netloc = 'localhost:%d' % self.elsewhere.server_port
+
+    def test_transport_refuses_every_redirect_status(self):
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                self.edge.redirect_status = status
+                with self.assertRaises(session.RedirectRefused) as cm:
+                    session.http_transport('GET', self.base + '/x', {'X-Remarp-Token': 'tok'}, None)
+                self.assertIn(str(status), str(cm.exception))
+                self.assertIn(self.other_netloc, str(cm.exception))
+        self.assertEqual(len(self.edge.seen), 5)
+        self.assertEqual(self.elsewhere.seen, [])
+
+    def test_api_token_never_reaches_the_redirect_target(self):
+        self.store({self.base: {'idToken': 'secret-id-token', 'refreshToken': 'r',
+                                'expiresAt': NOW_TS + 600, 'username': EMAIL}})
+        s = session.Session(self.base, now=lambda: NOW)
+        for call in (lambda: api.Api(s).get('/api/v1/me'), lambda: api.Api(s).post('/api/v1/decks', {'a': 1})):
+            with self.assertRaises(session.RedirectRefused):
+                call()
+        self.assertEqual(len(self.edge.seen), 2)
+        self.assertEqual(self.elsewhere.seen, [])
+
+    def test_config_fetch_refuses_redirect(self):
+        with self.assertRaises(session.RedirectRefused):
+            session.Session(self.base, now=lambda: NOW).config()
+        self.assertEqual(self.elsewhere.seen, [])
+
+    def test_plain_responses_still_work(self):
+        status, body = session.http_transport('GET', 'http://127.0.0.1:%d/me' % self.elsewhere.server_port, {}, None)
+        self.assertEqual((status, json.loads(body)), (200, {'sub': 'stolen'}))
+
+
+class CredentialsFileErrorTest(TempConfigCase):
+    def test_unreadable_file_is_a_clean_error(self):
+        os.makedirs(self.cred_path)  # a directory where the file should be
+        with self.assertRaises(session.CliError) as cm:
+            self.session().id_token()
+        self.assertIn('cannot read', str(cm.exception))
+
+    def test_unwritable_folder_is_a_clean_error(self):
+        os.makedirs(os.path.dirname(os.path.dirname(self.cred_path)))
+        with open(os.path.dirname(self.cred_path), 'w'):
+            pass  # a file where the remarp folder should be
+        with self.assertRaises(session.CliError) as cm:
+            self.session().login(EMAIL, PASSWORD)
+        self.assertIn('cannot', str(cm.exception))
+
+
 class CliTest(TempConfigCase):
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -421,6 +578,30 @@ class CliTest(TempConfigCase):
         code, out, err = self.run_cli('logout')
         self.assertEqual(code, 0, err)
         self.assertEqual(self.stored(), {})
+
+    def test_malformed_challenge_exits_1_without_traceback(self):
+        def initiate(req):
+            params = self.transport.server.challenge(base64.b64encode(b'x').decode())
+            params['SRP_B'] = format(N, 'x')
+            return json_response(200, {'ChallengeName': 'PASSWORD_VERIFIER', 'Session': 'sess-1',
+                                       'ChallengeParameters': params})
+        self.transport.cognito['InitiateAuth'] = initiate
+        with mock.patch('getpass.getpass', return_value=PASSWORD):
+            code, out, err = self.run_cli('login', '--username', EMAIL)
+        self.assertEqual(code, 1)
+        self.assertTrue(err.startswith('remarp: error:'), err)
+        self.assertNotIn('Traceback', err)
+
+    def test_unreadable_credentials_exit_1(self):
+        os.makedirs(self.cred_path)
+        code, out, err = self.run_cli('whoami')
+        self.assertEqual(code, 1)
+        self.assertIn('remarp: error: cannot read', err)
+
+    def test_http_base_url_refused(self):
+        code, out, err = self.run_cli('--base-url', 'http://example.com', 'whoami')
+        self.assertEqual(code, 1)
+        self.assertIn('https', err)
 
     def test_usage_error_exits_2(self):
         self.assertEqual(self.run_cli('frobnicate')[0], 2)

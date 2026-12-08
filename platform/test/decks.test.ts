@@ -551,6 +551,38 @@ describe('DELETE /api/v1/decks/{slug}', () => {
     expect(kvs.has('deck-a')).toBe(false);
   });
 
+  it('is idempotent for the owner or an admin: 204 and reconcile again', async () => {
+    decks.set('deck-a', { ...decks.get('deck-a')!, deleted: true });
+    kvs.set('deck-a', 'd:v1-aaaaaaaa');
+    for (const who of ['owner', 'admin']) {
+      const r = await call('DELETE', '/api/v1/decks/deck-a', { token: who });
+      expect(r.statusCode).toBe(204);
+    }
+    expect(edgeMap.remove).toHaveBeenCalledWith('deck-a');
+    expect(kvs.has('deck-a')).toBe(false);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+    expect(lastCatalog().map((d) => d.slug)).toEqual(['deck-b']);
+  });
+
+  it.each(['stranger', 'editor'])('is 404 for %s on an already-deleted deck', async (who) => {
+    decks.set('deck-a', { ...decks.get('deck-a')!, deleted: true });
+    const r = await call('DELETE', '/api/v1/decks/deck-a', { token: who });
+    expect(r.statusCode).toBe(404);
+    expect(edgeMap.remove).not.toHaveBeenCalled();
+  });
+
+  it('a retry after a failed KVS step leaves the key absent', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    kvs.set('deck-a', 'd:v1-aaaaaaaa');
+    edgeMap.remove.mockRejectedValueOnce(new Error('kvs down'));
+    expect((await call('DELETE', '/api/v1/decks/deck-a', { token: 'owner' })).statusCode).toBe(500);
+    expect(decks.get('deck-a')!.deleted).toBe(true);
+    expect(kvs.get('deck-a')).toBe('d:v1-aaaaaaaa');
+    expect((await call('DELETE', '/api/v1/decks/deck-a', { token: 'owner' })).statusCode).toBe(204);
+    expect(kvs.has('deck-a')).toBe(false);
+    log.mockRestore();
+  });
+
   it('lets the owner delete and forbids an editor', async () => {
     expect((await call('DELETE', '/api/v1/decks/deck-a', { token: 'editor' })).statusCode).toBe(403);
     expect(edgeMap.remove).not.toHaveBeenCalled();

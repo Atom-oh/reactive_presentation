@@ -14,6 +14,7 @@ import {
   allOf,
   DECK_NOT_DELETED,
   editorsUnchanged,
+  getDeck,
   getVersion,
   listUndeletedDecks,
   listVersions,
@@ -180,10 +181,13 @@ export async function putEditors({ caller, params, body }: RouteContext): Promis
   return { status: 200, body: { editors: updated.editors } };
 }
 
+/** Idempotent (R15): the owner or an admin may repeat it, so a retry clears a key a failed reconcile left. */
 export async function deleteDeck({ caller, params, deps }: RouteContext): Promise<RouteResult> {
-  const deck = await loadDeck(params.slug);
-  if (!isOwner(deck, caller) && !caller.isAdmin) throw forbidden();
-  await updateDeck(deck.slug, { deleted: true, updatedAt: new Date().toISOString() });
+  if (!validateSlug(params.slug).ok) throw notFound();
+  const deck = await getDeck(params.slug);
+  if (!deck) throw notFound();
+  if (!isOwner(deck, caller) && !caller.isAdmin) throw deck.deleted ? notFound() : forbidden();
+  if (!deck.deleted) await updateDeck(deck.slug, { deleted: true, updatedAt: new Date().toISOString() });
   await reconcileRoute(deck.slug, deps);
   await publishCatalog();
   return { status: 204 };

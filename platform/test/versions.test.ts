@@ -33,6 +33,7 @@ const USERS: Record<string, Record<string, unknown>> = {
   editor: { sub: 'sub-editor', name: 'Editor', email: 'editor@x.io' },
   stranger: { sub: 'sub-stranger', name: 'Stranger', email: 'stranger@x.io' },
   publisher: { sub: 'sub-owner', name: 'Owner', email: 'owner@x.io', 'cognito:groups': ['publishers'] },
+  admin: { sub: 'sub-admin', name: 'Admin', email: 'admin@x.io', 'cognito:groups': ['admins'] },
 };
 const verifier: IdTokenVerifier = {
   verify: async (t) => {
@@ -668,5 +669,131 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     ddb.on(TransactWriteCommand).rejects(canceled(['ThrottlingError', 'None']));
     expect((await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() })).statusCode).toBe(500);
     log.mockRestore();
+  });
+});
+
+describe('POST /api/v1/admin/uploads', () => {
+  const body = () => ({ files: [{ path: 'common/theme.css', sha256: sha('css'), size: 3 }] });
+
+  it('is admin only', async () => {
+    const r = await call('/api/v1/admin/uploads', 'owner', body());
+    expect(r.statusCode).toBe(403);
+    expect(s3.commandCalls(HeadObjectCommand)).toHaveLength(0);
+  });
+
+  it('presigns the missing blobs like deck uploads', async () => {
+    const have = putBlob('present');
+    const r = await call('/api/v1/admin/uploads', 'admin', {
+      files: [...body().files, { path: 'favicon.png', sha256: have, size: 7 }],
+    });
+    expect(r.statusCode).toBe(200);
+    expect(r.json.uploads.map((u: { sha256: string }) => u.sha256)).toEqual([sha('css')]);
+    expect(r.json.uploads[0].headers).toEqual({
+      'x-amz-checksum-sha256': Buffer.from(sha('css'), 'hex').toString('base64'),
+    });
+  });
+
+  it('applies the same limits', async () => {
+    const r = await call('/api/v1/admin/uploads', 'admin', { files: [{ path: 'a.mp4', sha256: sha('a'), size: 100 * MB + 1 }] });
+    expect(r.statusCode).toBe(413);
+  });
+});
+
+describe('POST /api/v1/admin/static', () => {
+  const staticCall = (body: unknown, token = 'admin') => call('/api/v1/admin/static', token, body);
+
+  it('is admin only', async () => {
+    const files = [{ path: 'common/theme.css', sha256: putBlob('body{}') }];
+    const r = await staticCall({ files, target: 'static' }, 'owner');
+    expect(r.statusCode).toBe(403);
+    expect(copies()).toHaveLength(0);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+  });
+
+  it('copies static files with type and short cache, then routes each top-level segment as s', async () => {
+    const files = [
+      { path: 'common/theme.css', sha256: putBlob('body{}') },
+      { path: 'common/pptx-theme/images/logo_1.png', sha256: putBlob('png') },
+      { path: 'favicon.png', sha256: putBlob('ico') },
+    ];
+    // The route must appear only once the objects exist.
+    const copiedAtPut: boolean[] = [];
+    edgeMap.put.mockImplementation(async (k: string, v: string) => {
+      copiedAtPut.push(files.every((f) => objects.has(`static/${f.path}`)));
+      kvs.set(k, v);
+    });
+    const r = await staticCall({ files, target: 'static' });
+    expect(r.statusCode).toBe(200);
+    expect(copiedAtPut).toEqual([true, true]);
+    const byKey = Object.fromEntries(copies().map((c) => [c.Key, c]));
+    expect(Object.keys(byKey).sort()).toEqual([
+      'static/common/pptx-theme/images/logo_1.png',
+      'static/common/theme.css',
+      'static/favicon.png',
+    ]);
+    expect(byKey['static/common/theme.css']).toMatchObject({
+      Bucket: BUCKET,
+      CopySource: `${BUCKET}/blobs/${sha('body{}')}`,
+      MetadataDirective: 'REPLACE',
+      ContentType: 'text/css; charset=utf-8',
+      CacheControl: 'public, max-age=300',
+    });
+    expect(byKey['static/favicon.png'].ContentType).toBe('image/png');
+    expect(kvs.get('common')).toBe('s');
+    expect(kvs.get('favicon.png')).toBe('s');
+    expect(edgeMap.put).toHaveBeenCalledTimes(2);
+  });
+
+  it('writes hub files under hub/ without touching the edge map', async () => {
+    const files = [
+      { path: 'index.html', sha256: putBlob('<html>hub</html>') },
+      { path: '404.html', sha256: putBlob('<html>404</html>') },
+    ];
+    const r = await staticCall({ files, target: 'hub' });
+    expect(r.statusCode).toBe(200);
+    expect(copies().map((c) => [c.Key, c.ContentType, c.CacheControl]).sort()).toEqual([
+      ['hub/404.html', 'text/html; charset=utf-8', 'public, max-age=300'],
+      ['hub/index.html', 'text/html; charset=utf-8', 'public, max-age=300'],
+    ]);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+  });
+
+  it('accepts only robots.txt under meta', async () => {
+    const ok = await staticCall({ files: [{ path: 'robots.txt', sha256: putBlob('User-agent: *') }], target: 'meta' });
+    expect(ok.statusCode).toBe(200);
+    expect(copies().map((c) => [c.Key, c.ContentType])).toEqual([['meta/robots.txt', 'text/plain; charset=utf-8']]);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+    const bad = await staticCall({ files: [{ path: 'sitemap.xml', sha256: putBlob('<x/>') }], target: 'meta' });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json.code).toBe('bad_path');
+  });
+
+  it.each(['config.json', 'my-deck', 'hub'])('refuses static segment %s, which is not a static prefix', async (seg) => {
+    const r = await staticCall({ files: [{ path: `${seg}/a.css`, sha256: putBlob('a') }], target: 'static' });
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe('bad_path');
+    expect(copies()).toHaveLength(0);
+  });
+
+  it('refuses a segment that is a deck slug', async () => {
+    seedDeck({ slug: 'common', headRev: 1, headVid: 'v1-00000000' });
+    const r = await staticCall({ files: [{ path: 'common/a.css', sha256: putBlob('a') }], target: 'static' });
+    expect(r.statusCode).toBe(409);
+    expect(r.json.code).toBe('deck_route');
+    expect(copies()).toHaveLength(0);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+  });
+
+  it('answers 400 missing_blob before copying', async () => {
+    const r = await staticCall({ files: [{ path: 'common/a.css', sha256: sha('never uploaded') }], target: 'static' });
+    expect(r.statusCode).toBe(400);
+    expect(r.json).toMatchObject({ code: 'missing_blob', missing: [sha('never uploaded')] });
+    expect(copies()).toHaveLength(0);
+  });
+
+  it.each([undefined, 'decks', 'Static'])('rejects target %s', async (target) => {
+    const r = await staticCall({ files: [{ path: 'robots.txt', sha256: putBlob('x') }], target });
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe('bad_request');
   });
 });

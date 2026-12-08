@@ -13,7 +13,7 @@ import {
 import { edgeMap } from './edge-map.js';
 import { HttpError } from './http-error.js';
 import type { Deps, Route } from './route.js';
-import { commitVersion, requestUploads } from './versions.js';
+import { commitVersion, publishStatic, requestAdminUploads, requestUploads } from './versions.js';
 
 /** The Function URL (payload v2) fields the API reads. */
 export type FunctionUrlRequest = {
@@ -39,6 +39,8 @@ export const routes: Route[] = [
   { method: 'POST', path: '/api/v1/decks/{slug}/takedown', run: takedownDeck },
   { method: 'POST', path: '/api/v1/decks/{slug}/uploads', run: requestUploads },
   { method: 'POST', path: '/api/v1/decks/{slug}/versions', run: commitVersion },
+  { method: 'POST', path: '/api/v1/admin/uploads', run: requestAdminUploads },
+  { method: 'POST', path: '/api/v1/admin/static', run: publishStatic },
 ];
 
 const HEADERS = { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' };

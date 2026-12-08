@@ -15,6 +15,7 @@ import { mapLimit } from './map-limit.js';
 import { parsePresentationMd } from './metadata.js';
 import { badRequest, objectBody, type Deps, type RouteContext, type RouteResult } from './route.js';
 import { publishSitemap } from './sitemap.js';
+import { STATIC_PREFIXES } from './slug.js';
 import {
   allOf,
   commitHead,
@@ -30,6 +31,7 @@ import {
 const S3_CONCURRENCY = 32;
 const PRESIGN_SECONDS = 15 * 60;
 const IMMUTABLE = 'public, max-age=31536000, immutable';
+const SHORT_CACHE = 'public, max-age=300';
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 // v4 only: its leading 8 hex are random, which the vid relies on (v7 starts with a timestamp).
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -113,15 +115,12 @@ async function blobSizes(hashes: string[]): Promise<Map<string, number | undefin
   return new Map(hashes.map((h, i) => [h, sizes[i]]));
 }
 
-export async function requestUploads({ caller, params, body }: RouteContext): Promise<RouteResult> {
-  const files = parseFiles(objectBody(body).files, true);
-  checkSizes(files.map((f) => f.size));
-  await loadWritableDeck(params.slug, caller);
-
+/** Presigned PUTs for the blobs not yet stored, one per hash. */
+async function presignMissingBlobs(files: FileRef[]) {
   const declared = new Map(files.map((f) => [f.sha256, f.size]));
   const stored = await blobSizes([...declared.keys()]);
   const bucket = requiredEnv('BUCKET');
-  const uploads = await Promise.all(
+  return Promise.all(
     [...declared]
       .filter(([h]) => stored.get(h) === undefined)
       .map(async ([sha256, size]) => {
@@ -140,7 +139,46 @@ export async function requestUploads({ caller, params, body }: RouteContext): Pr
         return { sha256, url, headers: { 'x-amz-checksum-sha256': checksum } };
       }),
   );
-  return { status: 200, body: { uploads } };
+}
+
+export async function requestUploads({ caller, params, body }: RouteContext): Promise<RouteResult> {
+  const files = parseFiles(objectBody(body).files, true);
+  checkSizes(files.map((f) => f.size));
+  await loadWritableDeck(params.slug, caller);
+  return { status: 200, body: { uploads: await presignMissingBlobs(files) } };
+}
+
+/** Pairs each file with its stored blob size, or 400 `missing_blob` listing the absent hashes. */
+async function storedEntries(files: FileRef[]): Promise<ManifestEntry[]> {
+  const stored = await blobSizes([...new Set(files.map((f) => f.sha256))]);
+  const missing = new Set<string>();
+  const entries: ManifestEntry[] = [];
+  for (const { path, sha256 } of files) {
+    const size = stored.get(sha256);
+    if (size === undefined) missing.add(sha256);
+    else entries.push({ path, sha256, size });
+  }
+  if (missing.size > 0) {
+    throw new HttpError(400, 'missing_blob', 'blobs are not uploaded', { missing: [...missing].sort() });
+  }
+  checkSizes(entries.map((e) => e.size));
+  return entries;
+}
+
+function copyBlobs(entries: ManifestEntry[], keyPrefix: string, cacheControl: string): Promise<unknown[]> {
+  const bucket = requiredEnv('BUCKET');
+  return mapLimit(entries, S3_CONCURRENCY, (e) =>
+    s3().send(
+      new CopyObjectCommand({
+        Bucket: bucket,
+        Key: `${keyPrefix}${e.path}`,
+        CopySource: `${bucket}/${blobKey(e.sha256).split('/').map(encodeURIComponent).join('/')}`,
+        MetadataDirective: 'REPLACE',
+        ContentType: contentTypeFor(e.path),
+        CacheControl: cacheControl,
+      }),
+    ),
+  );
 }
 
 async function applyPresentationMeta(slug: string, vid: string, sha256: string): Promise<void> {
@@ -215,38 +253,14 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
   // Early check only; the transaction below is the real guard.
   if (baseRev !== deck.headRev) throw staleBase(deck.headRev);
 
-  const stored = await blobSizes([...new Set(files.map((f) => f.sha256))]);
-  const missing = new Set<string>();
-  const manifest: ManifestEntry[] = [];
-  for (const { path, sha256 } of files) {
-    const size = stored.get(sha256);
-    if (size === undefined) missing.add(sha256);
-    else manifest.push({ path, sha256, size });
-  }
-  if (missing.size > 0) {
-    throw new HttpError(400, 'missing_blob', 'blobs are not uploaded', { missing: [...missing].sort() });
-  }
-  manifest.sort((x, y) => byCodeUnit(x.path, y.path));
-  checkSizes(manifest.map((e) => e.size));
+  const manifest = (await storedEntries(files)).sort((x, y) => byCodeUnit(x.path, y.path));
 
   const rev = baseRev + 1;
   const vid = `v${rev}-${requestId.replace(/-/g, '').slice(0, 8)}`;
-  const bucket = requiredEnv('BUCKET');
   const manifestJson = JSON.stringify(manifest);
   await claimVid(slug, vid, manifestJson);
   // A losing commit leaves this prefix orphaned; it is never routed.
-  await mapLimit(manifest, S3_CONCURRENCY, (e) =>
-    s3().send(
-      new CopyObjectCommand({
-        Bucket: bucket,
-        Key: `decks/${slug}/${vid}/${e.path}`,
-        CopySource: `${bucket}/${blobKey(e.sha256).split('/').map(encodeURIComponent).join('/')}`,
-        MetadataDirective: 'REPLACE',
-        ContentType: contentTypeFor(e.path),
-        CacheControl: IMMUTABLE,
-      }),
-    ),
-  );
+  await copyBlobs(manifest, `decks/${slug}/${vid}/`, IMMUTABLE);
 
   const version: VersionItem = {
     slug,
@@ -267,4 +281,42 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
   }
   await finishCommit(slug, vid, manifest, deps);
   return { status: 201, body: { rev, vid } };
+}
+
+export async function requestAdminUploads({ caller, body }: RouteContext): Promise<RouteResult> {
+  if (!caller.isAdmin) throw forbidden();
+  const files = parseFiles(objectBody(body).files, true);
+  checkSizes(files.map((f) => f.size));
+  return { status: 200, body: { uploads: await presignMissingBlobs(files) } };
+}
+
+const STATIC_TARGETS = new Set(['static', 'meta', 'hub']);
+// sitemap.xml, catalog.json and config.json are written by the API or the deploy.
+const UPLOADABLE_META = new Set(['robots.txt']);
+
+/**
+ * Copies uploaded blobs to `static/`, `meta/` or `hub/` (R20). Under `static` each top-level segment
+ * must be a reserved static prefix, so no deck can ever claim its edge key, and gets KVS `s` after the copy.
+ */
+export async function publishStatic({ caller, body, deps }: RouteContext): Promise<RouteResult> {
+  if (!caller.isAdmin) throw forbidden();
+  const b = objectBody(body);
+  const target = b.target;
+  if (typeof target !== 'string' || !STATIC_TARGETS.has(target)) throw badRequest('target must be static, meta or hub');
+  const files = parseFiles(b.files, false);
+  const segments = [...new Set(files.map((f) => f.path.split('/')[0]))];
+  if (target === 'meta') {
+    for (const f of files) if (!UPLOADABLE_META.has(f.path)) throw badPath(f.path);
+  }
+  if (target === 'static') {
+    for (const f of files) if (!STATIC_PREFIXES.includes(f.path.split('/')[0])) throw badPath(f.path);
+    // Any deck item, deleted ones included, owns its KVS key through reconcileRoute.
+    for (const seg of segments) {
+      if (await getDeck(seg)) throw new HttpError(409, 'deck_route', `${seg} is a deck`);
+    }
+  }
+  const entries = await storedEntries(files);
+  await copyBlobs(entries, `${target}/`, SHORT_CACHE);
+  if (target === 'static') for (const seg of segments) await deps.edgeMap.put(seg, 's');
+  return { status: 200, body: { target, copied: entries.length } };
 }

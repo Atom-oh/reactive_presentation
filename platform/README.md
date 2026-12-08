@@ -103,6 +103,8 @@ platform/cli/remarp --base-url <base> import . --dry-run
 platform/cli/remarp --base-url <base> import .
 ```
 
+Import sends only committed files. Before any upload, and in `--dry-run`, it checks every file it would send (deck folders, static prefixes, `robots.txt`, `index.html`) against `git ls-files` and `git diff HEAD`, and exits with code 1 listing any that are untracked, ignored or changed. Run it from a clean checkout, because the parity check only covers tracked files.
+
 Import records the rev it left each deck at in `import-state.json`, next to the CLI credentials (`$XDG_CONFIG_HOME/remarp/`, default `~/.config/remarp/`), keyed by base URL. On a re-run it builds each deck on that rev, so a deck someone published on the platform since then fails with code 4 instead of being replaced; the other decks still import and the run exits non-zero. A deck that has versions but no record (an import from another machine, or before this record existed) is adopted when its head holds exactly the repository's files and fails otherwise.
 
 ### Temporary domain versus production

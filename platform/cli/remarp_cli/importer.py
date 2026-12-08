@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -308,6 +310,49 @@ def select_decks(root: Path, cards: List[HubCard]) -> tuple:
     return decks, failures
 
 
+_SHOWN_UNCOMMITTED = 20
+
+
+def _git_paths(root: Path, *args: str) -> set:
+    cmd = ['git', '-C', str(root)] + list(args)
+    try:
+        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        raise CliError('import checks that every file it sends is committed, which needs git: %s' % e) from e
+    if out.returncode != 0:
+        raise CliError('%s: cannot check that every file import sends is committed (%s: %s)'
+                       % (root, ' '.join(cmd[3:]), out.stderr.decode('utf-8', 'replace').strip()))
+    return {unicodedata.normalize('NFC', p) for p in out.stdout.decode('utf-8', 'surrogateescape').split('\0') if p}
+
+
+def require_committed(root: Path, paths: List[str]) -> None:
+    """Refuses unless git tracks every path (repository-relative) unchanged from HEAD."""
+    tracked = _git_paths(root, 'ls-files', '-z')
+    changed = _git_paths(root, 'diff', '--name-only', '-z', '--relative', 'HEAD')
+    bad = sorted({p for p in paths if p not in tracked or p in changed})
+    if not bad:
+        return
+    shown = ['  ' + p for p in bad[:_SHOWN_UNCOMMITTED]]
+    if len(bad) > _SHOWN_UNCOMMITTED:
+        shown.append('  ... and %d more' % (len(bad) - _SHOWN_UNCOMMITTED))
+    raise CliError('%d file%s import would send %s not committed (untracked, ignored or changed since HEAD); '
+                   'nothing was uploaded. Commit or remove them, or import from a clean checkout:\n%s'
+                   % (len(bad), '' if len(bad) == 1 else 's', 'is' if len(bad) == 1 else 'are', '\n'.join(shown)))
+
+
+def _scan_decks(root: Path, decks: List[HubCard], report: ImportReport) -> tuple:
+    """Each importable deck's files; a folder that cannot be scanned fails that deck."""
+    kept, scans = [], {}
+    for card in decks:
+        try:
+            scans[card.slug] = manifest.scan_files(root / card.slug)
+        except CliError as e:
+            _fail(report, card.slug, str(e))
+            continue
+        kept.append(card)
+    return kept, scans
+
+
 def run(api: Any, repo_root: Path, dry_run: bool = False) -> ImportReport:
     root = Path(repo_root)
     hub = root / 'index.html'
@@ -320,11 +365,15 @@ def run(api: Any, repo_root: Path, dry_run: bool = False) -> ImportReport:
     decks, failures = select_decks(root, report.decks)
     for slug, message in failures.items():
         _fail(report, slug, message)
+    decks, scans = _scan_decks(root, decks, report)
+    # The parity check covers only tracked files, so import must not send anything else (404.html is built here).
+    require_committed(root, [c.slug + '/' + f.path for c in decks for f in scans[c.slug]]
+                      + [f.path for t in ('static', 'meta') for f in statics[t]] + ['index.html'])
 
     if dry_run:
         print('Decks (%d):' % len(decks))
         for c in decks:
-            files = manifest.scan_files(root / c.slug)
+            files = scans[c.slug]
             md = 'md' if (root / c.slug / '_presentation.md').is_file() else 'card'
             print('  %-32s entry=%-16s %4d files %9d bytes  metadata=%s  %s'
                   % (c.slug, c.entry, len(files), sum(f.size for f in files), md, c.title))

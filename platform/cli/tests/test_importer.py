@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -110,7 +111,18 @@ class Base(unittest.TestCase):
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(data)
+        self.git('init', '-q')
+        self.commit()
         self.out = io.StringIO()
+
+    def git(self, *args):
+        subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false',
+                        '-c', 'core.hooksPath=' + os.devnull, '-C', str(self.root)] + list(args),
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def commit(self):
+        self.git('add', '-A')
+        self.git('commit', '-q', '--allow-empty', '-m', 'tree')
 
     def run_import(self, api, dry_run=False, root=None, **kwargs):
         with contextlib.redirect_stdout(self.out):
@@ -175,6 +187,7 @@ class DryRunTest(Base):
     def test_a_non_card_folder_is_static_only_when_it_is_a_static_prefix(self):
         (self.root / 'eks-capabilities').mkdir()
         (self.root / 'eks-capabilities' / 'a.html').write_bytes(b'x')
+        self.commit()
         report = self.run_import(ReadOnlyApi(), dry_run=True)
         self.assertIn('eks-capabilities/a.html', report.static['static'])
         every = [p for paths in report.static.values() for p in paths]
@@ -182,6 +195,7 @@ class DryRunTest(Base):
 
     def test_a_card_without_its_folder_fails_that_deck(self):
         (self.root / 'index.html').write_text(HUB.replace('deck-one/index.html', 'gone/index.html'))
+        self.commit()
         report = self.run_import(ReadOnlyApi(), dry_run=True)
         self.assertIn('gone', report.failed)
         self.assertNotEqual(report.exit_code, 0)
@@ -230,6 +244,7 @@ class ImportRunTest(Base):
         self.run_import(api)
         api.calls.clear()
         (self.root / 'deck-one' / '01-a.html').write_bytes(b'<html>a v2</html>')
+        self.commit()
         report = self.run_import(api)
         self.assertEqual(report.published, {'deck-one': 2})
         self.assertEqual([c[1] for c in api.commits()], ['/api/v1/decks/deck-one/versions'])
@@ -241,6 +256,7 @@ class ImportRunTest(Base):
         self.run_import(api)
         (self.root / 'deck-one' / 'common' / 'slide-framework.js').write_bytes(b'// rebuilt')
         (self.root / 'vllm-style' / 'toc.html').write_bytes(b'<html>toc v2</html>')
+        self.commit()
         api.calls.clear()
         report = self.run_import(api)
         self.assertEqual(report.exit_code, 3)
@@ -292,6 +308,7 @@ class ImportStateTest(Base):
         for change in (False, True):
             if change:
                 (self.root / 'deck-one' / 'index.html').write_bytes(b'<html>one v2</html>')
+                self.commit()
             api.calls.clear()
             report = self.run_import(api)
             self.assertEqual(report.exit_code, publish.EXIT_STALE_BASE, change)
@@ -326,6 +343,73 @@ class ImportStateTest(Base):
         report = self.run_import(FakePlatform())
         self.assertEqual(report.exit_code, 0, report.failed)
         self.assertEqual(report.published['deck-one'], 1)
+
+
+class CommittedFilesTest(Base):
+    """Import sends only files git tracks unchanged, checked before any upload and in --dry-run."""
+
+    def refused(self, dry_run=False):
+        api = FakePlatform()
+        with self.assertRaises(importer.CliError) as cm:
+            self.run_import(api, dry_run=dry_run)
+        self.assertEqual(api.calls, [])
+        self.assertEqual(api.s3_calls, [])
+        return str(cm.exception)
+
+    def test_an_untracked_file_in_a_deck_is_refused(self):
+        (self.root / 'deck-one' / 'scratch.html').write_bytes(b'local export')
+        for dry_run in (False, True):
+            msg = self.refused(dry_run)
+            self.assertIn('deck-one/scratch.html', msg)
+            self.assertIn('1 file', msg)
+
+    def test_an_ignored_file_in_a_deck_is_refused(self):
+        (self.root / '.gitignore').write_text('build/\n')
+        self.commit()
+        (self.root / 'deck-one' / 'build').mkdir()
+        (self.root / 'deck-one' / 'build' / 'out.js').write_bytes(b'x')
+        self.assertIn('deck-one/build/out.js', self.refused())
+
+    def test_a_modified_or_staged_file_is_refused(self):
+        (self.root / 'vllm-style' / 'toc.html').write_bytes(b'<html>edited</html>')
+        (self.root / 'common' / 'theme.css').write_bytes(b'body{color:red}')
+        (self.root / 'robots.txt').write_bytes(b'User-agent: *\nDisallow: /\n')
+        (self.root / 'index.html').write_text(HUB + '<!-- edited -->')
+        (self.root / 'deck-one' / 'new.html').write_bytes(b'staged')
+        self.git('add', 'deck-one/new.html')
+        msg = self.refused()
+        for p in ('vllm-style/toc.html', 'common/theme.css', 'robots.txt', 'index.html', 'deck-one/new.html'):
+            self.assertIn(p, msg)
+        self.assertIn('5 files', msg)
+
+    def test_lists_at_most_20_paths_and_the_total(self):
+        for i in range(25):
+            (self.root / 'deck-one' / ('x%02d.html' % i)).write_bytes(b'x')
+        msg = self.refused()
+        self.assertIn('25 files', msg)
+        self.assertIn('deck-one/x19.html', msg)
+        self.assertNotIn('deck-one/x20.html', msg)
+        self.assertIn('5 more', msg)
+
+    def test_changes_outside_what_import_sends_are_fine(self):
+        (self.root / 'docs' / 'plan.md').write_bytes(b'edited')
+        (self.root / 'extra-folder' / 'new.html').write_bytes(b'untracked')
+        (self.root / 'deck-one' / '.remarp-manifest.json').write_text('{}')
+        (self.root / 'deck-one' / '.DS_Store').write_bytes(b'x')
+        report = self.run_import(FakePlatform())
+        self.assertEqual(report.exit_code, 0, report.failed)
+
+    def test_not_a_git_checkout_is_refused(self):
+        shutil.rmtree(str(self.root / '.git'))
+        with mock.patch.dict(os.environ, {'GIT_CEILING_DIRECTORIES': str(self.root.parent)}):
+            msg = self.refused(dry_run=True)
+        self.assertIn('git', msg)
+        self.assertIn(str(self.root), msg)
+
+    def test_missing_git_is_refused(self):
+        with mock.patch.object(importer.subprocess, 'run', side_effect=FileNotFoundError(2, 'No such file', 'git')):
+            msg = self.refused()
+        self.assertIn('git', msg)
 
 class RealRepositoryDryRunTest(Base):
     EXPECTED = [

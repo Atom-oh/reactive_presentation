@@ -41,6 +41,11 @@ let manifests: Map<string, string>;
 let edgeMap: { put: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> };
 // Runs inside the next UpdateCommand, before its condition: simulates a write that raced the route's read.
 let raceBeforeUpdate: (() => void) | undefined;
+// Runs after the next UpdateCommand is applied: simulates a whole request landing between a write and its KVS step.
+let raceAfterUpdate: (() => Promise<void>) | undefined;
+// Edge KVS state, plus the deck as each KVS call saw it.
+let kvs: Map<string, string>;
+let kvsCalls: { op: string; deck: DeckItem | undefined }[];
 
 const ccf = (item?: unknown) =>
   new ConditionalCheckFailedException({ message: 'condition failed', $metadata: {}, Item: item as never });
@@ -82,6 +87,9 @@ function installFakes() {
       next[input.ExpressionAttributeNames[n]] = input.ExpressionAttributeValues[v];
     }
     decks.set(cur.slug, next as DeckItem);
+    const after = raceAfterUpdate;
+    raceAfterUpdate = undefined;
+    await after?.();
     return { Attributes: structuredClone(next) };
   });
   ddb.on(ScanCommand).callsFake(async (input) => {
@@ -181,8 +189,20 @@ beforeEach(() => {
   decks = new Map();
   versions = [];
   manifests = new Map();
-  edgeMap = { put: vi.fn(async () => {}), remove: vi.fn(async () => {}) };
+  kvs = new Map();
+  kvsCalls = [];
+  edgeMap = {
+    put: vi.fn(async (k: string, v: string) => {
+      kvsCalls.push({ op: `put ${v}`, deck: structuredClone(decks.get(k)) });
+      kvs.set(k, v);
+    }),
+    remove: vi.fn(async (k: string) => {
+      kvsCalls.push({ op: 'remove', deck: structuredClone(decks.get(k)) });
+      kvs.delete(k);
+    }),
+  };
   raceBeforeUpdate = undefined;
+  raceAfterUpdate = undefined;
   installFakes();
   handle = createHandler({ verifier, edgeMap: edgeMap satisfies EdgeMap });
 });
@@ -523,6 +543,14 @@ describe('DELETE /api/v1/decks/{slug}', () => {
     expect((await call('GET', '/api/v1/decks/deck-a', { token: 'owner' })).statusCode).toBe(404);
   });
 
+  it('writes deleted before touching KVS', async () => {
+    kvs.set('deck-a', 'd:v1-aaaaaaaa');
+    await call('DELETE', '/api/v1/decks/deck-a', { token: 'owner' });
+    expect(kvsCalls.length).toBeGreaterThan(0);
+    expect(kvsCalls.every((c) => c.deck?.deleted === true)).toBe(true);
+    expect(kvs.has('deck-a')).toBe(false);
+  });
+
   it('lets the owner delete and forbids an editor', async () => {
     expect((await call('DELETE', '/api/v1/decks/deck-a', { token: 'editor' })).statusCode).toBe(403);
     expect(edgeMap.remove).not.toHaveBeenCalled();
@@ -574,6 +602,25 @@ describe('POST /api/v1/decks/{slug}/takedown', () => {
     const r = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: false } });
     expect(r.statusCode).toBe(204);
     expect(edgeMap.put).toHaveBeenCalledWith('deck-a', 'd:v4-dddddddd');
+  });
+
+  it('writes takenDown before touching KVS', async () => {
+    kvs.set('deck-a', 'd:v3-cccccccc');
+    await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: true } });
+    expect(kvsCalls.length).toBeGreaterThan(0);
+    expect(kvsCalls.every((c) => c.deck?.takenDown === true)).toBe(true);
+    expect(kvs.has('deck-a')).toBe(false);
+  });
+
+  it('ends unrouted when a DELETE completes between unhide’s write and its KVS step', async () => {
+    decks.set('deck-a', { ...decks.get('deck-a')!, takenDown: true });
+    raceAfterUpdate = async () => {
+      expect((await call('DELETE', '/api/v1/decks/deck-a', { token: 'admin' })).statusCode).toBe(204);
+    };
+    const r = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: false } });
+    expect(r.statusCode).toBe(204);
+    expect(decks.get('deck-a')).toMatchObject({ takenDown: false, deleted: true });
+    expect(kvs.has('deck-a')).toBe(false);
   });
 
   it('requires a boolean hidden', async () => {

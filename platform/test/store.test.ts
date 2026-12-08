@@ -1,5 +1,5 @@
 import { ConditionalCheckFailedException } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, QueryCommand, ScanCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, QueryCommand, ScanCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -7,6 +7,7 @@ import {
   DECK_NOT_DELETED,
   DECK_NOT_TAKEN_DOWN,
   editorsUnchanged,
+  getDeck,
   listDecks,
   listUndeletedDecks,
   listVersions,
@@ -34,6 +35,14 @@ function expectOnlyAliases(expr: string, names: Record<string, string>) {
   expect(bare).toBeNull();
   for (const alias of expr.match(/#\w+/g) ?? []) expect(names).toHaveProperty(alias);
 }
+
+describe('getDeck', () => {
+  it('is a consistent read (reconcileRoute depends on it)', async () => {
+    ddb.on(GetCommand).resolves({ Item: { slug: 'a' } });
+    expect(await getDeck('a')).toEqual({ slug: 'a' });
+    expect(ddb.commandCalls(GetCommand)[0].args[0].input).toEqual({ TableName: 'Decks', Key: { slug: 'a' }, ConsistentRead: true });
+  });
+});
 
 describe('listDecks', () => {
   it('scans consistently with aliased filters and follows LastEvaluatedKey', async () => {

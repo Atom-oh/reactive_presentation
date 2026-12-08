@@ -4,6 +4,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { canPublishAtAll } from './auth.js';
 import { cognito, s3 } from './aws-clients.js';
 import { publishCatalog } from './catalog.js';
+import { reconcileRoute } from './deck-route.js';
 import { canEdit, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound } from './deck-access.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
@@ -182,9 +183,8 @@ export async function putEditors({ caller, params, body }: RouteContext): Promis
 export async function deleteDeck({ caller, params, deps }: RouteContext): Promise<RouteResult> {
   const deck = await loadDeck(params.slug);
   if (!isOwner(deck, caller) && !caller.isAdmin) throw forbidden();
-  // Unroute first: if a later step fails, a retry still finds the deck and finishes.
-  await deps.edgeMap.remove(deck.slug);
   await updateDeck(deck.slug, { deleted: true, updatedAt: new Date().toISOString() });
+  await reconcileRoute(deck.slug, deps);
   await publishCatalog();
   return { status: 204 };
 }
@@ -194,15 +194,9 @@ export async function takedownDeck({ caller, params, body, deps }: RouteContext)
   const b = objectBody(body);
   if (typeof b.hidden !== 'boolean') throw badRequest('hidden must be a boolean');
   const deck = await loadDeck(params.slug);
-  const updatedAt = new Date().toISOString();
-  if (b.hidden) {
-    await deps.edgeMap.remove(deck.slug);
-    await updateDeck(deck.slug, { takenDown: true, updatedAt }, DECK_NOT_DELETED);
-  } else {
-    // A deck deleted since the read fails here (409), so it is never routed again.
-    const updated = await updateDeck(deck.slug, { takenDown: false, updatedAt }, DECK_NOT_DELETED);
-    if (updated.headVid) await deps.edgeMap.put(updated.slug, `d:${updated.headVid}`);
-  }
+  // State first, then the edge follows DynamoDB (a deck deleted since the read fails here with 409).
+  await updateDeck(deck.slug, { takenDown: b.hidden, updatedAt: new Date().toISOString() }, DECK_NOT_DELETED);
+  await reconcileRoute(deck.slug, deps);
   await publishCatalog();
   return { status: 204 };
 }

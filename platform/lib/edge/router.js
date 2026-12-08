@@ -32,11 +32,18 @@ function hasHiddenSegment(uri) {
   return decoded === null || decoded.split('/').some((seg) => seg[0] === '.' || seg[0] === '_');
 }
 
+// Defence in depth: never hand a `..` segment to any prefix (blobs/ holds private sources).
+function hasDotDotSegment(uri) {
+  const decoded = decodedUri(uri);
+  return decoded !== null && decoded.split('/').some((seg) => seg === '..');
+}
+
 const NOT_FOUND = { statusCode: 404, statusDescription: 'Not Found' };
 
 async function handler(event) {
   const request = event.request;
   const uri = request.uri;
+  if (hasDotDotSegment(uri)) return NOT_FOUND;
 
   const last = uri.slice(uri.lastIndexOf('/') + 1);
   if (last !== '' && last.indexOf('.') === -1) {

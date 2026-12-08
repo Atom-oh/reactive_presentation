@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import unicodedata
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -12,6 +13,12 @@ from .session import CliError
 SKIP_DIRS = frozenset({'.git', '__pycache__'})
 SKIP_FILES = frozenset({'.git', '.DS_Store', '.remarp-manifest.json'})
 _CHUNK = 1 << 20
+_warned_env: set = set()  # disk paths already reported; import scans each folder more than once
+
+
+def is_env_file(name: str) -> bool:
+    """`.env` and `.env.<anything>` hold secrets; they are never published as deck sources."""
+    return name == '.env' or name.startswith('.env.')
 
 
 class ScannedFile:
@@ -103,6 +110,12 @@ def scan_files(folder: Path) -> List[ScannedFile]:
                 continue
             disk = os.path.join(dirpath, name)
             rel = os.path.normpath(os.path.join(rel_dir, name)).replace(os.sep, '/')
+            if is_env_file(name):
+                if disk not in _warned_env:
+                    _warned_env.add(disk)
+                    print('remarp: warning: skipped %s (environment files are never uploaded)' % rel,
+                          file=sys.stderr)
+                continue
             if os.path.islink(disk) and not _inside(root, os.path.realpath(disk)):
                 raise CliError('%s is a symlink to outside the folder' % rel)
             if not os.path.isfile(disk):

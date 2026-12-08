@@ -114,6 +114,29 @@ describe('router', () => {
     const r = await run('/claude-code-fsi/01-regulation.html', qs);
     expect(r.querystring).toEqual(qs);
   });
+  it.each([
+    '/claude-code-fsi/../common/theme.css',
+    '/claude-code-fsi/%2E%2E/blobs/x',
+    '/common/%2e%2e/x.css',
+    '/common/a%2F..%2Fb.css',
+    '/../hub/index.html',
+    '/assets/../x.js',
+    '/..',
+    '/x/..',
+    '/../x',
+    '/sitemap.xml/..%2F..%2Fblobs',
+  ])('answers 404 for a .. segment on every route, before the KVS: %s', async (u) => {
+    const calls: string[] = [];
+    const h = new Function('cf', `${body}\nreturn handler;`)({
+      kvs: () => ({ get: async (k: string) => (calls.push(k), KVS.get(k)) }),
+    });
+    expect((await h({ request: { uri: u, querystring: {}, headers: {} } })).statusCode).toBe(404);
+    expect(calls).toEqual([]);
+  });
+  it('still routes names that merely contain ..', async () => {
+    expect(await uri('/assets/a..b.js')).toBe('/hub/assets/a..b.js');
+    expect(await uri('/claude-code-fsi/v1..2.html')).toBe('/decks/claude-code-fsi/v3-0a1b2c3d/v1..2.html');
+  });
   it('skips the KVS lookup for the root', async () => {
     const calls: string[] = [];
     const h = new Function('cf', `${body}\nreturn handler;`)({

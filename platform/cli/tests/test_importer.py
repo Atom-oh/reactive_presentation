@@ -251,6 +251,28 @@ class ImportRunTest(Base):
         self.assertEqual(api.commits()[0][2]['baseRev'], 1)
         self.assertEqual(self.state()['https://fake.test'], {'deck-one': 2, 'vllm-style': 1})
 
+    def test_allow_common_changes_reaches_every_deck(self):
+        api = FakePlatform()
+        self.run_import(api)
+        (self.root / 'deck-one' / 'common' / 'slide-framework.js').write_bytes(b'// rebuilt')
+        (self.root / 'vllm-style' / 'common' / 'slide-framework.js').write_bytes(b'// rebuilt')
+        self.commit()
+        report = self.run_import(api, allow_common_changes=True)
+        self.assertEqual(report.exit_code, 0, report.failed)
+        self.assertEqual(report.published, {'deck-one': 2, 'vllm-style': 2})
+
+    def test_cli_import_passes_allow_common_changes(self):
+        from remarp_cli import cli
+        seen = {}
+
+        def fake_run(api, root, dry_run=False, allow_common_changes=False):
+            seen.update(root=root, dry_run=dry_run, allow=allow_common_changes)
+            return importer.ImportReport()
+        with mock.patch.object(importer, 'run', fake_run), mock.patch.object(cli, 'Api', lambda s: None):
+            self.assertEqual(cli.main(['--base-url', 'https://fake.test', 'import', str(self.root),
+                                       '--allow-common-changes']), 0)
+        self.assertEqual(seen, {'root': self.root, 'dry_run': False, 'allow': True})
+
     def test_rerun_guards_common_and_carries_on_with_other_decks(self):
         api = FakePlatform()
         self.run_import(api)

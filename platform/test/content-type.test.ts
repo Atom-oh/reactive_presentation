@@ -23,6 +23,17 @@ describe('contentTypeFor', () => {
     ['sitemap.xml', 'application/xml'],
     ['notes.txt', 'text/plain; charset=utf-8'],
     ['_presentation.md', 'text/markdown; charset=utf-8'],
+    ['js/app.mjs', 'application/javascript; charset=utf-8'],
+    ['wasm/a.wasm', 'application/wasm'],
+    ['favicon.ico', 'image/x-icon'],
+    ['fonts/a.woff', 'font/woff'],
+    ['fonts/a.ttf', 'font/ttf'],
+    ['fonts/a.otf', 'font/otf'],
+    ['audio/a.mp3', 'audio/mpeg'],
+    ['audio/a.wav', 'audio/wav'],
+    ['img/a.avif', 'image/avif'],
+    ['site.webmanifest', 'application/manifest+json'],
+    ['js/app.js.map', 'application/json; charset=utf-8'],
   ])('%s → %s', (path, type) => {
     expect(contentTypeFor(path)).toBe(type);
   });

@@ -93,7 +93,8 @@ def _editors(session: Session, args: argparse.Namespace) -> int:
 
 
 def _import(session: Session, args: argparse.Namespace) -> int:
-    return importer.run(Api(session), Path(args.repo_root), dry_run=args.dry_run).exit_code
+    return importer.run(Api(session), Path(args.repo_root), dry_run=args.dry_run,
+                        allow_common_changes=args.allow_common_changes).exit_code
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -134,6 +135,8 @@ def _parser() -> argparse.ArgumentParser:
     imp = sub.add_parser('import', parents=[common], help='(admin) import the presentations repository')
     imp.add_argument('repo_root', help='repository root holding the hub index.html')
     imp.add_argument('--dry-run', action='store_true', help='list what would be imported and upload nothing')
+    imp.add_argument('--allow-common-changes', action='store_true',
+                     help="publish every deck even when its common/ files differ from the deck's head version")
     imp.set_defaults(run=_import)
     return parser
 

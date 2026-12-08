@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import os
 import shutil
 import sys
@@ -42,6 +44,22 @@ class ScanTest(unittest.TestCase):
         write(self.root, '.git', b'gitdir: /elsewhere')
         write(self.root, 'index.html')
         self.assertEqual([e['path'] for e in manifest.scan(self.root)], ['index.html'])
+
+    def test_skips_env_files_with_one_warning_each(self):
+        for rel in ('.env', 'demo/.env', '.env.local', 'demo/app/.env.production', '.envrc', 'env.txt', 'a.env'):
+            write(self.root, rel)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            paths = [e['path'] for e in manifest.scan(self.root)]
+        self.assertEqual(paths, ['.envrc', 'a.env', 'env.txt'])
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 4, lines)
+        for rel in ('.env', 'demo/.env', '.env.local', 'demo/app/.env.production'):
+            self.assertEqual(sum(1 for line in lines if line.startswith('remarp: warning: skipped %s ' % rel)), 1, rel)
+        again = io.StringIO()
+        with contextlib.redirect_stderr(again):
+            manifest.scan(self.root)
+        self.assertEqual(again.getvalue(), '')
 
     def test_keeps_other_dotfiles(self):
         write(self.root, 'videos/.gitignore')

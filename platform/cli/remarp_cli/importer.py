@@ -259,7 +259,8 @@ def _adopt(api: Any, folder: Path, slug: str, head_rev: int) -> int:
     return head_rev
 
 
-def _import_deck(api: Any, root: Path, card: HubCard, report: ImportReport, state: ImportState) -> None:
+def _import_deck(api: Any, root: Path, card: HubCard, report: ImportReport, state: ImportState,
+                 allow_common_changes: bool) -> None:
     folder = root / card.slug
     try:
         before = api.get(publish.deck_path(card.slug)) or {}
@@ -268,8 +269,8 @@ def _import_deck(api: Any, root: Path, card: HubCard, report: ImportReport, stat
             raise
         before = {}
     head_rev = int(before.get('headRev') or 0)
-    # common/ is guarded only once the deck has a head of its own.
-    allow = head_rev == 0
+    # common/ is guarded only once the deck has a head of its own, unless the caller allows it.
+    allow = allow_common_changes or head_rev == 0
     recorded = state.rev(card.slug)
     if recorded is None and head_rev > 0:
         rev = _adopt(api, folder, card.slug, head_rev)
@@ -353,7 +354,7 @@ def _scan_decks(root: Path, decks: List[HubCard], report: ImportReport) -> tuple
     return kept, scans
 
 
-def run(api: Any, repo_root: Path, dry_run: bool = False) -> ImportReport:
+def run(api: Any, repo_root: Path, dry_run: bool = False, allow_common_changes: bool = False) -> ImportReport:
     root = Path(repo_root)
     hub = root / 'index.html'
     if not hub.is_file():
@@ -389,7 +390,7 @@ def run(api: Any, repo_root: Path, dry_run: bool = False) -> ImportReport:
         _publish_static(api, target, statics[target])
     for card in decks:
         try:
-            _import_deck(api, root, card, report, state)
+            _import_deck(api, root, card, report, state, allow_common_changes)
         except CliError as e:
             _fail(report, card.slug, str(e), getattr(e, 'exit_code', 1))
     # Last, so the hub only links to decks that already exist.

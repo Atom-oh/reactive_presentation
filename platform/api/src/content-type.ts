@@ -19,6 +19,17 @@ const TYPES: Record<string, string> = {
   xml: 'application/xml',
   txt: 'text/plain; charset=utf-8',
   md: 'text/markdown; charset=utf-8',
+  mjs: 'application/javascript; charset=utf-8',
+  wasm: 'application/wasm',
+  ico: 'image/x-icon',
+  woff: 'font/woff',
+  ttf: 'font/ttf',
+  otf: 'font/otf',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  avif: 'image/avif',
+  webmanifest: 'application/manifest+json',
+  map: 'application/json; charset=utf-8',
 };
 
 /** Content-Type for an object written into a served prefix, from the last segment's extension. */

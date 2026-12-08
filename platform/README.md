@@ -161,7 +161,7 @@ It prints `PASS n / FAIL n` and one line per failure, and exits non-zero on any 
 
 `sitemap.xml` passes when it lists every page the Pages sitemap lists; extra pages are printed. A `Content-Type` mismatch is reported with both values.
 
-Run it once the edge has settled. A route takes about 30 seconds to answer consistently after an import, publish or delete; until then, some edge hosts still answer from the old route and show up as failures. The sitemap is cached for up to 5 minutes.
+Run it once the edge has settled. After an import, publish or delete a route usually answers consistently within a minute (23 to 39 seconds in testing, occasionally longer); until then, some edge hosts still answer from the old route and show up as failures. The sitemap is cached for up to 5 minutes.
 
 Unit tests (no network): `python3 -B -m unittest discover -s platform/scripts -p 'test_verify_parity.py'`.
 

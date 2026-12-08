@@ -87,6 +87,14 @@ describe('PlatformStack', () => {
     // OAC READ+LIST, so missing keys are 404 rather than 403
     const cf = statements.filter((s) => s.Effect === 'Allow' && JSON.stringify(s.Principal).includes('cloudfront.amazonaws.com'));
     expect(cf.flatMap(actionsOf)).toEqual(expect.arrayContaining(['s3:GetObject', 's3:ListBucket']));
+    // Only this distribution may read through OAC.
+    const [distId] = onlyOne('AWS::CloudFront::Distribution');
+    for (const s of cf as (Statement & { Condition?: Record<string, Record<string, unknown>> })[]) {
+      const equals = Object.entries(s.Condition?.StringEquals ?? {});
+      const sourceArn = equals.filter(([k]) => k.toLowerCase() === 'aws:sourcearn').map(([, v]) => v);
+      expect(sourceArn).toHaveLength(1);
+      expect(JSON.stringify(sourceArn[0])).toContain(JSON.stringify({ Ref: distId }));
+    }
   });
 
   it('exposes the API only through an IAM-auth Function URL behind CloudFront OAC', () => {
@@ -99,7 +107,12 @@ describe('PlatformStack', () => {
       expect(p.Principal).toBe('cloudfront.amazonaws.com');
       expect(JSON.stringify(p.SourceArn)).toContain(distId);
     }
-    expect(perms.map((p) => p.Action)).toEqual(expect.arrayContaining(['lambda:InvokeFunctionUrl']));
+    // Function URL + OAC needs both actions; InvokeFunction only through the URL.
+    expect(perms.map((p) => p.Action).sort()).toEqual(['lambda:InvokeFunction', 'lambda:InvokeFunctionUrl']);
+    for (const p of perms) {
+      expect(JSON.stringify(p.SourceArn)).toContain(JSON.stringify({ Ref: distId }));
+      if (p.Action === 'lambda:InvokeFunction') expect(p.InvokedViaFunctionUrl).toBe(true);
+    }
     const oacTypes = ofType('AWS::CloudFront::OriginAccessControl').map(
       ([, r]) => r.Properties.OriginAccessControlConfig.OriginAccessControlOriginType,
     );
@@ -159,6 +172,8 @@ describe('PlatformStack', () => {
     expect(cfg.CustomErrorResponses).toEqual([
       expect.objectContaining({ ErrorCode: 404, ResponseCode: 404, ResponsePagePath: '/hub/404.html' }),
     ]);
+    // Not cached: the distribution-wide error response also covers /api/* (R30).
+    expect(cfg.CustomErrorResponses[0].ErrorCachingMinTTL).toBe(0);
     const page = cfg.CacheBehaviors.find((b: { PathPattern: string }) => b.PathPattern === '/hub/404.html');
     expect(page.TargetOriginId).toBe(cfg.DefaultCacheBehavior.TargetOriginId);
     expect(page.FunctionAssociations).toBeUndefined();

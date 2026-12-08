@@ -175,8 +175,9 @@ export class PlatformStack extends Stack {
           cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
         },
       },
+      // TTL 0: this also covers /api/*, where a cached 404 would hide a deck or rev that exists by now (R30).
       errorResponses: [
-        { httpStatus: 404, responseHttpStatus: 404, responsePagePath: '/hub/404.html', ttl: Duration.seconds(10) },
+        { httpStatus: 404, responseHttpStatus: 404, responsePagePath: '/hub/404.html', ttl: Duration.seconds(0) },
       ],
     });
 

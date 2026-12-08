@@ -1,0 +1,199 @@
+import { GetObjectCommand } from '@aws-sdk/client-s3';
+import { ListUsersCommand } from '@aws-sdk/client-cognito-identity-provider';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { canPublishAtAll } from './auth.js';
+import { cognito, s3 } from './aws-clients.js';
+import { publishCatalog } from './catalog.js';
+import { canEdit, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound } from './deck-access.js';
+import { requiredEnv } from './env.js';
+import { HttpError } from './http-error.js';
+import { badRequest, isStringArray, objectBody, type RouteContext, type RouteResult } from './route.js';
+import { validateSlug } from './slug.js';
+import {
+  getVersion,
+  listUndeletedDecks,
+  listVersions,
+  putNewDeck,
+  updateDeck,
+  type DeckItem,
+  type DeckPatch,
+} from './store.js';
+
+const PRESIGN_SECONDS = 15 * 60;
+
+export type ManifestEntry = { path: string; sha256: string; size: number };
+
+function deckView(d: DeckItem, privileged: boolean) {
+  const { ownerSub, editors, deleted: _deleted, ...pub } = d;
+  return privileged ? { ...pub, ownerSub, editors } : pub;
+}
+
+export async function getMe({ caller }: RouteContext): Promise<RouteResult> {
+  const all = await listUndeletedDecks();
+  const slugs = (pick: (d: DeckItem) => boolean) => all.filter(pick).map((d) => d.slug).sort();
+  return {
+    status: 200,
+    body: {
+      sub: caller.sub,
+      name: caller.name,
+      isAdmin: caller.isAdmin,
+      owned: slugs((d) => isOwner(d, caller)),
+      editing: slugs((d) => !isOwner(d, caller) && d.editors.includes(caller.sub)),
+    },
+  };
+}
+
+export async function createDeck({ caller, body }: RouteContext): Promise<RouteResult> {
+  if (!canPublishAtAll(caller, process.env.PUBLISHER_GROUP)) throw forbidden();
+  const b = objectBody(body);
+  if (typeof b.slug !== 'string') throw badRequest('slug is required');
+  if (b.title !== undefined && typeof b.title !== 'string') throw badRequest('title must be a string');
+  const check = validateSlug(b.slug);
+  if (!check.ok) throw new HttpError(400, check.reason === 'reserved' ? 'reserved' : 'invalid_slug');
+  const now = new Date().toISOString();
+  const item: DeckItem = {
+    slug: b.slug,
+    ownerSub: caller.sub,
+    editors: [],
+    title: b.title || b.slug,
+    tags: [],
+    entry: 'index.html',
+    headRev: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await putNewDeck(item);
+  return { status: 201, body: deckView(item, true) };
+}
+
+export async function getDeckDetail({ caller, params }: RouteContext): Promise<RouteResult> {
+  const deck = await loadVisibleDeck(params.slug, caller);
+  const versions = await listVersions(deck.slug);
+  return {
+    status: 200,
+    body: { ...deckView(deck, isPrivileged(deck, caller)), versions: versions.map(({ rev, createdAt }) => ({ rev, createdAt })) },
+  };
+}
+
+export async function getDeckFiles({ caller, params, query }: RouteContext): Promise<RouteResult> {
+  const deck = await loadVisibleDeck(params.slug, caller);
+  let rev = deck.headRev;
+  if (query.rev !== undefined) {
+    if (!/^\d+$/.test(query.rev)) throw badRequest('rev must be a positive integer');
+    rev = Number(query.rev);
+  } else if (rev === 0) {
+    throw new HttpError(404, 'no_versions');
+  }
+  const version = await getVersion(deck.slug, rev);
+  if (!version) throw notFound();
+
+  const bucket = requiredEnv('BUCKET');
+  const obj = await s3().send(new GetObjectCommand({ Bucket: bucket, Key: `manifests/${deck.slug}/${version.vid}.json` }));
+  const text = await obj.Body?.transformToString();
+  if (text === undefined) throw new Error(`empty manifest for ${deck.slug}/${version.vid}`);
+  const parsed: unknown = JSON.parse(text);
+  if (!Array.isArray(parsed)) throw new Error(`malformed manifest for ${deck.slug}/${version.vid}`);
+  // SAFETY: manifests are written only by the version commit as ManifestEntry[].
+  const manifest = parsed as ManifestEntry[];
+
+  const files = await Promise.all(
+    manifest.map(async ({ path, sha256, size }) => ({
+      path,
+      sha256,
+      size,
+      url: await getSignedUrl(s3(), new GetObjectCommand({ Bucket: bucket, Key: `decks/${deck.slug}/${version.vid}/${path}` }), {
+        expiresIn: PRESIGN_SECONDS,
+      }),
+    })),
+  );
+  return { status: 200, body: { rev, vid: version.vid, files } };
+}
+
+/** Relative path inside the deck folder: no leading `/`, no `\`, no empty or `..` segments. */
+export function isDeckRelativePath(p: string): boolean {
+  if (p === '' || p.startsWith('/') || p.includes('\\')) return false;
+  return p.split('/').every((seg) => seg !== '' && seg !== '..' && seg !== '.');
+}
+
+const PATCH_FIELDS: Record<string, (v: unknown) => boolean> = {
+  title: (v) => typeof v === 'string' && v.trim() !== '',
+  description: (v) => typeof v === 'string',
+  tags: isStringArray,
+  icon: (v) => typeof v === 'string',
+  duration: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0,
+  entry: (v) => typeof v === 'string' && isDeckRelativePath(v),
+};
+
+export async function patchDeck({ caller, params, body }: RouteContext): Promise<RouteResult> {
+  const b = objectBody(body);
+  const deck = await loadDeck(params.slug);
+  if (!canEdit(deck, caller)) throw forbidden();
+  const keys = Object.keys(b);
+  if (keys.length === 0) throw badRequest('nothing to update');
+  for (const k of keys) {
+    const valid = PATCH_FIELDS[k];
+    if (!valid) throw badRequest(`unknown field: ${k}`);
+    if (!valid(b[k])) throw badRequest(`invalid ${k}`);
+  }
+  // SAFETY: every key was checked against PATCH_FIELDS, whose validators match DeckItem's field types.
+  const patch = b as DeckPatch;
+  const updated = await updateDeck(deck.slug, { ...patch, updatedAt: new Date().toISOString() });
+  await publishCatalog();
+  return { status: 200, body: deckView(updated, true) };
+}
+
+async function subForEmail(email: string): Promise<string> {
+  const r = await cognito().send(
+    new ListUsersCommand({ UserPoolId: requiredEnv('USER_POOL_ID'), Filter: `email = "${email}"`, Limit: 2 }),
+  );
+  const users = r.Users ?? [];
+  if (users.length !== 1) throw new HttpError(400, 'unknown_user', `unknown user: ${email}`);
+  const sub = users[0].Attributes?.find((a) => a.Name === 'sub')?.Value;
+  if (!sub) throw new HttpError(400, 'unknown_user', `unknown user: ${email}`);
+  return sub;
+}
+
+export async function putEditors({ caller, params, body }: RouteContext): Promise<RouteResult> {
+  const b = objectBody(body);
+  const add = b.add ?? [];
+  const remove = b.remove ?? [];
+  if (!isStringArray(add) || !isStringArray(remove)) throw badRequest('add and remove must be string arrays');
+  // These characters would escape the ListUsers filter string.
+  if (add.some((e) => e.includes('"') || e.includes('\\'))) throw badRequest('invalid e-mail');
+  const deck = await loadDeck(params.slug);
+  if (!isOwner(deck, caller)) throw forbidden();
+
+  const added: string[] = [];
+  for (const email of add) added.push(await subForEmail(email));
+  const drop = new Set(remove);
+  const editors = [...new Set([...deck.editors, ...added])].filter((s) => !drop.has(s) && s !== deck.ownerSub);
+  const updated = await updateDeck(deck.slug, { editors, updatedAt: new Date().toISOString() });
+  return { status: 200, body: { editors: updated.editors } };
+}
+
+export async function deleteDeck({ caller, params, deps }: RouteContext): Promise<RouteResult> {
+  const deck = await loadDeck(params.slug);
+  if (!isOwner(deck, caller) && !caller.isAdmin) throw forbidden();
+  // Unroute first: if a later step fails, a retry still finds the deck and finishes.
+  await deps.edgeMap.remove(deck.slug);
+  await updateDeck(deck.slug, { deleted: true, updatedAt: new Date().toISOString() });
+  await publishCatalog();
+  return { status: 204 };
+}
+
+export async function takedownDeck({ caller, params, body, deps }: RouteContext): Promise<RouteResult> {
+  if (!caller.isAdmin) throw forbidden();
+  const b = objectBody(body);
+  if (typeof b.hidden !== 'boolean') throw badRequest('hidden must be a boolean');
+  const deck = await loadDeck(params.slug);
+  const updatedAt = new Date().toISOString();
+  if (b.hidden) {
+    await deps.edgeMap.remove(deck.slug);
+    await updateDeck(deck.slug, { takenDown: true, updatedAt });
+  } else {
+    await updateDeck(deck.slug, { takenDown: false, updatedAt });
+    if (deck.headVid) await deps.edgeMap.put(deck.slug, `d:${deck.headVid}`);
+  }
+  await publishCatalog();
+  return { status: 204 };
+}

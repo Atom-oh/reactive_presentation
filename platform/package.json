@@ -9,14 +9,23 @@
     "cdk": "cdk"
   },
   "dependencies": {
+    "@aws-sdk/client-cloudfront-keyvaluestore": "^3.1186.0",
+    "@aws-sdk/client-cognito-identity-provider": "^3.1186.0",
+    "@aws-sdk/client-dynamodb": "^3.1186.0",
+    "@aws-sdk/client-s3": "^3.1186.0",
+    "@aws-sdk/lib-dynamodb": "^3.1186.0",
+    "@aws-sdk/s3-request-presigner": "^3.1186.0",
+    "@aws-sdk/signature-v4a": "^3.1138.0",
     "aws-cdk-lib": "^2.278.0",
     "aws-jwt-verify": "^5.2.1",
     "constructs": "^10.4.2",
     "yaml": "^2.8.0"
   },
   "devDependencies": {
+    "@types/aws-lambda": "^8.10.164",
     "@types/node": "^22.0.0",
     "aws-cdk": "^2.1149.0",
+    "aws-sdk-client-mock": "^4.1.0",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0",
     "vitest": "^3.2.0"

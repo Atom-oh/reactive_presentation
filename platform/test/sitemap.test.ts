@@ -1,50 +1,41 @@
 import { describe, expect, it } from 'vitest';
-import { buildSitemap, sitemapPaths } from '../api/src/sitemap.js';
+import { buildSitemap } from '../api/src/sitemap.js';
 
 const BASE = 'https://presentation.atomai.click';
 const locs = (xml: string) => [...xml.matchAll(/<loc>([^<]*)<\/loc>/g)].map((m) => m[1]);
 
 describe('buildSitemap', () => {
-  it('lists absolute URLs sorted', () => {
+  it('lists only the root when there are no decks', () => {
+    const xml = buildSitemap([], BASE);
+    expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n')).toBe(true);
+    expect(xml).toContain('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">');
+    expect(locs(xml)).toEqual([`${BASE}/`]);
+  });
+
+  it('lists a folder URL per deck, sorted by slug, root first', () => {
     const xml = buildSitemap(
       [
-        { slug: 'zeta', htmlPaths: ['index.html'] },
-        { slug: 'alpha', htmlPaths: ['02-b.html', 'index.html', '01-a.html'] },
+        { slug: 'zeta', entry: 'index.html' },
+        { slug: 'alpha', entry: 'toc.html' },
+        { slug: 'checkpointless-training', entry: 'docs/index.html' },
       ],
       BASE,
     );
-    expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n')).toBe(true);
-    expect(xml).toContain('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">');
     expect(locs(xml)).toEqual([
-      `${BASE}/alpha/01-a.html`,
-      `${BASE}/alpha/02-b.html`,
-      `${BASE}/alpha/index.html`,
-      `${BASE}/zeta/index.html`,
+      `${BASE}/`,
+      `${BASE}/alpha/`,
+      `${BASE}/checkpointless-training/docs/`,
+      `${BASE}/zeta/`,
     ]);
   });
 
   it('trims a trailing slash from the base URL', () => {
-    expect(locs(buildSitemap([{ slug: 'a1', htmlPaths: ['index.html'] }], `${BASE}/`))).toEqual([`${BASE}/a1/index.html`]);
+    expect(locs(buildSitemap([{ slug: 'a1', entry: 'index.html' }], `${BASE}/`))).toEqual([`${BASE}/`, `${BASE}/a1/`]);
   });
 
-  it('percent-encodes path segments and XML-escapes the result', () => {
-    const xml = buildSitemap([{ slug: 'a1', htmlPaths: ['소개 & 개요.html', 'docs/index.html'] }], BASE);
-    expect(locs(xml)).toEqual([
-      `${BASE}/a1/docs/index.html`,
-      `${BASE}/a1/${encodeURIComponent('소개 & 개요.html')}`,
-    ]);
+  it('percent-encodes entry directory segments and XML-escapes the result', () => {
+    const xml = buildSitemap([{ slug: 'a1', entry: '소개 & 개요/index.html' }], BASE);
+    expect(locs(xml)).toEqual([`${BASE}/`, `${BASE}/a1/${encodeURIComponent('소개 & 개요')}/`]);
     expect(xml).not.toMatch(/&(?!amp;|lt;|gt;|quot;|apos;)/);
-  });
-
-  it('writes an empty urlset when there are no decks', () => {
-    expect(locs(buildSitemap([], BASE))).toEqual([]);
-  });
-});
-
-describe('sitemapPaths', () => {
-  it('keeps top-level html files plus docs/index.html', () => {
-    expect(
-      sitemapPaths(['index.html', '01-a.html', 'common/theme.css', 'blocks/x.html', 'docs/index.html', 'docs/a.html', 'a.md']),
-    ).toEqual(['01-a.html', 'docs/index.html', 'index.html']);
   });
 });

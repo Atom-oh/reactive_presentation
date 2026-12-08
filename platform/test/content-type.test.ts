@@ -5,8 +5,12 @@ describe('contentTypeFor', () => {
   it.each([
     ['index.html', 'text/html; charset=utf-8'],
     ['common/theme.css', 'text/css; charset=utf-8'],
-    ['common/slide-framework.js', 'text/javascript; charset=utf-8'],
-    ['data/x.json', 'application/json'],
+    ['common/slide-framework.js', 'application/javascript; charset=utf-8'],
+    ['data/x.json', 'application/json; charset=utf-8'],
+    ['run.sh', 'application/x-sh'],
+    ['media/a.webm', 'video/webm'],
+    ['onto/a.ttl', 'text/turtle; charset=utf-8'],
+    ['data/a.csv', 'text/csv; charset=utf-8'],
     ['img/a.svg', 'image/svg+xml'],
     ['img/a.png', 'image/png'],
     ['img/a.jpg', 'image/jpeg'],
@@ -18,7 +22,6 @@ describe('contentTypeFor', () => {
     ['a.pdf', 'application/pdf'],
     ['sitemap.xml', 'application/xml'],
     ['notes.txt', 'text/plain; charset=utf-8'],
-    ['arch.drawio', 'application/xml'],
     ['_presentation.md', 'text/markdown; charset=utf-8'],
   ])('%s → %s', (path, type) => {
     expect(contentTypeFor(path)).toBe(type);
@@ -28,7 +31,7 @@ describe('contentTypeFor', () => {
     expect(contentTypeFor('IMG/A.PNG')).toBe('image/png');
   });
 
-  it.each(['Makefile', 'a.bin', 'dir.html/file', '.html.bak', 'x.'])('%s → application/octet-stream', (path) => {
+  it.each(['Makefile', 'arch.drawio', 'a.bin', 'dir.html/file', '.html.bak', 'x.'])('%s → application/octet-stream', (path) => {
     expect(contentTypeFor(path)).toBe('application/octet-stream');
   });
 });

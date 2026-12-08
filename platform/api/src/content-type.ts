@@ -1,8 +1,12 @@
 const TYPES: Record<string, string> = {
   html: 'text/html; charset=utf-8',
   css: 'text/css; charset=utf-8',
-  js: 'text/javascript; charset=utf-8',
-  json: 'application/json',
+  js: 'application/javascript; charset=utf-8',
+  json: 'application/json; charset=utf-8',
+  sh: 'application/x-sh',
+  webm: 'video/webm',
+  ttl: 'text/turtle; charset=utf-8',
+  csv: 'text/csv; charset=utf-8',
   svg: 'image/svg+xml',
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -14,7 +18,6 @@ const TYPES: Record<string, string> = {
   pdf: 'application/pdf',
   xml: 'application/xml',
   txt: 'text/plain; charset=utf-8',
-  drawio: 'application/xml',
   md: 'text/markdown; charset=utf-8',
 };
 

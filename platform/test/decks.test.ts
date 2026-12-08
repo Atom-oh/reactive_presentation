@@ -153,6 +153,12 @@ function lastCatalog(): Record<string, unknown>[] {
   return JSON.parse(String(puts.at(-1)!.args[0].input.Body));
 }
 
+function lastSitemapLocs(): string[] {
+  const puts = s3.commandCalls(PutObjectCommand).filter((c) => c.args[0].input.Key === 'meta/sitemap.xml');
+  expect(puts.length).toBeGreaterThan(0);
+  return [...String(puts.at(-1)!.args[0].input.Body).matchAll(/<loc>([^<]*)<\/loc>/g)].map((m) => m[1]);
+}
+
 beforeAll(() => {
   vi.stubEnv('AWS_REGION', 'ap-northeast-2');
   vi.stubEnv('AWS_ACCESS_KEY_ID', 'AKIDEXAMPLE');
@@ -160,6 +166,7 @@ beforeAll(() => {
   vi.stubEnv('TABLE_DECKS', 'Decks');
   vi.stubEnv('TABLE_VERSIONS', 'Versions');
   vi.stubEnv('BUCKET', 'remarp-bucket');
+  vi.stubEnv('BASE_URL', 'https://presentation.atomai.click');
   vi.stubEnv('USER_POOL_ID', 'pool-test');
 });
 afterAll(() => {
@@ -412,6 +419,12 @@ describe('PATCH /api/v1/decks/{slug}', () => {
     expect(r.json).toMatchObject(body);
     expect(decks.get('deck-a')).toMatchObject(body);
     expect(lastCatalog()[0]).toMatchObject({ slug: 'deck-a', title: 'T', entry: 'toc.html' });
+    expect(lastSitemapLocs()).toEqual(['https://presentation.atomai.click/', 'https://presentation.atomai.click/deck-a/']);
+  });
+
+  it('lists a changed entry directory in the sitemap', async () => {
+    await call('PATCH', '/api/v1/decks/deck-a', { token: 'owner', body: { entry: 'docs/index.html' } });
+    expect(lastSitemapLocs()).toContain('https://presentation.atomai.click/deck-a/docs/');
   });
 
   it.each([
@@ -551,6 +564,7 @@ describe('DELETE /api/v1/decks/{slug}', () => {
   beforeEach(() => {
     seedDeck({ slug: 'deck-a', headRev: 1, headVid: 'v1-aaaaaaaa', date: '2026-01-01' });
     seedDeck({ slug: 'deck-b', ownerSub: 'sub-stranger', editors: [], headRev: 1, headVid: 'v1-bbbbbbbb' });
+    seedDeck({ slug: 'draft-c' });
   });
 
   it('lets an admin delete someone else’s deck', async () => {
@@ -560,6 +574,7 @@ describe('DELETE /api/v1/decks/{slug}', () => {
     expect(edgeMap.remove).toHaveBeenCalledWith('deck-a');
     expect(decks.get('deck-a')!.deleted).toBe(true);
     expect(lastCatalog().map((d) => d.slug)).toEqual(['deck-b']);
+    expect(lastSitemapLocs()).toEqual(['https://presentation.atomai.click/', 'https://presentation.atomai.click/deck-b/']);
     expect((await call('GET', '/api/v1/decks/deck-a', { token: 'owner' })).statusCode).toBe(404);
   });
 
@@ -629,6 +644,7 @@ describe('POST /api/v1/decks/{slug}/takedown', () => {
     expect(hide.json).toEqual({ slug: 'deck-a', takenDown: true });
     expect(edgeMap.remove).toHaveBeenCalledWith('deck-a');
     expect(lastCatalog()).toEqual([]);
+    expect(lastSitemapLocs()).toEqual(['https://presentation.atomai.click/']);
     expect((await call('GET', '/api/v1/decks/deck-a', { token: 'stranger' })).statusCode).toBe(404);
     expect((await call('GET', '/api/v1/decks/deck-a/files', { token: 'stranger' })).statusCode).toBe(404);
     expect((await call('GET', '/api/v1/decks/deck-a', { token: 'editor' })).json.takenDown).toBe(true);
@@ -637,6 +653,7 @@ describe('POST /api/v1/decks/{slug}/takedown', () => {
     expect(show.statusCode).toBe(200);
     expect(edgeMap.put).toHaveBeenCalledWith('deck-a', 'd:v3-cccccccc');
     expect(lastCatalog().map((d) => d.slug)).toEqual(['deck-a']);
+    expect(lastSitemapLocs()).toEqual(['https://presentation.atomai.click/', 'https://presentation.atomai.click/deck-a/']);
   });
 
   it('refuses to unhide a deck deleted since the read: 409 and no KVS put', async () => {

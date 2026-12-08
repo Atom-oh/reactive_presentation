@@ -354,10 +354,11 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     const [sitemap] = puts('meta/sitemap.xml');
     expect(sitemap.args[0].input).toMatchObject({ ContentType: 'application/xml', CacheControl: 'public, max-age=300' });
     const xml = String(sitemap.args[0].input.Body);
-    expect(xml).toContain('<loc>https://presentation.atomai.click/deck-a/01-intro.html</loc>');
-    expect(xml).toContain('<loc>https://presentation.atomai.click/deck-a/index.html</loc>');
-    expect(xml).toContain('<loc>https://presentation.atomai.click/other/index.html</loc>');
-    expect(xml).not.toContain('theme.css');
+    expect([...xml.matchAll(/<loc>([^<]*)<\/loc>/g)].map((m) => m[1])).toEqual([
+      'https://presentation.atomai.click/',
+      'https://presentation.atomai.click/deck-a/',
+      'https://presentation.atomai.click/other/',
+    ]);
     const catalog = JSON.parse(String(puts('meta/catalog.json').at(-1)!.args[0].input.Body));
     expect(catalog.map((e: { slug: string }) => e.slug)).toEqual(['deck-a', 'other']);
   });
@@ -366,7 +367,7 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     vi.stubEnv('BASE_URL', 'https://example.test/');
     seedDeck({ slug: 'deck-a' });
     await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() });
-    expect(String(puts('meta/sitemap.xml')[0].args[0].input.Body)).toContain('<loc>https://example.test/deck-a/index.html</loc>');
+    expect(String(puts('meta/sitemap.xml')[0].args[0].input.Body)).toContain('<loc>https://example.test/deck-a/</loc>');
   });
 
   it('URL-encodes the copy source key', async () => {

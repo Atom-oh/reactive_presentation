@@ -451,12 +451,27 @@ describe('PATCH /api/v1/decks/{slug}', () => {
 describe('PUT /api/v1/decks/{slug}/editors', () => {
   beforeEach(() => {
     seedDeck({ slug: 'deck-a' });
+    const user = (email: string, sub: string, verified: string) => ({
+      Username: sub,
+      Attributes: [
+        { Name: 'email', Value: email },
+        { Name: 'email_verified', Value: verified },
+        { Name: 'sub', Value: sub },
+      ],
+    });
+    // Pages of matches per e-mail; each inner array is one ListUsers page.
+    const pool: Record<string, ReturnType<typeof user>[][]> = {
+      'new@x.io': [[user('new@x.io', 'sub-new', 'true')]],
+      'unverified@x.io': [[user('unverified@x.io', 'sub-unverified', 'false')]],
+      'mixed@x.io': [[user('mixed@x.io', 'sub-squatter', 'false'), user('mixed@x.io', 'sub-real', 'true')]],
+      'twice@x.io': [[user('twice@x.io', 'sub-1', 'true'), user('twice@x.io', 'sub-2', 'true')]],
+      'paged@x.io': [[user('paged@x.io', 'sub-squatter', 'false')], [user('paged@x.io', 'sub-paged', 'true')]],
+    };
     cognito.on(ListUsersCommand).callsFake(async (input) => {
-      const email = /^email = "(.*)"$/.exec(input.Filter)?.[1];
-      const sub = email === 'new@x.io' ? 'sub-new' : undefined;
-      return {
-        Users: sub ? [{ Username: 'u', Attributes: [{ Name: 'email', Value: email }, { Name: 'sub', Value: sub }] }] : [],
-      };
+      const email = /^email = "(.*)"$/.exec(input.Filter)?.[1] ?? '';
+      const pages = pool[email] ?? [[]];
+      const i = input.PaginationToken ? Number(input.PaginationToken) : 0;
+      return { Users: pages[i], PaginationToken: i + 1 < pages.length ? String(i + 1) : undefined };
     });
   });
 
@@ -485,6 +500,22 @@ describe('PUT /api/v1/decks/{slug}/editors', () => {
     expect(r.statusCode).toBe(400);
     expect(r.json.code).toBe('unknown_user');
     expect(decks.get('deck-a')!.editors).toEqual(['sub-editor']);
+  });
+
+  it.each(['unverified@x.io', 'twice@x.io'])('is 400 unknown_user unless exactly one verified user has %s', async (email) => {
+    const r = await call('PUT', '/api/v1/decks/deck-a/editors', { token: 'owner', body: { add: [email] } });
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe('unknown_user');
+    expect(decks.get('deck-a')!.editors).toEqual(['sub-editor']);
+  });
+
+  it.each([
+    ['mixed@x.io', 'sub-real'],
+    ['paged@x.io', 'sub-paged'],
+  ])('resolves %s to its one verified user, ignoring unverified duplicates', async (email, sub) => {
+    const r = await call('PUT', '/api/v1/decks/deck-a/editors', { token: 'owner', body: { add: [email] } });
+    expect(r.statusCode).toBe(200);
+    expect(r.json).toEqual({ editors: ['sub-editor', sub] });
   });
 
   it.each(['a"b@x.io', 'a\\b@x.io'])('rejects %s before calling Cognito', async (email) => {

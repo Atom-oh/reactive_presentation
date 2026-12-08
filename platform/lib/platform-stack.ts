@@ -80,6 +80,7 @@ export class PlatformStack extends Stack {
       useCognitoProvidedValues: true,
     });
 
+    // Seeds only at creation: CFN marks ImportSource "Updates are not supported", so editing kvs-seed.json later fails the update (no reseed, no replacement).
     const kvs = new cloudfront.KeyValueStore(this, 'Routes', {
       source: cloudfront.ImportSource.fromAsset(file('./edge/kvs-seed.json')),
     });

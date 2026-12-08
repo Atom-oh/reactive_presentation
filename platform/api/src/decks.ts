@@ -140,15 +140,29 @@ export async function patchDeck({ caller, params, body }: RouteContext): Promise
   return { status: 200, body: deckView(updated, true) };
 }
 
+/** Only a verified e-mail identifies a user: anyone can sign up or change to an unverified copy of it. */
 async function subForEmail(email: string): Promise<string> {
-  const r = await cognito().send(
-    new ListUsersCommand({ UserPoolId: requiredEnv('USER_POOL_ID'), Filter: `email = "${email}"`, Limit: 2 }),
-  );
-  const users = r.Users ?? [];
-  if (users.length !== 1) throw new HttpError(400, 'unknown_user', `unknown user: ${email}`);
-  const sub = users[0].Attributes?.find((a) => a.Name === 'sub')?.Value;
-  if (!sub) throw new HttpError(400, 'unknown_user', `unknown user: ${email}`);
-  return sub;
+  const subs: string[] = [];
+  let token: string | undefined;
+  do {
+    // ListUsers cannot filter on email_verified, so page through every e-mail match.
+    const r = await cognito().send(
+      new ListUsersCommand({
+        UserPoolId: requiredEnv('USER_POOL_ID'),
+        Filter: `email = "${email}"`,
+        Limit: 60,
+        PaginationToken: token,
+      }),
+    );
+    for (const u of r.Users ?? []) {
+      const attr = (name: string) => u.Attributes?.find((a) => a.Name === name)?.Value;
+      const sub = attr('sub');
+      if (sub && attr('email_verified') === 'true') subs.push(sub);
+    }
+    token = r.PaginationToken;
+  } while (token && subs.length < 2);
+  if (subs.length !== 1) throw new HttpError(400, 'unknown_user', `unknown user: ${email}`);
+  return subs[0];
 }
 
 export async function putEditors({ caller, params, body }: RouteContext): Promise<RouteResult> {

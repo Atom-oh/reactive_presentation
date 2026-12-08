@@ -401,6 +401,16 @@ describe('PATCH /api/v1/decks/{slug}', () => {
     expect(r.statusCode).toBe(400);
     expect(r.json.code).toBe('bad_request');
   });
+
+  it.each(['{"constructor":"x"}', '{"__proto__":{}}', '{"valueOf":1}', '{"hasOwnProperty":true}'])(
+    'rejects inherited key %s with 400 bad_request',
+    async (rawBody) => {
+      const r = await call('PATCH', '/api/v1/decks/deck-a', { token: 'owner', rawBody });
+      expect(r.statusCode).toBe(400);
+      expect(r.json.code).toBe('bad_request');
+      expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+    },
+  );
 });
 
 describe('PUT /api/v1/decks/{slug}/editors', () => {

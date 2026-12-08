@@ -131,9 +131,9 @@ export async function patchDeck({ caller, params, body }: RouteContext): Promise
   const keys = Object.keys(b);
   if (keys.length === 0) throw badRequest('nothing to update');
   for (const k of keys) {
-    const valid = PATCH_FIELDS[k];
-    if (!valid) throw badRequest(`unknown field: ${k}`);
-    if (!valid(b[k])) throw badRequest(`invalid ${k}`);
+    // hasOwn: keys like `constructor` or `__proto__` must not resolve to Object.prototype.
+    if (!Object.hasOwn(PATCH_FIELDS, k)) throw badRequest(`unknown field: ${k}`);
+    if (!PATCH_FIELDS[k](b[k])) throw badRequest(`invalid ${k}`);
   }
   // SAFETY: every key was checked against PATCH_FIELDS, whose validators match DeckItem's field types.
   const patch = b as DeckPatch;

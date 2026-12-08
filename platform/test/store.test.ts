@@ -17,7 +17,7 @@ afterAll(() => {
 });
 beforeEach(() => ddb.reset());
 
-// Every attribute in an expression must go through #name (date, level, duration, deleted are reserved words).
+// Every attribute in an expression must go through #name; DynamoDB rejects reserved words used bare.
 function expectOnlyAliases(expr: string, names: Record<string, string>) {
   const bare = expr
     .replace(/attribute_(not_)?exists|\bAND\b|\bOR\b|\bSET\b/g, '')

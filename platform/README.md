@@ -102,7 +102,15 @@ Compares the live GitHub Pages site with the platform host on the migrated set (
 python3 -I platform/scripts/verify-parity.py --old https://presentation.atomai.click --new <base> --repo .
 ```
 
-It prints `PASS n / FAIL n` and one line per failure, and exits non-zero on any failure. Paths with a `.` or `_` segment and deck `.md` sources must answer 404 on both hosts. Repository-internal files (`CLAUDE.md`, `README.md`, `ISSUES.md`, `CNAME`, `docs/`, `platform/` and so on) answer 200 on Pages and must answer 404 on the platform; they are listed as expected differences. A `Content-Type` mismatch is reported with both values for you to judge.
+It prints `PASS n / FAIL n` and one line per failure, and exits non-zero on any failure. Paths with a `.` or `_` segment must answer 404 on both hosts. These answer 200 on Pages, must answer 404 (or 301 to a 404) on the platform, and are listed as expected differences with a tag:
+- `internal`: repository-internal files (`CLAUDE.md`, `README.md`, `ISSUES.md`, `CNAME`, `docs/`, `platform/` and so on).
+- `deck-md`: deck `.md` sources, which stay private.
+- `readme-index`: folders Pages renders from a `README.md` because they have no `index.html`.
+- `extensionless`: `X` for `X.html` and extensionless files, because the platform redirects `X` to `X/`.
+
+`sitemap.xml` passes when it lists every page the Pages sitemap lists; extra pages are printed. A `Content-Type` mismatch is reported with both values.
+
+Run it once the edge has settled. A route takes about 30 seconds to answer consistently after an import, publish or delete; until then, 404s cached on some edge hosts show up as failures. The sitemap is cached for up to 5 minutes.
 
 Unit tests (no network): `python3 -B -m unittest discover -s platform/scripts -p 'test_verify_parity.py'`.
 

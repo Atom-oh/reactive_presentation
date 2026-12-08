@@ -1,0 +1,249 @@
+import { createHash } from 'node:crypto';
+import { CopyObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { canPublishAtAll, type Caller } from './auth.js';
+import { s3 } from './aws-clients.js';
+import { publishCatalog } from './catalog.js';
+import { contentTypeFor } from './content-type.js';
+import { canEdit, forbidden, loadVisibleDeck } from './deck-access.js';
+import { reconcileRoute } from './deck-route.js';
+import { isDeckRelativePath } from './decks.js';
+import { requiredEnv } from './env.js';
+import { HttpError } from './http-error.js';
+import { manifestKey, readManifest, type ManifestEntry } from './manifest.js';
+import { mapLimit } from './map-limit.js';
+import { parsePresentationMd } from './metadata.js';
+import { badRequest, objectBody, type Deps, type RouteContext, type RouteResult } from './route.js';
+import { publishSitemap } from './sitemap.js';
+import {
+  allOf,
+  commitHead,
+  DECK_NOT_DELETED,
+  findVersionByRequestId,
+  getDeck,
+  headVidIs,
+  updateDeck,
+  type DeckItem,
+  type VersionItem,
+} from './store.js';
+
+const S3_CONCURRENCY = 32;
+const PRESIGN_SECONDS = 15 * 60;
+const IMMUTABLE = 'public, max-age=31536000, immutable';
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+const blobKey = (sha256: string) => `blobs/${sha256}`;
+const sha256Hex = (text: string) => createHash('sha256').update(text).digest('hex');
+const byCodeUnit = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+const tooLarge = (message: string) => new HttpError(413, 'too_large', message);
+const badPath = (path: string) => new HttpError(400, 'bad_path', `bad path: ${JSON.stringify(path)}`);
+const staleBase = (headRev: number) => new HttpError(409, 'stale_base', 'base revision is not the head', { headRev });
+
+function envLimit(name: string, fallback: number): number {
+  const n = Number(process.env[name] || NaN);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+const limits = () => ({
+  files: envLimit('MAX_FILES', 2000),
+  fileBytes: envLimit('MAX_FILE_BYTES', 100 * 1024 * 1024),
+  versionBytes: envLimit('MAX_VERSION_BYTES', 1024 * 1024 * 1024),
+});
+
+type FileRef = { path: string; sha256: string; size: number };
+
+/** Validates `files`; sizes are read (and must be non-negative integers) only when `withSize`. */
+function parseFiles(raw: unknown, withSize: boolean): FileRef[] {
+  if (!Array.isArray(raw) || raw.length === 0) throw badRequest('files must be a non-empty array');
+  if (raw.length > limits().files) throw tooLarge(`more than ${limits().files} files`);
+  const seen = new Set<string>();
+  return raw.map((f: unknown) => {
+    const e = objectBody(f);
+    if (typeof e.path !== 'string') throw badRequest('path must be a string');
+    if (!isDeckRelativePath(e.path) || CONTROL_CHARS.test(e.path) || seen.has(e.path)) throw badPath(e.path);
+    seen.add(e.path);
+    if (typeof e.sha256 !== 'string' || !SHA256_HEX.test(e.sha256)) throw badRequest('sha256 must be 64 lowercase hex');
+    let size = 0;
+    if (withSize) {
+      if (typeof e.size !== 'number' || !Number.isSafeInteger(e.size) || e.size < 0) throw badRequest('invalid size');
+      size = e.size;
+    }
+    return { path: e.path, sha256: e.sha256, size };
+  });
+}
+
+function checkSizes(sizes: number[]): void {
+  const lim = limits();
+  if (sizes.some((s) => s > lim.fileBytes)) throw tooLarge(`a file is over ${lim.fileBytes} bytes`);
+  if (sizes.reduce((a, b) => a + b, 0) > lim.versionBytes) throw tooLarge(`version is over ${lim.versionBytes} bytes`);
+}
+
+/** Owner or editor of a live deck who may publish; a taken-down deck is refused (R13). */
+async function loadWritableDeck(slug: string, caller: Caller): Promise<DeckItem> {
+  const deck = await loadVisibleDeck(slug, caller);
+  if (!canEdit(deck, caller) || !canPublishAtAll(caller, process.env.PUBLISHER_GROUP)) throw forbidden();
+  if (deck.takenDown) throw new HttpError(403, 'taken_down');
+  return deck;
+}
+
+function isNotFound(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  if (e.name === 'NotFound' || e.name === 'NoSuchKey') return true;
+  const meta: unknown = '$metadata' in e ? e.$metadata : undefined;
+  return typeof meta === 'object' && meta !== null && 'httpStatusCode' in meta && meta.httpStatusCode === 404;
+}
+
+/** Stored size per blob hash; absent hashes map to undefined. */
+async function blobSizes(hashes: string[]): Promise<Map<string, number | undefined>> {
+  const bucket = requiredEnv('BUCKET');
+  const sizes = await mapLimit(hashes, S3_CONCURRENCY, async (h) => {
+    try {
+      const r = await s3().send(new HeadObjectCommand({ Bucket: bucket, Key: blobKey(h) }));
+      return r.ContentLength ?? 0;
+    } catch (e) {
+      if (isNotFound(e)) return undefined;
+      throw e;
+    }
+  });
+  return new Map(hashes.map((h, i) => [h, sizes[i]]));
+}
+
+export async function requestUploads({ caller, params, body }: RouteContext): Promise<RouteResult> {
+  const files = parseFiles(objectBody(body).files, true);
+  checkSizes(files.map((f) => f.size));
+  await loadWritableDeck(params.slug, caller);
+
+  const declared = new Map(files.map((f) => [f.sha256, f.size]));
+  const stored = await blobSizes([...declared.keys()]);
+  const bucket = requiredEnv('BUCKET');
+  const uploads = await Promise.all(
+    [...declared]
+      .filter(([h]) => stored.get(h) === undefined)
+      .map(async ([sha256, size]) => {
+        const checksum = Buffer.from(sha256, 'hex').toString('base64');
+        const put = new PutObjectCommand({
+          Bucket: bucket,
+          Key: blobKey(sha256),
+          ChecksumSHA256: checksum,
+          ContentLength: size,
+        });
+        // Kept as signed headers so S3 rejects a body whose SHA-256 or length differs from the key.
+        const url = await getSignedUrl(s3(), put, {
+          expiresIn: PRESIGN_SECONDS,
+          unhoistableHeaders: new Set(['x-amz-checksum-sha256']),
+        });
+        return { sha256, url, headers: { 'x-amz-checksum-sha256': checksum } };
+      }),
+  );
+  return { status: 200, body: { uploads } };
+}
+
+async function applyPresentationMeta(slug: string, vid: string, sha256: string): Promise<void> {
+  const obj = await s3().send(new GetObjectCommand({ Bucket: requiredEnv('BUCKET'), Key: blobKey(sha256) }));
+  const meta = parsePresentationMd((await obj.Body?.transformToString()) ?? '');
+  if (!meta) return;
+  const { title, ...rest } = meta;
+  try {
+    // Only the commit that is still head writes metadata, so a late older commit cannot overwrite a newer one.
+    await updateDeck(
+      slug,
+      { ...rest, title: title || undefined, updatedAt: new Date().toISOString() },
+      allOf(DECK_NOT_DELETED, headVidIs(vid)),
+    );
+  } catch (e) {
+    if (!(e instanceof HttpError && e.status === 409)) throw e;
+  }
+}
+
+/** Everything after the transaction; idempotent, so a requestId repeat runs it again (R17). */
+async function finishCommit(slug: string, vid: string, manifest: ManifestEntry[], deps: Deps): Promise<void> {
+  const md = manifest.find((e) => e.path === '_presentation.md');
+  if (md) await applyPresentationMeta(slug, vid, md.sha256);
+  await reconcileRoute(slug, deps);
+  await publishSitemap();
+  await publishCatalog();
+}
+
+async function repeatCommit(version: VersionItem, deps: Deps): Promise<RouteResult> {
+  await finishCommit(version.slug, version.vid, await readManifest(version.slug, version.vid), deps);
+  return { status: 200, body: { rev: version.rev, vid: version.vid } };
+}
+
+export async function commitVersion({ caller, params, body, deps }: RouteContext): Promise<RouteResult> {
+  const b = objectBody(body);
+  const baseRev = b.baseRev;
+  if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 0) throw badRequest('invalid baseRev');
+  if (typeof b.requestId !== 'string' || !UUID.test(b.requestId)) throw badRequest('requestId must be a UUID');
+  const requestId = b.requestId.toLowerCase();
+  const files = parseFiles(b.files, false);
+  const deck = await loadWritableDeck(params.slug, caller);
+  const slug = deck.slug;
+
+  const prior = await findVersionByRequestId(slug, requestId);
+  if (prior) return repeatCommit(prior, deps);
+  // Early check only; the transaction below is the real guard.
+  if (baseRev !== deck.headRev) throw staleBase(deck.headRev);
+
+  const stored = await blobSizes([...new Set(files.map((f) => f.sha256))]);
+  const missing = new Set<string>();
+  const manifest: ManifestEntry[] = [];
+  for (const { path, sha256 } of files) {
+    const size = stored.get(sha256);
+    if (size === undefined) missing.add(sha256);
+    else manifest.push({ path, sha256, size });
+  }
+  if (missing.size > 0) {
+    throw new HttpError(400, 'missing_blob', 'blobs are not uploaded', { missing: [...missing].sort() });
+  }
+  manifest.sort((x, y) => byCodeUnit(x.path, y.path));
+  checkSizes(manifest.map((e) => e.size));
+
+  const rev = baseRev + 1;
+  const vid = `v${rev}-${requestId.replace(/-/g, '').slice(0, 8)}`;
+  const bucket = requiredEnv('BUCKET');
+  // A losing commit leaves this prefix orphaned; it is never routed.
+  await mapLimit(manifest, S3_CONCURRENCY, (e) =>
+    s3().send(
+      new CopyObjectCommand({
+        Bucket: bucket,
+        Key: `decks/${slug}/${vid}/${e.path}`,
+        CopySource: `${bucket}/${blobKey(e.sha256).split('/').map(encodeURIComponent).join('/')}`,
+        MetadataDirective: 'REPLACE',
+        ContentType: contentTypeFor(e.path),
+        CacheControl: IMMUTABLE,
+      }),
+    ),
+  );
+  const manifestJson = JSON.stringify(manifest);
+  await s3().send(
+    new PutObjectCommand({
+      Bucket: bucket,
+      Key: manifestKey(slug, vid),
+      Body: manifestJson,
+      ContentType: 'application/json',
+    }),
+  );
+
+  const version: VersionItem = {
+    slug,
+    rev,
+    vid,
+    requestId,
+    createdBy: caller.sub,
+    createdAt: new Date().toISOString(),
+    contentHash: sha256Hex(manifestJson),
+    fileCount: manifest.length,
+    bytes: manifest.reduce((a, e) => a + e.size, 0),
+  };
+  if (!(await commitHead(version))) {
+    // A duplicate of this same request may have won.
+    const raced = await findVersionByRequestId(slug, requestId);
+    if (raced) return repeatCommit(raced, deps);
+    throw staleBase((await getDeck(slug))?.headRev ?? 0);
+  }
+  await finishCommit(slug, vid, manifest, deps);
+  return { status: 201, body: { rev, vid } };
+}

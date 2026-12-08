@@ -1,0 +1,612 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import {
+  CloudFrontKeyValueStoreClient,
+  ConflictException,
+  DescribeKeyValueStoreCommand,
+  PutKeyCommand,
+} from '@aws-sdk/client-cloudfront-keyvaluestore';
+import { TransactionCanceledException } from '@aws-sdk/client-dynamodb';
+import { CopyObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  QueryCommand,
+  ScanCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb';
+import { mockClient } from 'aws-sdk-client-mock';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { IdTokenVerifier } from '../api/src/auth.js';
+import { createEdgeMap, type EdgeMap } from '../api/src/edge-map.js';
+import { createHandler, type FunctionUrlRequest } from '../api/src/handler.js';
+import type { DeckItem, VersionItem } from '../api/src/store.js';
+import { conditionHolds } from './fake-condition.js';
+
+const ddb = mockClient(DynamoDBDocumentClient);
+const s3 = mockClient(S3Client);
+const kvsClient = mockClient(CloudFrontKeyValueStoreClient);
+
+const USERS: Record<string, Record<string, unknown>> = {
+  owner: { sub: 'sub-owner', name: 'Owner', email: 'owner@x.io' },
+  editor: { sub: 'sub-editor', name: 'Editor', email: 'editor@x.io' },
+  stranger: { sub: 'sub-stranger', name: 'Stranger', email: 'stranger@x.io' },
+  publisher: { sub: 'sub-owner', name: 'Owner', email: 'owner@x.io', 'cognito:groups': ['publishers'] },
+};
+const verifier: IdTokenVerifier = {
+  verify: async (t) => {
+    const claims = USERS[t];
+    if (!claims) throw new Error('bad token');
+    return claims;
+  },
+};
+
+const BUCKET = 'remarp-bucket';
+const MB = 1024 * 1024;
+const sha = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
+const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
+
+// In-memory tables and bucket behind the mocked clients.
+let decks: Map<string, DeckItem>;
+let versions: VersionItem[];
+let objects: Map<string, { body: string; size: number }>;
+let edgeMap: EdgeMap & { put: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> };
+let kvs: Map<string, string>;
+// Runs at the start of the next TransactWriteCommand: simulates a request that raced the commit.
+let beforeTransact: (() => Promise<void>) | undefined;
+
+const putBlob = (body: string, size = Buffer.byteLength(body)) => {
+  const h = sha(body);
+  objects.set(`blobs/${h}`, { body, size });
+  return h;
+};
+
+const canceled = (codes: string[]) =>
+  new TransactionCanceledException({
+    message: 'Transaction cancelled',
+    $metadata: {},
+    CancellationReasons: codes.map((Code) => ({ Code })),
+  });
+
+function installFakes() {
+  ddb.on(GetCommand).callsFake(async (input) => {
+    if (input.TableName === 'Decks') return { Item: structuredClone(decks.get(input.Key.slug)) };
+    return { Item: structuredClone(versions.find((v) => v.slug === input.Key.slug && v.rev === input.Key.rev)) };
+  });
+  ddb.on(QueryCommand).callsFake(async (input) => {
+    const vals = input.ExpressionAttributeValues;
+    let items = versions.filter((v) => v.slug === vals[':slug']);
+    if (vals[':requestId'] !== undefined) items = items.filter((v) => v.requestId === vals[':requestId']);
+    return { Items: structuredClone(items) };
+  });
+  ddb.on(ScanCommand).callsFake(async (input) => ({
+    Items: structuredClone(
+      [...decks.values()].filter((d) => conditionHolds(d, { ...input, ConditionExpression: input.FilterExpression })),
+    ),
+  }));
+  ddb.on(UpdateCommand).callsFake(async (input) => {
+    const cur = decks.get(input.Key.slug);
+    if (!cur) throw Object.assign(new Error('ccf'), { name: 'ConditionalCheckFailedException' });
+    if (!conditionHolds(cur, input)) {
+      throw Object.assign(new Error('ccf'), { name: 'ConditionalCheckFailedException', Item: structuredClone(cur) });
+    }
+    const next = applySet(cur, input);
+    decks.set(cur.slug, next);
+    return { Attributes: structuredClone(next) };
+  });
+  ddb.on(TransactWriteCommand).callsFake(async (input) => {
+    const race = beforeTransact;
+    beforeTransact = undefined;
+    await race?.();
+    const [{ Put: put }, { Update: update }] = input.TransactItems;
+    const putOk = !versions.some((v) => v.slug === put.Item.slug && v.rev === put.Item.rev);
+    const cur = decks.get(update.Key.slug);
+    const updateOk = cur !== undefined && conditionHolds(cur, update);
+    if (!putOk || !updateOk) {
+      throw canceled([putOk ? 'None' : 'ConditionalCheckFailed', updateOk ? 'None' : 'ConditionalCheckFailed']);
+    }
+    versions.push(structuredClone(put.Item));
+    decks.set(cur.slug, applySet(cur, update));
+    return {};
+  });
+  s3.on(HeadObjectCommand).callsFake(async (input) => {
+    const o = objects.get(input.Key);
+    if (!o) throw Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } });
+    return { ContentLength: o.size };
+  });
+  s3.on(CopyObjectCommand).callsFake(async (input) => {
+    const src = decodeURIComponent(String(input.CopySource).slice(BUCKET.length + 1));
+    const o = objects.get(src);
+    if (!o) throw Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' });
+    objects.set(input.Key, o);
+    return {};
+  });
+  s3.on(PutObjectCommand).callsFake(async (input) => {
+    objects.set(input.Key, { body: String(input.Body), size: Buffer.byteLength(String(input.Body)) });
+    return {};
+  });
+  s3.on(GetObjectCommand).callsFake(async (input) => {
+    const o = objects.get(input.Key);
+    if (!o) throw Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' });
+    return { Body: { transformToString: async () => o.body } };
+  });
+}
+
+function applySet(cur: DeckItem, input: Record<string, any>): DeckItem {
+  const next: Record<string, unknown> = { ...cur };
+  const set = String(input.UpdateExpression).replace(/^SET /, '');
+  for (const [, n, v] of set.matchAll(/(#\w+) = (:\w+)/g)) {
+    next[input.ExpressionAttributeNames[n]] = input.ExpressionAttributeValues[v];
+  }
+  // SAFETY: the fake only applies SETs that store.ts builds from DeckItem fields.
+  return next as DeckItem;
+}
+
+function seedDeck(d: Partial<DeckItem> & { slug: string }): DeckItem {
+  const item: DeckItem = {
+    ownerSub: 'sub-owner',
+    editors: ['sub-editor'],
+    title: d.slug,
+    tags: [],
+    entry: 'index.html',
+    headRev: 0,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    ...d,
+  };
+  decks.set(item.slug, item);
+  return item;
+}
+
+function req(method: string, path: string, token: string | undefined, body: unknown): FunctionUrlRequest {
+  return {
+    rawPath: path,
+    headers: token ? { 'x-remarp-token': token } : {},
+    body: JSON.stringify(body),
+    isBase64Encoded: false,
+    requestContext: { http: { method } },
+  };
+}
+
+let handle: ReturnType<typeof createHandler>;
+async function call(path: string, token: string | undefined, body: unknown) {
+  const res = await handle(req('POST', path, token, body));
+  return { ...res, json: res.body ? JSON.parse(res.body) : undefined };
+}
+const uploads = (body: unknown, token = 'owner', slug = 'deck-a') => call(`/api/v1/decks/${slug}/uploads`, token, body);
+const commit = (body: unknown, token = 'owner', slug = 'deck-a') => call(`/api/v1/decks/${slug}/versions`, token, body);
+
+const RID_A = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+const RID_B = 'ffeeddcc-bbaa-4999-8888-777766665555';
+
+const copies = () => s3.commandCalls(CopyObjectCommand).map((c) => c.args[0].input);
+const puts = (key: string) => s3.commandCalls(PutObjectCommand).filter((c) => c.args[0].input.Key === key);
+
+/** Seeds blobs for a small deck and returns the commit file list. */
+function deckFiles() {
+  return [
+    { path: 'index.html', sha256: putBlob('<html>index</html>') },
+    { path: 'common/theme.css', sha256: putBlob('body{}') },
+    { path: '01-intro.html', sha256: putBlob('<html>intro</html>') },
+  ];
+}
+
+beforeAll(() => {
+  vi.stubEnv('AWS_REGION', 'ap-northeast-2');
+  vi.stubEnv('AWS_ACCESS_KEY_ID', 'AKIDEXAMPLE');
+  vi.stubEnv('AWS_SECRET_ACCESS_KEY', 'secret');
+  vi.stubEnv('TABLE_DECKS', 'Decks');
+  vi.stubEnv('TABLE_VERSIONS', 'Versions');
+  vi.stubEnv('BUCKET', BUCKET);
+});
+afterAll(() => {
+  vi.unstubAllEnvs();
+  ddb.restore();
+  s3.restore();
+  kvsClient.restore();
+});
+beforeEach(() => {
+  ddb.reset();
+  s3.reset();
+  kvsClient.reset();
+  for (const k of ['PUBLISHER_GROUP', 'MAX_FILES', 'MAX_FILE_BYTES', 'MAX_VERSION_BYTES', 'BASE_URL']) vi.stubEnv(k, '');
+  decks = new Map();
+  versions = [];
+  objects = new Map();
+  kvs = new Map();
+  beforeTransact = undefined;
+  edgeMap = {
+    put: vi.fn(async (k: string, v: string) => void kvs.set(k, v)),
+    remove: vi.fn(async (k: string) => void kvs.delete(k)),
+  };
+  installFakes();
+  handle = createHandler({ verifier, edgeMap });
+});
+
+describe('POST /api/v1/decks/{slug}/uploads', () => {
+  it('returns presigned PUTs only for missing blobs, one per hash', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const have = putBlob('present');
+    const missing = sha('missing');
+    const r = await uploads({
+      files: [
+        { path: 'a.html', sha256: have, size: 7 },
+        { path: 'b.html', sha256: missing, size: 7 },
+        { path: 'c/b-copy.html', sha256: missing, size: 7 },
+      ],
+    });
+    expect(r.statusCode).toBe(200);
+    expect(r.json.uploads).toHaveLength(1);
+    const [u] = r.json.uploads;
+    expect(u.sha256).toBe(missing);
+    const checksum = Buffer.from(missing, 'hex').toString('base64');
+    expect(u.headers).toEqual({ 'x-amz-checksum-sha256': checksum });
+    const url = new URL(u.url);
+    expect(`${url.host}${url.pathname}`).toBe(`${BUCKET}.s3.ap-northeast-2.amazonaws.com/blobs/${missing}`);
+    expect(url.searchParams.get('X-Amz-Expires')).toBe('900');
+    // Signed headers, not query params: S3 rejects a body whose hash or length differ.
+    expect(url.searchParams.get('X-Amz-SignedHeaders')?.split(';')).toEqual(
+      expect.arrayContaining(['content-length', 'x-amz-checksum-sha256']),
+    );
+  });
+
+  it('answers 413 for 2,001 files without touching S3', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const files = Array.from({ length: 2001 }, (_, i) => ({ path: `f${i}.txt`, sha256: sha(String(i)), size: 1 }));
+    const r = await uploads({ files });
+    expect(r.statusCode).toBe(413);
+    expect(r.json.code).toBe('too_large');
+    expect(s3.commandCalls(HeadObjectCommand)).toHaveLength(0);
+  });
+
+  it('answers 413 for a file over 100 MB or a version over 1 GB', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const big = await uploads({ files: [{ path: 'a.mp4', sha256: sha('a'), size: 100 * MB + 1 }] });
+    expect(big.statusCode).toBe(413);
+    const many = Array.from({ length: 11 }, (_, i) => ({ path: `m${i}.mp4`, sha256: sha(String(i)), size: 100 * MB }));
+    expect((await uploads({ files: many })).statusCode).toBe(413);
+  });
+
+  it('reads the limits from env', async () => {
+    seedDeck({ slug: 'deck-a' });
+    vi.stubEnv('MAX_FILES', '2');
+    const files = ['a', 'b', 'c'].map((x) => ({ path: `${x}.txt`, sha256: sha(x), size: 1 }));
+    expect((await uploads({ files })).statusCode).toBe(413);
+  });
+
+  it('rejects bad paths and hashes', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const r = await uploads({ files: [{ path: '../x', sha256: sha('x'), size: 1 }] });
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe('bad_path');
+    const h = await uploads({ files: [{ path: 'x', sha256: 'ABC', size: 1 }] });
+    expect(h.json.code).toBe('bad_request');
+    const s = await uploads({ files: [{ path: 'x', sha256: sha('x'), size: -1 }] });
+    expect(s.json.code).toBe('bad_request');
+  });
+
+  it('is limited to owners and editors of a live deck', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const body = { files: [{ path: 'a.html', sha256: sha('a'), size: 1 }] };
+    expect((await uploads(body, 'editor')).statusCode).toBe(200);
+    expect((await uploads(body, 'stranger')).statusCode).toBe(403);
+    seedDeck({ slug: 'deck-t', takenDown: true });
+    expect((await uploads(body, 'owner', 'deck-t')).json.code).toBe('taken_down');
+    seedDeck({ slug: 'deck-d', deleted: true });
+    expect((await uploads(body, 'owner', 'deck-d')).statusCode).toBe(404);
+  });
+});
+
+describe('POST /api/v1/decks/{slug}/versions', () => {
+  it('commits a version: copies, manifest, records, route, sitemap and catalog', async () => {
+    seedDeck({ slug: 'deck-a' });
+    seedDeck({ slug: 'other', headRev: 1, headVid: 'v1-00000000' });
+    objects.set('manifests/other/v1-00000000.json', {
+      body: JSON.stringify([{ path: 'index.html', sha256: sha('o'), size: 1 }]),
+      size: 1,
+    });
+    const files = deckFiles();
+    const r = await commit({ baseRev: 0, requestId: RID_A, files });
+    expect(r.statusCode).toBe(201);
+    const vid = 'v1-0a1b2c3d';
+    expect(r.json).toEqual({ rev: 1, vid });
+
+    const byPath = Object.fromEntries(copies().map((c) => [c.Key, c]));
+    expect(byPath[`decks/deck-a/${vid}/common/theme.css`]).toMatchObject({
+      Bucket: BUCKET,
+      CopySource: `${BUCKET}/blobs/${files[1].sha256}`,
+      MetadataDirective: 'REPLACE',
+      ContentType: 'text/css; charset=utf-8',
+      CacheControl: 'public, max-age=31536000, immutable',
+    });
+    expect(byPath[`decks/deck-a/${vid}/index.html`].ContentType).toBe('text/html; charset=utf-8');
+    expect(copies()).toHaveLength(3);
+
+    const [manifestPut] = puts(`manifests/deck-a/${vid}.json`);
+    expect(manifestPut.args[0].input.ContentType).toBe('application/json');
+    const manifestBody = String(manifestPut.args[0].input.Body);
+    expect(JSON.parse(manifestBody).map((e: { path: string }) => e.path)).toEqual([
+      '01-intro.html',
+      'common/theme.css',
+      'index.html',
+    ]);
+    expect(JSON.parse(manifestBody)[1]).toEqual({ path: 'common/theme.css', sha256: files[1].sha256, size: 6 });
+
+    expect(versions).toHaveLength(1);
+    expect(versions[0]).toMatchObject({
+      slug: 'deck-a',
+      rev: 1,
+      vid,
+      requestId: RID_A,
+      createdBy: 'sub-owner',
+      fileCount: 3,
+      bytes: Buffer.byteLength('<html>index</html>body{}<html>intro</html>'),
+      contentHash: sha(manifestBody),
+    });
+    expect(decks.get('deck-a')).toMatchObject({ headRev: 1, headVid: vid });
+    expect(kvs.get('deck-a')).toBe(`d:${vid}`);
+
+    const [sitemap] = puts('meta/sitemap.xml');
+    expect(sitemap.args[0].input).toMatchObject({ ContentType: 'application/xml', CacheControl: 'public, max-age=300' });
+    const xml = String(sitemap.args[0].input.Body);
+    expect(xml).toContain('<loc>https://presentation.atomai.click/deck-a/01-intro.html</loc>');
+    expect(xml).toContain('<loc>https://presentation.atomai.click/deck-a/index.html</loc>');
+    expect(xml).toContain('<loc>https://presentation.atomai.click/other/index.html</loc>');
+    expect(xml).not.toContain('theme.css');
+    const catalog = JSON.parse(String(puts('meta/catalog.json').at(-1)!.args[0].input.Body));
+    expect(catalog.map((e: { slug: string }) => e.slug)).toEqual(['deck-a', 'other']);
+  });
+
+  it('uses BASE_URL for the sitemap', async () => {
+    vi.stubEnv('BASE_URL', 'https://example.test/');
+    seedDeck({ slug: 'deck-a' });
+    await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() });
+    expect(String(puts('meta/sitemap.xml')[0].args[0].input.Body)).toContain('<loc>https://example.test/deck-a/index.html</loc>');
+  });
+
+  it('URL-encodes the copy source key', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const h = putBlob('x');
+    await commit({ baseRev: 0, requestId: RID_A, files: [{ path: '소개.html', sha256: h }] });
+    expect(copies()[0]).toMatchObject({ CopySource: `${BUCKET}/blobs/${h}`, Key: 'decks/deck-a/v1-0a1b2c3d/소개.html' });
+  });
+
+  it('applies metadata from _presentation.md', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const files = [...deckFiles(), { path: '_presentation.md', sha256: putBlob(fixture('claude-code-fsi._presentation.md')) }];
+    expect((await commit({ baseRev: 0, requestId: RID_A, files })).statusCode).toBe(201);
+    expect(decks.get('deck-a')).toMatchObject({
+      title: 'Claude Code for FSI: 5호망 단말에서 AI 코딩 에이전트를 안전하게',
+      duration: 90,
+      level: 300,
+      lang: 'ko',
+      date: '2026-10-19',
+      headRev: 1,
+    });
+    expect(decks.get('deck-a')!.tags.length).toBeGreaterThan(1);
+  });
+
+  it('leaves metadata alone when _presentation.md has no remarp front matter', async () => {
+    seedDeck({ slug: 'deck-a', title: 'Kept' });
+    const files = [{ path: '_presentation.md', sha256: putBlob('# plain notes') }];
+    expect((await commit({ baseRev: 0, requestId: RID_A, files })).statusCode).toBe(201);
+    expect(decks.get('deck-a')!.title).toBe('Kept');
+  });
+
+  it('answers 200 with the same version for a repeated requestId and copies nothing new', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const body = { baseRev: 0, requestId: RID_A, files: deckFiles() };
+    const first = await commit(body);
+    const copied = copies().length;
+    const again = await commit(body);
+    expect(again.statusCode).toBe(200);
+    expect(again.json).toEqual(first.json);
+    expect(copies()).toHaveLength(copied);
+    expect(versions).toHaveLength(1);
+    // The repeat still reconciles the route.
+    expect(edgeMap.put).toHaveBeenCalledTimes(2);
+  });
+
+  it('matches requestIds case-insensitively and keeps the vid lowercase', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const files = deckFiles();
+    const r = await commit({ baseRev: 0, requestId: RID_A.toUpperCase(), files });
+    expect(r.json.vid).toBe('v1-0a1b2c3d');
+    expect((await commit({ baseRev: 0, requestId: RID_A, files })).statusCode).toBe(200);
+  });
+
+  it('finishes the post-commit steps on a retry after the route step failed', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    seedDeck({ slug: 'deck-a' });
+    edgeMap.put.mockRejectedValueOnce(new Error('kvs down'));
+    const body = { baseRev: 0, requestId: RID_A, files: deckFiles() };
+    expect((await commit(body)).statusCode).toBe(500);
+    expect(puts('meta/sitemap.xml')).toHaveLength(0);
+    const copied = copies().length;
+    const retry = await commit(body);
+    expect(retry.statusCode).toBe(200);
+    expect(kvs.get('deck-a')).toBe('d:v1-0a1b2c3d');
+    expect(puts('meta/sitemap.xml')).toHaveLength(1);
+    expect(copies()).toHaveLength(copied);
+    expect(log).toHaveBeenCalledOnce();
+    log.mockRestore();
+  });
+
+  it('does not re-apply metadata when repeating a version that is no longer head', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const md = (title: string) => putBlob(`---\nremarp: true\ntitle: ${title}\n---\n`);
+    const a = { baseRev: 0, requestId: RID_A, files: [{ path: '_presentation.md', sha256: md('First') }] };
+    await commit(a);
+    await commit({ baseRev: 1, requestId: RID_B, files: [{ path: '_presentation.md', sha256: md('Second') }] });
+    expect((await commit(a)).statusCode).toBe(200);
+    expect(decks.get('deck-a')).toMatchObject({ title: 'Second', headRev: 2 });
+    expect(kvs.get('deck-a')).toBe('d:v2-ffeeddcc');
+  });
+
+  it('answers 409 stale_base with the head rev when baseRev is behind', async () => {
+    seedDeck({ slug: 'deck-a', headRev: 1, headVid: 'v1-00000000' });
+    const r = await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() });
+    expect(r.statusCode).toBe(409);
+    expect(r.json).toMatchObject({ code: 'stale_base', headRev: 1 });
+    expect(copies()).toHaveLength(0);
+  });
+
+  it('lets only one of two commits on the same base win; the loser never routes', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const files = deckFiles();
+    let winner: Awaited<ReturnType<typeof commit>> | undefined;
+    beforeTransact = async () => {
+      winner = await commit({ baseRev: 0, requestId: RID_B, files });
+    };
+    const loser = await commit({ baseRev: 0, requestId: RID_A, files });
+    expect(winner!.statusCode).toBe(201);
+    expect(winner!.json.vid).toBe('v1-ffeeddcc');
+    expect(loser.statusCode).toBe(409);
+    expect(loser.json).toMatchObject({ code: 'stale_base', headRev: 1 });
+    expect(edgeMap.put.mock.calls).toEqual([['deck-a', 'd:v1-ffeeddcc']]);
+    expect(kvs.get('deck-a')).toBe('d:v1-ffeeddcc');
+    const prefixCount = (vid: string) => copies().filter((c) => c.Key!.startsWith(`decks/deck-a/${vid}/`)).length;
+    expect(prefixCount('v1-ffeeddcc')).toBe(files.length);
+    expect(prefixCount('v1-0a1b2c3d')).toBe(files.length);
+    expect(versions.map((v) => v.requestId)).toEqual([RID_B]);
+  });
+
+  it('answers 200 when a duplicate in-flight request with the same requestId wins the transaction', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const body = { baseRev: 0, requestId: RID_A, files: deckFiles() };
+    let inner: Awaited<ReturnType<typeof commit>> | undefined;
+    beforeTransact = async () => {
+      inner = await commit(body);
+    };
+    const outer = await commit(body);
+    expect(inner!.statusCode).toBe(201);
+    expect(outer.statusCode).toBe(200);
+    expect(outer.json).toEqual(inner!.json);
+  });
+
+  it('retries a KVS ConflictException through the real edge map and answers 201', async () => {
+    let etag = 0;
+    kvsClient.on(DescribeKeyValueStoreCommand).callsFake(async () => ({ ETag: `e${++etag}` }));
+    const conflict = () => new ConflictException({ message: 'etag mismatch', $metadata: {} });
+    kvsClient.on(PutKeyCommand).rejectsOnce(conflict()).rejectsOnce(conflict()).resolves({ ETag: 'next' });
+    handle = createHandler({
+      verifier,
+      edgeMap: createEdgeMap({
+        client: new CloudFrontKeyValueStoreClient({ region: 'us-east-1' }),
+        kvsArn: 'arn:aws:cloudfront::123456789012:key-value-store/test',
+      }),
+    });
+    seedDeck({ slug: 'deck-a' });
+    const r = await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() });
+    expect(r.statusCode).toBe(201);
+    const putCalls = kvsClient.commandCalls(PutKeyCommand).map((c) => c.args[0].input);
+    expect(putCalls).toHaveLength(3);
+    expect(putCalls.at(-1)).toMatchObject({ Key: 'deck-a', Value: `d:${r.json.vid}`, IfMatch: 'e3' });
+  });
+
+  it('answers 400 missing_blob listing the missing hashes', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const gone = sha('never uploaded');
+    const r = await commit({
+      baseRev: 0,
+      requestId: RID_A,
+      files: [...deckFiles(), { path: 'a.png', sha256: gone }, { path: 'b.png', sha256: gone }],
+    });
+    expect(r.statusCode).toBe(400);
+    expect(r.json).toMatchObject({ code: 'missing_blob', missing: [gone] });
+    expect(copies()).toHaveLength(0);
+  });
+
+  it('answers 413 when the stored blobs exceed the version limit', async () => {
+    vi.stubEnv('MAX_VERSION_BYTES', '10');
+    seedDeck({ slug: 'deck-a' });
+    const r = await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() });
+    expect(r.statusCode).toBe(413);
+    expect(copies()).toHaveLength(0);
+  });
+
+  it.each([
+    ['../x'],
+    ['a/../x'],
+    ['/abs.html'],
+    ['a\\b.html'],
+    ['a//b.html'],
+    ['./a.html'],
+    [''],
+    ['a\u0001.html'],
+  ])('rejects path %j with 400 bad_path', async (path) => {
+    seedDeck({ slug: 'deck-a' });
+    const r = await commit({ baseRev: 0, requestId: RID_A, files: [{ path, sha256: putBlob('x') }] });
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe('bad_path');
+  });
+
+  it('rejects duplicate paths with 400 bad_path', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const h = putBlob('x');
+    const r = await commit({ baseRev: 0, requestId: RID_A, files: [{ path: 'a', sha256: h }, { path: 'a', sha256: h }] });
+    expect(r.json.code).toBe('bad_path');
+  });
+
+  it.each([
+    ['a non-UUID requestId', { baseRev: 0, requestId: 'abc', files: [{ path: 'a', sha256: sha('a') }] }],
+    ['a negative baseRev', { baseRev: -1, requestId: RID_A, files: [{ path: 'a', sha256: sha('a') }] }],
+    ['a fractional baseRev', { baseRev: 0.5, requestId: RID_A, files: [{ path: 'a', sha256: sha('a') }] }],
+    ['no files', { baseRev: 0, requestId: RID_A, files: [] }],
+    ['a bad sha256', { baseRev: 0, requestId: RID_A, files: [{ path: 'a', sha256: 'z'.repeat(64) }] }],
+  ])('answers 400 bad_request for %s', async (_, body) => {
+    seedDeck({ slug: 'deck-a' });
+    const r = await commit(body);
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe('bad_request');
+  });
+
+  it('lets an editor commit and refuses a stranger', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const files = deckFiles();
+    expect((await commit({ baseRev: 0, requestId: RID_A, files }, 'stranger')).statusCode).toBe(403);
+    const r = await commit({ baseRev: 0, requestId: RID_A, files }, 'editor');
+    expect(r.statusCode).toBe(201);
+    expect(versions[0].createdBy).toBe('sub-editor');
+  });
+
+  it('honours PUBLISHER_GROUP', async () => {
+    vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+    seedDeck({ slug: 'deck-a' });
+    const files = deckFiles();
+    expect((await commit({ baseRev: 0, requestId: RID_A, files }, 'owner')).statusCode).toBe(403);
+    expect((await commit({ baseRev: 0, requestId: RID_A, files }, 'publisher')).statusCode).toBe(201);
+  });
+
+  it('refuses a taken-down deck with 403 taken_down and a deleted one with 404', async () => {
+    seedDeck({ slug: 'deck-t', takenDown: true });
+    seedDeck({ slug: 'deck-d', deleted: true });
+    const files = deckFiles();
+    const t = await commit({ baseRev: 0, requestId: RID_A, files }, 'owner', 'deck-t');
+    expect(t.statusCode).toBe(403);
+    expect(t.json.code).toBe('taken_down');
+    expect((await commit({ baseRev: 0, requestId: RID_A, files }, 'owner', 'deck-d')).statusCode).toBe(404);
+    expect((await commit({ baseRev: 0, requestId: RID_A, files }, 'stranger', 'deck-t')).statusCode).toBe(404);
+  });
+
+  it('answers 409 and never routes when a takedown lands before the transaction', async () => {
+    seedDeck({ slug: 'deck-a' });
+    beforeTransact = async () => {
+      decks.get('deck-a')!.takenDown = true;
+    };
+    const r = await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() });
+    expect(r.statusCode).toBe(409);
+    expect(r.json).toMatchObject({ code: 'stale_base', headRev: 0 });
+    expect(edgeMap.put).not.toHaveBeenCalled();
+    expect(versions).toHaveLength(0);
+  });
+
+  it('rethrows a transaction failure that is not a condition or conflict', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    seedDeck({ slug: 'deck-a' });
+    ddb.on(TransactWriteCommand).rejects(canceled(['ThrottlingError', 'None']));
+    expect((await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() })).statusCode).toBe(500);
+    log.mockRestore();
+  });
+});

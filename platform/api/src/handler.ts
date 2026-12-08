@@ -13,6 +13,7 @@ import {
 import { edgeMap } from './edge-map.js';
 import { HttpError } from './http-error.js';
 import type { Deps, Route } from './route.js';
+import { commitVersion, requestUploads } from './versions.js';
 
 /** The Function URL (payload v2) fields the API reads. */
 export type FunctionUrlRequest = {
@@ -36,6 +37,8 @@ export const routes: Route[] = [
   { method: 'GET', path: '/api/v1/decks/{slug}/files', run: getDeckFiles },
   { method: 'PUT', path: '/api/v1/decks/{slug}/editors', run: putEditors },
   { method: 'POST', path: '/api/v1/decks/{slug}/takedown', run: takedownDeck },
+  { method: 'POST', path: '/api/v1/decks/{slug}/uploads', run: requestUploads },
+  { method: 'POST', path: '/api/v1/decks/{slug}/versions', run: commitVersion },
 ];
 
 const HEADERS = { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' };
@@ -100,7 +103,7 @@ export function createHandler(overrides: Partial<Deps> = {}) {
       }
       throw new HttpError(404, 'not_found');
     } catch (e) {
-      if (e instanceof HttpError) return respond(e.status, { error: e.message, code: e.code });
+      if (e instanceof HttpError) return respond(e.status, { ...e.details, error: e.message, code: e.code });
       console.error(e);
       return respond(500, { error: 'internal error', code: 'internal' });
     }

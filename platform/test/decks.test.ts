@@ -15,6 +15,7 @@ import type { IdTokenVerifier } from '../api/src/auth.js';
 import type { EdgeMap } from '../api/src/edge-map.js';
 import { createHandler, type FunctionUrlRequest } from '../api/src/handler.js';
 import type { DeckItem, VersionItem } from '../api/src/store.js';
+import { conditionHolds } from './fake-condition.js';
 
 const ddb = mockClient(DynamoDBDocumentClient);
 const s3 = mockClient(S3Client);
@@ -49,20 +50,6 @@ let kvsCalls: { op: string; deck: DeckItem | undefined }[];
 
 const ccf = (item?: unknown) =>
   new ConditionalCheckFailedException({ message: 'condition failed', $metadata: {}, Item: item as never });
-
-// Evaluates the condition shapes store.ts emits: attribute_exists, not-flag, and `#a = :v` equality.
-function conditionHolds(cur: Record<string, unknown>, input: Record<string, any>): boolean {
-  const cond = String(input.ConditionExpression ?? '');
-  const names: Record<string, string> = input.ExpressionAttributeNames ?? {};
-  const values: Record<string, unknown> = input.ExpressionAttributeValues ?? {};
-  for (const [, n] of cond.matchAll(/attribute_not_exists\((#\w+)\) OR \1 <> :\w+/g)) {
-    if (cur[names[n]] === true) return false;
-  }
-  for (const [, n, v] of cond.matchAll(/(?<!\S)(#\w+) = (:\w+)/g)) {
-    if (JSON.stringify(cur[names[n]]) !== JSON.stringify(values[v])) return false;
-  }
-  return true;
-}
 
 function installFakes() {
   ddb.on(GetCommand).callsFake(async (input) => {
@@ -217,6 +204,8 @@ describe('authentication and dispatch', () => {
     ['PUT', '/api/v1/decks/deck-a/editors'],
     ['DELETE', '/api/v1/decks/deck-a'],
     ['POST', '/api/v1/decks/deck-a/takedown'],
+    ['POST', '/api/v1/decks/deck-a/uploads'],
+    ['POST', '/api/v1/decks/deck-a/versions'],
     ['GET', '/api/v1/nope'],
   ];
 

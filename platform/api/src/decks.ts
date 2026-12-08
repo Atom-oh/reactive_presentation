@@ -8,6 +8,7 @@ import { reconcileRoute } from './deck-route.js';
 import { canEdit, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound } from './deck-access.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
+import { readManifest } from './manifest.js';
 import { badRequest, isStringArray, objectBody, type RouteContext, type RouteResult } from './route.js';
 import { validateSlug } from './slug.js';
 import {
@@ -25,8 +26,6 @@ import {
 } from './store.js';
 
 const PRESIGN_SECONDS = 15 * 60;
-
-export type ManifestEntry = { path: string; sha256: string; size: number };
 
 function deckView(d: DeckItem, privileged: boolean) {
   const { ownerSub, editors, deleted: _deleted, ...pub } = d;
@@ -93,13 +92,7 @@ export async function getDeckFiles({ caller, params, query }: RouteContext): Pro
   if (!version) throw notFound();
 
   const bucket = requiredEnv('BUCKET');
-  const obj = await s3().send(new GetObjectCommand({ Bucket: bucket, Key: `manifests/${deck.slug}/${version.vid}.json` }));
-  const text = await obj.Body?.transformToString();
-  if (text === undefined) throw new Error(`empty manifest for ${deck.slug}/${version.vid}`);
-  const parsed: unknown = JSON.parse(text);
-  if (!Array.isArray(parsed)) throw new Error(`malformed manifest for ${deck.slug}/${version.vid}`);
-  // SAFETY: manifests are written only by the version commit as ManifestEntry[].
-  const manifest = parsed as ManifestEntry[];
+  const manifest = await readManifest(deck.slug, version.vid);
 
   const files = await Promise.all(
     manifest.map(async ({ path, sha256, size }) => ({

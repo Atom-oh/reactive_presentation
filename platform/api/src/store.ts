@@ -1,4 +1,11 @@
-import { GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import {
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  ScanCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb';
 import { dynamo } from './aws-clients.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
@@ -16,6 +23,7 @@ export type DeckItem = {
   level?: number;
   event?: string;
   date?: string;
+  lang?: string;
   headRev: number;
   headVid?: string;
   createdAt: string;
@@ -81,6 +89,13 @@ export const editorsUnchanged = (prev: string[]): DeckCondition => ({
   expression: '#cEditors = :cPrevEditors',
   names: { '#cEditors': 'editors' },
   values: { ':cPrevEditors': prev },
+});
+
+/** Guards writes that must only follow the commit that is still head. */
+export const headVidIs = (vid: string): DeckCondition => ({
+  expression: '#cHeadVid = :cHeadVid',
+  names: { '#cHeadVid': 'headVid' },
+  values: { ':cHeadVid': vid },
 });
 
 export function allOf(...conds: DeckCondition[]): DeckCondition {
@@ -185,4 +200,80 @@ export async function getVersion(slug: string, rev: number): Promise<VersionItem
   const r = await dynamo().send(new GetCommand({ TableName: versionsTable(), Key: { slug, rev }, ConsistentRead: true }));
   // SAFETY: the Versions table only holds VersionItem records.
   return (r.Item as VersionItem | undefined) ?? null;
+}
+
+/** The version a commit with this requestId produced, if any (consistent, so a quick retry sees it). */
+export async function findVersionByRequestId(slug: string, requestId: string): Promise<VersionItem | null> {
+  let start: Record<string, unknown> | undefined;
+  do {
+    const r = await dynamo().send(
+      new QueryCommand({
+        TableName: versionsTable(),
+        KeyConditionExpression: '#slug = :slug',
+        FilterExpression: '#requestId = :requestId',
+        ExpressionAttributeNames: { '#slug': 'slug', '#requestId': 'requestId' },
+        ExpressionAttributeValues: { ':slug': slug, ':requestId': requestId },
+        ConsistentRead: true,
+        ExclusiveStartKey: start,
+      }),
+    );
+    // SAFETY: the Versions table only holds VersionItem records.
+    const hit = (r.Items as VersionItem[] | undefined)?.[0];
+    if (hit) return hit;
+    start = r.LastEvaluatedKey;
+  } while (start);
+  return null;
+}
+
+// Condition failures, or two transactions on the same items colliding, mean another writer got there first.
+const LOST_RACE = new Set(['ConditionalCheckFailed', 'TransactionConflict']);
+
+/**
+ * Records `version` and moves the deck head to it in one transaction, only if the head is still
+ * `version.rev - 1` and the deck is live. Returns false when that guard fails.
+ */
+export async function commitHead(version: VersionItem): Promise<boolean> {
+  const guard = allOf(
+    { expression: '#cHeadRev = :cBaseRev', names: { '#cHeadRev': 'headRev' }, values: { ':cBaseRev': version.rev - 1 } },
+    DECK_NOT_DELETED,
+    DECK_NOT_TAKEN_DOWN,
+  );
+  try {
+    await dynamo().send(
+      new TransactWriteCommand({
+        TransactItems: [
+          { Put: { TableName: versionsTable(), Item: version, ConditionExpression: 'attribute_not_exists(rev)' } },
+          {
+            Update: {
+              TableName: decksTable(),
+              Key: { slug: version.slug },
+              UpdateExpression: 'SET #headRev = :rev, #headVid = :vid, #updatedAt = :now',
+              ConditionExpression: `attribute_exists(#slug) AND ${guard.expression}`,
+              ExpressionAttributeNames: {
+                '#slug': 'slug',
+                '#headRev': 'headRev',
+                '#headVid': 'headVid',
+                '#updatedAt': 'updatedAt',
+                ...guard.names,
+              },
+              ExpressionAttributeValues: {
+                ':rev': version.rev,
+                ':vid': version.vid,
+                ':now': version.createdAt,
+                ...guard.values,
+              },
+            },
+          },
+        ],
+      }),
+    );
+    return true;
+  } catch (e) {
+    if (e instanceof Error && e.name === 'TransactionCanceledException' && 'CancellationReasons' in e) {
+      const reasons = Array.isArray(e.CancellationReasons) ? e.CancellationReasons : [];
+      const codes: unknown[] = reasons.map((r: { Code?: unknown }) => r.Code);
+      if (codes.some((c) => typeof c === 'string' && LOST_RACE.has(c))) return false;
+    }
+    throw e;
+  }
 }

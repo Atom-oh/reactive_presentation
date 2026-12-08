@@ -176,6 +176,13 @@ class PublishExistingDeckTest(Base):
         self.assertEqual(len(ids), 2)
         self.assertEqual(ids[0], ids[1])
 
+    def test_a_network_error_does_not_use_up_the_stale_base_retries(self):
+        transient = ApiError(409, 'stale_base', {'code': 'stale_base', 'headRev': 1})
+        self.api.commit_errors = [NetworkError('reset'), transient, transient]
+        rev = publish.publish(self.api, self.folder(dict(DECK, **{'01-intro.html': b'v2'})), 'deck-a')
+        self.assertEqual(rev, 2)
+        self.assertEqual(len({c[2]['requestId'] for c in self.api.commits()}), 1)
+
     def test_vid_collision_retries_once_with_a_fresh_request_id(self):
         collision = ApiError(409, 'vid_collision', {'code': 'vid_collision'})
         self.api.commit_errors = [collision]

@@ -254,6 +254,16 @@ class RealRepositoryDryRunTest(Base):
                          {'common', 'favicon.png', 'CallOps', 'architecture-diagrams', 'eks-capabilities'})
         self.assertEqual(report.static['meta'], ['robots.txt'])
         self.assertEqual(report.static['hub'], ['404.html', 'index.html'])
+        for c in report.decks:
+            self.assertTrue(c.title and c.icon and c.description and c.tags, c.slug)
+        # The two decks without _presentation.md take all metadata from their cards.
+        cards = {c.slug: c for c in report.decks}
+        self.assertEqual(cards['eks-observability-ops'].duration, 120)
+        self.assertEqual(cards['checkpointless-training'].duration, 600)
+        self.assertEqual(cards['eks-observability-ops'].title, 'EKS Auto Mode & Karpenter 운영')
+        self.assertEqual(cards['checkpointless-training'].tags,
+                         ['SageMaker & HyperPod', 'Distributed Training', 'Checkpointless', 'Deep Research'])
+        self.assertEqual(len(cards['eks-observability-ops'].tags), 4)
         out = self.out.getvalue()
         if os.environ.get('REMARP_SHOW_DRY_RUN'):
             sys.stderr.write(out)

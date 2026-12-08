@@ -99,7 +99,8 @@ def _commit(api: Any, slug: str, base_rev: int, files: Sequence[manifest.Scanned
             request_id: Optional[str]) -> dict:
     rid = request_id or str(uuid.uuid4())
     body_files = [{'path': f.path, 'sha256': f.sha256} for f in files]
-    retries = 0
+    stale_retries = 0
+    transport_retries = 0
     fresh_id_used = False
     while True:
         try:
@@ -109,8 +110,8 @@ def _commit(api: Any, slug: str, base_rev: int, files: Sequence[manifest.Scanned
             if e.status == 409 and e.code == 'stale_base':
                 head = e.body.get('headRev') if isinstance(e.body, dict) else None
                 # Same head as our base: a transaction conflict, not a newer version.
-                if head == base_rev and retries < _TRANSIENT_RETRIES:
-                    retries += 1
+                if head == base_rev and stale_retries < _TRANSIENT_RETRIES:
+                    stale_retries += 1
                     continue
                 raise CommandExit('%s: the platform head is rev %s, not the base rev %d; nothing was published. '
                                   'Pull the head (remarp pull %s) and reapply your changes.'
@@ -120,14 +121,14 @@ def _commit(api: Any, slug: str, base_rev: int, files: Sequence[manifest.Scanned
                 fresh_id_used = True
                 rid = str(uuid.uuid4())
                 continue
-            if e.status >= 500 and retries < _TRANSIENT_RETRIES:
-                retries += 1
+            if e.status >= 500 and transport_retries < _TRANSIENT_RETRIES:
+                transport_retries += 1
                 continue
             raise
         except NetworkError:
-            if retries >= _TRANSIENT_RETRIES:
+            if transport_retries >= _TRANSIENT_RETRIES:
                 raise
-            retries += 1
+            transport_retries += 1
 
 
 def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = False,

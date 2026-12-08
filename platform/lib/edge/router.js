@@ -7,7 +7,7 @@ function queryString(qs) {
   for (const key in qs) {
     const q = qs[key];
     const values = q.multiValue ? q.multiValue.map((m) => m.value) : [q.value];
-    for (const v of values) parts.push(v === '' ? key : key + '=' + v);
+    for (let i = 0; i < values.length; i++) parts.push(values[i] === '' ? key : key + '=' + values[i]);
   }
   return parts.length ? '?' + parts.join('&') : '';
 }

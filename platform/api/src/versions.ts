@@ -58,15 +58,33 @@ const limits = () => ({
 
 type FileRef = { path: string; sha256: string; size: number };
 
+// One file or folder on a normalisation- or case-insensitive filesystem (macOS, Windows).
+const foldSegment = (s: string) => s.normalize('NFC').toUpperCase().toLowerCase();
+
+/** False when `path` or one of its folders matches an earlier path that is spelled differently. */
+function claimSpelling(spelled: Map<string, string>, path: string): boolean {
+  const parts = path.split('/');
+  for (let i = 1; i <= parts.length; i++) {
+    const prefix = parts.slice(0, i).join('/');
+    const key = parts.slice(0, i).map(foldSegment).join('/');
+    const other = spelled.get(key);
+    if (other !== undefined && other !== prefix) return false;
+    spelled.set(key, prefix);
+  }
+  return true;
+}
+
 /** Validates `files`; sizes are read (and must be non-negative integers) only when `withSize`. */
 function parseFiles(raw: unknown, withSize: boolean): FileRef[] {
   if (!Array.isArray(raw) || raw.length === 0) throw badRequest('files must be a non-empty array');
   if (raw.length > limits().files) throw tooLarge(`more than ${limits().files} files`);
   const seen = new Set<string>();
+  const spelled = new Map<string, string>();
   return raw.map((f: unknown) => {
     const e = objectBody(f);
     if (typeof e.path !== 'string') throw badRequest('path must be a string');
     if (!isDeckRelativePath(e.path) || CONTROL_CHARS.test(e.path) || seen.has(e.path)) throw badPath(e.path);
+    if (!claimSpelling(spelled, e.path)) throw badPath(e.path);
     seen.add(e.path);
     if (typeof e.sha256 !== 'string' || !SHA256_HEX.test(e.sha256)) throw badRequest('sha256 must be 64 lowercase hex');
     let size = 0;

@@ -11,6 +11,7 @@ const KVS = new Map<string, string>([
   ['catalog.json', 'm'],
   ['claude-code-fsi', 'd:v3-0a1b2c3d'],
   ['checkpointless-training', 'd:v1-11111111'],
+  ['vllm-on-eks', 'd:v2-22222222'],
   ['weird', 'zzz'],
 ]);
 
@@ -65,6 +66,27 @@ describe('router', () => {
     expect(await status('/claude-code-fsi/_presentation.md')).toBe(404);
     expect(await status('/claude-code-fsi/_presentation.v1%2Emd')).toBe(404);
     expect(await status('/claude-code-fsi/sub/NOTES.MD')).toBe(404);
+  });
+  it.each([
+    '/vllm-on-eks/_theme/x/logo.png',
+    '/claude-code-fsi/demo/scenarios/fee-calc/.claude/settings.json',
+    '/claude-code-fsi/demo/scenarios/fee-calc/src/__init__.py',
+    '/claude-code-fsi/.claude/',
+    '/common/_x.css',
+    '/common/sub/.hidden.js',
+    '/claude-code-fsi/%5Ftheme/logo.png',
+    '/claude-code-fsi/demo/%2Eclaude/settings.json',
+    '/common/%5fx.css',
+    '/claude-code-fsi/a%2F_b.png',
+    '/claude-code-fsi/bad%E0.png',
+  ])('answers 404 for a deck or static path with a . or _ segment: %s', async (u) => {
+    expect(await status(u)).toBe(404);
+  });
+  it('still routes hub and meta paths with _ segments', async () => {
+    expect(await uri('/assets/_astro/a.js')).toBe('/hub/assets/_astro/a.js');
+    expect(await uri('/_next/a.js')).toBe('/hub/_next/a.js');
+    expect(await uri('/claude-code-fsi/assets/a_b.png')).toBe('/decks/claude-code-fsi/v3-0a1b2c3d/assets/a_b.png');
+    expect(await uri('/common/theme_dark.css')).toBe('/static/common/theme_dark.css');
   });
   it('serves static markdown', async () => {
     expect(await uri('/CallOps/PLAN.md')).toBe('/static/CallOps/PLAN.md');

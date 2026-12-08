@@ -60,6 +60,19 @@ class ScanTest(unittest.TestCase):
         with self.assertRaises(CliError):
             manifest.scan(self.root)
 
+    def test_refuses_names_that_differ_only_in_case(self):
+        write(self.root, 'img/Logo.png', b'a')
+        write(self.root, 'img/logo.png', b'b')
+        with self.assertRaises(CliError) as cm:
+            manifest.scan(self.root)
+        self.assertIn('logo.png', str(cm.exception).lower())
+
+    def test_refuses_directories_that_differ_only_in_case(self):
+        write(self.root, 'Assets/a.png')
+        write(self.root, 'assets/a.png')
+        with self.assertRaises(CliError):
+            manifest.scan(self.root)
+
     def test_follows_a_file_symlink_inside_the_folder(self):
         write(self.root, 'rec/a.mp4', b'video')
         (self.root / 'assets').mkdir()

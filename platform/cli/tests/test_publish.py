@@ -260,6 +260,36 @@ class PullTest(Base):
             self.assertFalse(dest.exists())
             self.assertFalse((self.tmp / 'escape.html').exists())
 
+    def test_refuses_paths_that_are_one_file_on_macos_or_windows_before_downloading(self):
+        for a, b in (('caf\u00e9.html', 'cafe\u0301.html'), ('img/Logo.png', 'img/logo.png'),
+                     ('Docs/a.html', 'docs/b.html'), ('a.html', 'a.html')):
+            self.api.blobs.update({sha(b'1'): b'1', sha(b'2'): b'2'})
+            listing = {'rev': 1, 'vid': 'v1-x', 'files': [
+                {'path': p, 'sha256': sha(d), 'size': 1, 'url': 'https://s3.fake/get/' + sha(d)}
+                for p, d in ((a, b'1'), (b, b'2'))]}
+            self.api.s3_calls.clear()
+            with mock.patch.object(self.api, 'get', return_value=listing), \
+                    self.assertRaises(CliError, msg=(a, b)) as cm:
+                publish.pull(self.api, 'deck-a', self.tmp / 'out')
+            self.assertIn('same file', str(cm.exception))
+            self.assertEqual(self.api.s3_calls, [])
+            self.assertFalse((self.tmp / 'out').exists())
+
+    def test_a_symlinked_destination_is_a_cli_error(self):
+        (self.tmp / 'real').mkdir()
+        os.symlink(str(self.tmp / 'real'), str(self.tmp / 'link'))
+        with self.assertRaises(CliError):
+            publish.pull(self.api, 'deck-a', self.tmp / 'link')
+        self.assertEqual([p.name for p in self.tmp.iterdir() if 'remarp-pull' in p.name], [])
+
+    def test_filesystem_errors_become_cli_errors(self):
+        dest = self.tmp / 'out'
+        with mock.patch.object(Path, 'write_bytes', side_effect=PermissionError(13, 'Permission denied')):
+            with self.assertRaises(CliError) as cm:
+                publish.pull(self.api, 'deck-a', dest)
+        self.assertIn('Permission denied', str(cm.exception))
+        self.assertFalse(dest.exists())
+
     def test_refuses_a_body_whose_hash_differs(self):
         h = sha(DECK['index.html'])
         self.api.blobs[h] = b'tampered'
@@ -303,6 +333,15 @@ class CliTest(Base):
         code, err = self.run_cli('pull', 'deck-a')
         self.assertEqual(code, 0, err)
         self.assertTrue((self.tmp / 'deck-a' / 'index.html').is_file())
+
+    def test_pull_into_a_symlink_shows_an_error_not_a_traceback(self):
+        self.api.seed('deck-a', DECK)
+        (self.tmp / 'real').mkdir()
+        os.symlink(str(self.tmp / 'real'), str(self.tmp / 'link'))
+        code, err = self.run_cli('pull', 'deck-a', str(self.tmp / 'link'))
+        self.assertEqual(code, 1)
+        self.assertIn('remarp: error:', err)
+        self.assertNotIn('Traceback', err)
 
     def test_editors_add_and_remove(self):
         self.api.seed('deck-a', DECK)

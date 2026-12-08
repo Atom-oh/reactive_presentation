@@ -12,16 +12,27 @@ function queryString(qs) {
   return parts.length ? '?' + parts.join('&') : '';
 }
 
-function isMarkdown(uri) {
-  // S3 decodes the key, so %2E must not slip past the check.
-  let decoded = uri;
+// S3 decodes the key, so %2E, %5F and %2F must not slip past these checks; undecodable URIs are refused.
+function decodedUri(uri) {
   try {
-    decoded = decodeURIComponent(uri);
+    return decodeURIComponent(uri);
   } catch (e) {
-    return true;
+    return null;
   }
-  return decoded.toLowerCase().endsWith('.md');
 }
+
+function isMarkdown(uri) {
+  const decoded = decodedUri(uri);
+  return decoded === null || decoded.toLowerCase().endsWith('.md');
+}
+
+// Pages (Jekyll) serves no path with a segment starting with . or _ (R21).
+function hasHiddenSegment(uri) {
+  const decoded = decodedUri(uri);
+  return decoded === null || decoded.split('/').some((seg) => seg[0] === '.' || seg[0] === '_');
+}
+
+const NOT_FOUND = { statusCode: 404, statusDescription: 'Not Found' };
 
 async function handler(event) {
   const request = event.request;
@@ -52,11 +63,12 @@ async function handler(event) {
   let prefix = '/hub';
   let path = uri;
   if (value === 's') {
+    if (hasHiddenSegment(uri)) return NOT_FOUND;
     prefix = '/static';
   } else if (value === 'm') {
     prefix = '/meta';
   } else if (typeof value === 'string' && value.indexOf('d:') === 0 && value.length > 2) {
-    if (isMarkdown(uri)) return { statusCode: 404, statusDescription: 'Not Found' };
+    if (isMarkdown(uri) || hasHiddenSegment(uri)) return NOT_FOUND;
     prefix = '/decks/' + first + '/' + value.slice(2);
     path = rest;
   }

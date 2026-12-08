@@ -601,6 +601,21 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     expect(r.json.code).toBe('bad_path');
   });
 
+  it.each([
+    ['NFC and NFD forms', 'caf\u00e9.html', 'cafe\u0301.html'],
+    ['letter case', 'Logo.png', 'logo.png'],
+    ['full case folding', 'stra\u00dfe.html', 'STRASSE.html'],
+    ['folder case', 'Assets/a.png', 'assets/b.png'],
+    ['file and folder', 'notes', 'NOTES/a.html'],
+  ])('rejects paths that collide by %s with 400 bad_path', async (_, a, b) => {
+    seedDeck({ slug: 'deck-a' });
+    const files = [{ path: a, sha256: putBlob('1') }, { path: b, sha256: putBlob('2') }];
+    const r = await commit({ baseRev: 0, requestId: RID_A, files });
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe('bad_path');
+    expect(copies()).toHaveLength(0);
+  });
+
   it('rejects duplicate paths with 400 bad_path', async () => {
     seedDeck({ slug: 'deck-a' });
     const h = putBlob('x');
@@ -782,6 +797,17 @@ describe('POST /api/v1/admin/static', () => {
     expect(r.json.code).toBe('deck_route');
     expect(copies()).toHaveLength(0);
     expect(edgeMap.put).not.toHaveBeenCalled();
+  });
+
+  it('refuses paths that collide after NFC and case folding', async () => {
+    const files = [
+      { path: 'common/Theme.css', sha256: putBlob('a') },
+      { path: 'common/theme.css', sha256: putBlob('b') },
+    ];
+    const r = await staticCall({ files, target: 'static' });
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe('bad_path');
+    expect(copies()).toHaveLength(0);
   });
 
   it('answers 400 missing_blob before copying', async () => {

@@ -5,7 +5,7 @@ import hashlib
 import os
 import unicodedata
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from .session import CliError
 
@@ -56,6 +56,29 @@ def _hash_file(path: Path) -> tuple:
     return h.hexdigest(), size
 
 
+def _folded(segment: str) -> str:
+    return unicodedata.normalize('NFC', unicodedata.normalize('NFC', segment).casefold())
+
+
+def find_collision(paths: Iterable[str]) -> Optional[Tuple[str, str]]:
+    """Two paths that would be one file or folder on a normalisation- or case-insensitive filesystem."""
+    spelled: Dict[str, str] = {}
+    files: Dict[str, str] = {}
+    for path in paths:
+        full = '/'.join(_folded(p) for p in path.split('/'))
+        if full in files:
+            return files[full], path
+        files[full] = path
+        parts = path.split('/')
+        for i in range(1, len(parts) + 1):
+            prefix = '/'.join(parts[:i])
+            key = '/'.join(_folded(p) for p in parts[:i])
+            other = spelled.setdefault(key, prefix)
+            if other != prefix:
+                return other, prefix
+    return None
+
+
 def _inside(root: str, path: str) -> bool:
     return os.path.commonpath([root, path]) == root
 
@@ -65,7 +88,7 @@ def scan_files(folder: Path) -> List[ScannedFile]:
     if not folder.is_dir():
         raise CliError('%s is not a folder' % folder)
     root = os.path.realpath(str(folder))
-    found: Dict[str, ScannedFile] = {}
+    found: List[Tuple[str, str]] = []  # (raw relative path, disk path)
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = os.path.relpath(dirpath, root)
         for d in list(dirnames):
@@ -84,12 +107,15 @@ def scan_files(folder: Path) -> List[ScannedFile]:
                 raise CliError('%s is a symlink to outside the folder' % rel)
             if not os.path.isfile(disk):
                 continue  # sockets, FIFOs, broken links
-            path = unicodedata.normalize('NFC', rel)
-            if path in found:
-                raise CliError('%s and another file have the same name after Unicode normalisation' % rel)
-            sha256, size = _hash_file(Path(disk))
-            found[path] = ScannedFile(path, sha256, size, source=Path(disk))
-    return [found[p] for p in sorted(found)]
+            found.append((rel, disk))
+    clash = find_collision(rel for rel, _ in found)
+    if clash:
+        raise CliError('%s and %s would be the same file on macOS or Windows; rename one' % clash)
+    out = []
+    for rel, disk in found:
+        sha256, size = _hash_file(Path(disk))
+        out.append(ScannedFile(unicodedata.normalize('NFC', rel), sha256, size, source=Path(disk)))
+    return sorted(out, key=lambda f: f.path)
 
 
 def scan(folder: Path) -> List[dict]:

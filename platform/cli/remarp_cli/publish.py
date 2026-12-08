@@ -192,12 +192,25 @@ def _safe_relative(path: Any) -> str:
 def pull(api: Any, slug: str, dest: Path, rev: Optional[int] = None) -> int:
     """Downloads a version (default: head) into `dest`, which must be absent or empty; returns its rev."""
     dest = Path(dest)
+    try:
+        return _pull(api, slug, dest, rev)
+    except OSError as e:
+        raise CliError('cannot write %s: %s' % (e.filename or dest, e.strerror or e)) from e
+
+
+def _pull(api: Any, slug: str, dest: Path, rev: Optional[int]) -> int:
+    if dest.is_symlink():
+        raise CliError('%s is a symlink; pull into a real folder' % dest)
     if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
         raise CliError('%s already exists and is not an empty folder' % dest)
     suffix = '/files' if rev is None else '/files?rev=%d' % rev
     listing = api.get(deck_path(slug, suffix)) or {}
     files: List[Dict[str, Any]] = listing.get('files') or []
     paths = [_safe_relative(f.get('path')) for f in files]
+    clash = manifest.find_collision(paths)
+    if clash:
+        raise CliError('%s: %s and %s would be the same file on macOS or Windows; nothing was downloaded'
+                       % ((slug,) + clash))
 
     tmp = dest.parent / ('.%s.remarp-pull-%d' % (dest.name, os.getpid()))
     shutil.rmtree(str(tmp), ignore_errors=True)

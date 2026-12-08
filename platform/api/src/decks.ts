@@ -199,8 +199,11 @@ export async function takedownDeck({ caller, params, body, deps }: RouteContext)
   if (typeof b.hidden !== 'boolean') throw badRequest('hidden must be a boolean');
   const deck = await loadDeck(params.slug);
   // State first, then the edge follows DynamoDB (a deck deleted since the read fails here with 409).
-  await updateDeck(deck.slug, { takenDown: b.hidden, updatedAt: new Date().toISOString() }, DECK_NOT_DELETED);
+  // Repeating the current state skips the write but still reconciles (R16), so a retry clears a failed KVS step.
+  if ((deck.takenDown ?? false) !== b.hidden) {
+    await updateDeck(deck.slug, { takenDown: b.hidden, updatedAt: new Date().toISOString() }, DECK_NOT_DELETED);
+  }
   await reconcileRoute(deck.slug, deps);
   await publishCatalog();
-  return { status: 204 };
+  return { status: 200, body: { slug: deck.slug, takenDown: b.hidden } };
 }

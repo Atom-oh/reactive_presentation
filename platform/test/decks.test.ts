@@ -605,7 +605,8 @@ describe('POST /api/v1/decks/{slug}/takedown', () => {
 
   it('hides and restores a deck at the edge and in the catalog', async () => {
     const hide = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: true } });
-    expect(hide.statusCode).toBe(204);
+    expect(hide.statusCode).toBe(200);
+    expect(hide.json).toEqual({ slug: 'deck-a', takenDown: true });
     expect(edgeMap.remove).toHaveBeenCalledWith('deck-a');
     expect(lastCatalog()).toEqual([]);
     expect((await call('GET', '/api/v1/decks/deck-a', { token: 'stranger' })).statusCode).toBe(404);
@@ -613,7 +614,7 @@ describe('POST /api/v1/decks/{slug}/takedown', () => {
     expect((await call('GET', '/api/v1/decks/deck-a', { token: 'editor' })).json.takenDown).toBe(true);
 
     const show = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: false } });
-    expect(show.statusCode).toBe(204);
+    expect(show.statusCode).toBe(200);
     expect(edgeMap.put).toHaveBeenCalledWith('deck-a', 'd:v3-cccccccc');
     expect(lastCatalog().map((d) => d.slug)).toEqual(['deck-a']);
   });
@@ -632,7 +633,7 @@ describe('POST /api/v1/decks/{slug}/takedown', () => {
     decks.set('deck-a', { ...decks.get('deck-a')!, takenDown: true });
     raceBeforeUpdate = () => decks.set('deck-a', { ...decks.get('deck-a')!, headRev: 4, headVid: 'v4-dddddddd' });
     const r = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: false } });
-    expect(r.statusCode).toBe(204);
+    expect(r.statusCode).toBe(200);
     expect(edgeMap.put).toHaveBeenCalledWith('deck-a', 'd:v4-dddddddd');
   });
 
@@ -650,9 +651,34 @@ describe('POST /api/v1/decks/{slug}/takedown', () => {
       expect((await call('DELETE', '/api/v1/decks/deck-a', { token: 'admin' })).statusCode).toBe(204);
     };
     const r = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: false } });
-    expect(r.statusCode).toBe(204);
+    expect(r.statusCode).toBe(200);
     expect(decks.get('deck-a')).toMatchObject({ takenDown: false, deleted: true });
     expect(kvs.has('deck-a')).toBe(false);
+  });
+
+  it('re-hiding a hidden deck is 200, writes nothing and reconciles the key away', async () => {
+    decks.set('deck-a', { ...decks.get('deck-a')!, takenDown: true });
+    kvs.set('deck-a', 'd:v3-cccccccc');
+    const r = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: true } });
+    expect(r.statusCode).toBe(200);
+    expect(r.json).toEqual({ slug: 'deck-a', takenDown: true });
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+    expect(kvs.has('deck-a')).toBe(false);
+    expect(lastCatalog()).toEqual([]);
+  });
+
+  it('a hide retry after a failed KVS step leaves the key absent', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    kvs.set('deck-a', 'd:v3-cccccccc');
+    edgeMap.remove.mockRejectedValueOnce(new Error('kvs down'));
+    const first = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: true } });
+    expect(first.statusCode).toBe(500);
+    expect(decks.get('deck-a')!.takenDown).toBe(true);
+    expect(kvs.get('deck-a')).toBe('d:v3-cccccccc');
+    const retry = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: true } });
+    expect(retry.statusCode).toBe(200);
+    expect(kvs.has('deck-a')).toBe(false);
+    log.mockRestore();
   });
 
   it('requires a boolean hidden', async () => {

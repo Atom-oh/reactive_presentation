@@ -124,7 +124,16 @@ describe('PlatformStack', () => {
     expect(orpCfg.QueryStringsConfig.QueryStringBehavior).toBe('all');
     expect(orpCfg.HeadersConfig.HeaderBehavior).toBe('whitelist');
     const headers = (orpCfg.HeadersConfig.Headers as string[]).map((h) => h.toLowerCase()).sort();
-    expect(headers).toEqual(['content-type', 'x-amz-content-sha256', 'x-remarp-token']);
+    expect(headers).toEqual(['content-type', 'x-remarp-token']);
+  });
+
+  it('never lists x-amz-content-sha256 in any origin request policy', () => {
+    const policies = ofType('AWS::CloudFront::OriginRequestPolicy');
+    expect(policies.length).toBeGreaterThan(0);
+    for (const [, orp] of policies) {
+      const headers: string[] = orp.Properties.OriginRequestPolicyConfig.HeadersConfig.Headers ?? [];
+      expect(headers.map((h) => h.toLowerCase())).not.toContain('x-amz-content-sha256');
+    }
   });
 
   it('runs the router on the default behavior with the KVS id substituted', () => {

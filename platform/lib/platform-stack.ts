@@ -144,11 +144,8 @@ export class PlatformStack extends Stack {
       comment: 'Remarp API: querystrings and the API headers only',
       queryStringBehavior: cloudfront.OriginRequestQueryStringBehavior.all(),
       // Never authorization or host: OAC signs the origin request itself.
-      headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(
-        'x-remarp-token',
-        'x-amz-content-sha256',
-        'content-type',
-      ),
+      // CloudFront signs with the viewer's x-amz-content-sha256; the header can't be in an origin request policy.
+      headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList('x-remarp-token', 'content-type'),
       cookieBehavior: cloudfront.OriginRequestCookieBehavior.none(),
     });
 

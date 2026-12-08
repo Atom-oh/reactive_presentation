@@ -2,6 +2,8 @@
 import hashlib
 import importlib.util
 import os
+import http.server
+import threading
 import unittest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -228,6 +230,114 @@ class Retry(unittest.TestCase):
             raise OSError('reset')
         with self.assertRaises(OSError):
             vp.with_retry(always, attempts=2, sleep=lambda s: None)
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        srv = self.server
+        srv.hits[self.path] = srv.hits.get(self.path, 0) + 1
+        n = srv.hits[self.path]
+        if self.path == '/redir':
+            self.send_response(301)
+            self.send_header('Location', '/target')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path == '/throttle' and n == 1:
+            self.send_response(429)
+            self.send_header('Retry-After', '2')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path == '/alwaysbusy':
+            self.send_response(503)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path == '/truncated' and n == 1:
+            self.send_response(200)
+            self.send_header('Content-Length', '100')
+            self.end_headers()
+            self.wfile.write(b'short')
+            self.close_connection = True
+        else:
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'ok')
+
+
+class Fetcher(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+        cls.srv.hits = {}
+        cls.base = 'http://127.0.0.1:%d' % cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def setUp(self):
+        self.srv.hits.clear()
+        self.sleeps = []
+        self.fetch = vp.make_fetcher(5, sleep=self.sleeps.append)
+
+    def test_redirect_returned_not_followed(self):
+        r = self.fetch(self.base, '/redir')
+        self.assertEqual(r.status, 301)
+        self.assertEqual(r.headers['location'], '/target')
+        self.assertNotIn('/target', self.srv.hits)
+
+    def test_429_retried_honouring_retry_after(self):
+        r = self.fetch(self.base, '/throttle')
+        self.assertEqual((r.status, r.body), (200, b'ok'))
+        self.assertEqual(self.srv.hits['/throttle'], 2)
+        self.assertEqual(self.sleeps, [2])
+
+    def test_incomplete_read_retried(self):
+        r = self.fetch(self.base, '/truncated')
+        self.assertEqual((r.status, r.body), (200, b'ok'))
+        self.assertEqual(self.srv.hits['/truncated'], 2)
+
+    def test_exhausted_retries_raise_fetch_error(self):
+        with self.assertRaises(vp.FetchError) as cm:
+            self.fetch(self.base, '/alwaysbusy')
+        self.assertIn('503', str(cm.exception))
+        self.assertEqual(self.srv.hits['/alwaysbusy'], 3)
+
+    def test_retry_after_is_capped(self):
+        self.assertEqual(vp.retry_delay('9999', 1), vp.MAX_RETRY_AFTER)
+        self.assertEqual(vp.retry_delay(None, 2), 1.0)
+        self.assertEqual(vp.retry_delay('junk', 1), 0.5)
+
+    def test_fetch_error_is_not_a_parity_mismatch(self):
+        plan = vp.build_plan(['index.html'], [], ())
+
+        def fetch(base, path):
+            raise vp.FetchError('gave up')
+        res = vp.run(plan, 'OLD', 'NEW', fetch, lambda p: b'', workers=2)
+        self.assertTrue(all('fetch error' in m for m in res.failures))
+
+
+class Coverage(unittest.TestCase):
+    def test_summary_reports_counts(self):
+        res = vp.Result(1, [], [])
+        text = vp.summary(res, {'decks': 13, 'static files': 5, 'requests': 40})
+        self.assertIn('decks=13', text.splitlines()[1])
+        self.assertIn('requests=40', text.splitlines()[1])
+
+    def test_coverage_failures(self):
+        tracked = ['index.html', 'a/index.html']
+        self.assertEqual(vp.coverage_failures([], {}), ['no deck covered: the hub yields zero decks'])
+        self.assertEqual(vp.coverage_failures(['a'], {}), [])
+        fails = vp.coverage_failures(['a'], {'b': 'the hub links to b/ but there is no such folder'})
+        self.assertEqual(len(fails), 1)
+        self.assertIn('b', fails[0])
+        self.assertEqual(vp.untracked_decks(['a', 'b'], tracked), ['b'])
 
 
 if __name__ == '__main__':

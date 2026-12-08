@@ -9,7 +9,9 @@ Only GET requests, no redirects followed, no credentials. The migrated set comes
 import argparse
 import hashlib
 import html
+import http.client
 import os
+import pathlib
 import posixpath
 import re
 import subprocess
@@ -28,20 +30,36 @@ Response = namedtuple('Response', 'status headers body')  # headers: lowercase k
 Result = namedtuple('Result', 'passed failures expected_differences')
 
 
+MAX_RETRY_AFTER = 10
+
+
+class FetchError(Exception):
+    """A request that never produced a usable response; distinct from a parity mismatch."""
+
+
 class _Transient(OSError):
     def __init__(self, response):
         super().__init__('HTTP %d' % response.status)
         self.response = response
+        self.retry_after = response.headers.get('retry-after')
+
+
+def retry_delay(retry_after, attempt):
+    """Seconds to wait: a numeric Retry-After (capped), else linear backoff."""
+    try:
+        return min(float(retry_after), MAX_RETRY_AFTER) if retry_after is not None else 0.5 * attempt
+    except ValueError:
+        return 0.5 * attempt
 
 
 def with_retry(fn, attempts=3, sleep=time.sleep):
     for i in range(attempts):
         try:
             return fn()
-        except OSError:
+        except (OSError, http.client.HTTPException) as e:
             if i == attempts - 1:
                 raise
-            sleep(0.5 * (i + 1))
+            sleep(retry_delay(getattr(e, 'retry_after', None), i + 1))
 
 
 def norm_content_type(value):
@@ -219,8 +237,10 @@ def run(plan, old_base, new_base, fetch, read_local, workers=8):
         label, go = task
         try:
             return label, go()
+        except FetchError as e:
+            return label, (['%s: fetch error: %s' % (label, e)], False)
         except Exception as e:  # a request that never completes is a failure, not a crash
-            return label, (['%s: request error: %s' % (label, e)], False)
+            return label, (['%s: fetch error: %s' % (label, e)], False)
     passed, failures, diffs = 0, [], []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for label, (fails, is_diff) in pool.map(execute, tasks):
@@ -233,8 +253,22 @@ def run(plan, old_base, new_base, fetch, read_local, workers=8):
     return Result(passed, failures, diffs)
 
 
-def summary(res):
-    lines = ['PASS %d / FAIL %d' % (res.passed, len(res.failures))] + list(res.failures)
+def coverage_failures(decks, problems):
+    out = ['%s: %s' % (slug, msg) for slug, msg in sorted(problems.items())]
+    if not decks:
+        out.insert(0, 'no deck covered: the hub yields zero decks')
+    return out
+
+
+def untracked_decks(decks, tracked):
+    return [d for d in decks if not any(p.startswith(d + '/') for p in tracked)]
+
+
+def summary(res, counts=None):
+    lines = ['PASS %d / FAIL %d' % (res.passed, len(res.failures))]
+    if counts:
+        lines.append('Coverage: ' + ', '.join('%s=%d' % kv for kv in counts.items()))
+    lines += list(res.failures)
     if res.expected_differences:
         lines.append('Expected differences (200 on old, 404 on new): %d' % len(res.expected_differences))
         lines += ['  ' + p for p in res.expected_differences]
@@ -246,7 +280,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def make_fetcher(timeout=30):
+def make_fetcher(timeout=30, sleep=time.sleep):
     opener = urllib.request.build_opener(_NoRedirect())
 
     def fetch(base, path):
@@ -257,13 +291,13 @@ def make_fetcher(timeout=30):
                     resp = Response(r.status, {k.lower(): v for k, v in r.headers.items()}, r.read())
             except urllib.error.HTTPError as e:  # 3xx (not followed), 4xx and 5xx
                 resp = Response(e.code, {k.lower(): v for k, v in e.headers.items()}, e.read())
-            if resp.status >= 500:
+            if resp.status >= 500 or resp.status == 429:
                 raise _Transient(resp)
             return resp
         try:
-            return with_retry(once)
-        except _Transient as t:
-            return t.response
+            return with_retry(once, sleep=sleep)
+        except (OSError, http.client.HTTPException) as e:
+            raise FetchError('%s%s: %s: %s' % (base, path, type(e).__name__, e))
     return fetch
 
 
@@ -291,16 +325,21 @@ def main(argv=None):
     tracked = [p for p in out.decode('utf-8').split('\0') if p]
     with open(os.path.join(repo, 'index.html'), encoding='utf-8') as fh:
         cards = importer.parse_hub_cards(fh.read())
-    decks = [c.slug for c in cards
-             if importer.SLUG.match(c.slug) and c.slug not in importer.STATIC_PREFIXES
-             and any(p.startswith(c.slug + '/') for p in tracked)]
+    selected, problems = importer.select_decks(pathlib.Path(repo), cards)
+    decks = [c.slug for c in selected]
+    for slug in untracked_decks(decks, tracked):
+        problems[slug] = 'the hub links to %s/ but git tracks no files there' % slug
+    decks = [d for d in decks if d not in problems]
     plan = build_plan(tracked, decks, importer.STATIC_PREFIXES)
 
     def read_local(p):
         with open(os.path.join(repo, p), 'rb') as fh:
             return fh.read()
     res = run(plan, args.old, args.new, make_fetcher(args.timeout), read_local, args.workers)
-    print(summary(res))
+    res = res._replace(failures=coverage_failures(decks, problems) + res.failures)
+    counts = {'decks': len(decks), 'static files': sum(1 for f in plan.files if f.split('/')[0] in importer.STATIC_PREFIXES),
+              'migrated files': len(plan.files), 'requests': len(plan.requests())}
+    print(summary(res, counts))
     return 1 if res.failures else 0
 
 

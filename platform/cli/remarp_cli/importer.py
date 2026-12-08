@@ -244,6 +244,20 @@ def _fail(report: ImportReport, slug: str, message: str, code: int = 1) -> None:
     print('%s: FAILED: %s' % (slug, message))
 
 
+def select_decks(root: Path, cards: List[HubCard]) -> tuple:
+    """The hub cards that name an importable deck folder, and the failure message per slug that does not."""
+    decks: List[HubCard] = []
+    failures: Dict[str, str] = {}
+    for card in cards:
+        if not SLUG.match(card.slug) or card.slug in STATIC_PREFIXES:
+            failures[card.slug] = 'not a valid deck slug'
+        elif not (root / card.slug).is_dir():
+            failures[card.slug] = 'the hub links to %s/ but there is no such folder' % card.slug
+        else:
+            decks.append(card)
+    return decks, failures
+
+
 def run(api: Any, repo_root: Path, dry_run: bool = False) -> ImportReport:
     root = Path(repo_root)
     hub = root / 'index.html'
@@ -253,14 +267,9 @@ def run(api: Any, repo_root: Path, dry_run: bool = False) -> ImportReport:
     statics = static_files(root)
     report.static = {t: [f.path for f in files] for t, files in statics.items()}
 
-    decks: List[HubCard] = []
-    for card in report.decks:
-        if not SLUG.match(card.slug) or card.slug in STATIC_PREFIXES:
-            _fail(report, card.slug, 'not a valid deck slug')
-        elif not (root / card.slug).is_dir():
-            _fail(report, card.slug, 'the hub links to %s/ but there is no such folder' % card.slug)
-        else:
-            decks.append(card)
+    decks, failures = select_decks(root, report.decks)
+    for slug, message in failures.items():
+        _fail(report, slug, message)
 
     if dry_run:
         print('Decks (%d):' % len(decks))

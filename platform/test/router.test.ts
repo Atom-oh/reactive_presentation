@@ -1,0 +1,96 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+const source = readFileSync(new URL('../lib/edge/router.js', import.meta.url), 'utf8');
+
+const KVS = new Map<string, string>([
+  ['common', 's'],
+  ['CallOps', 's'],
+  ['favicon.png', 's'],
+  ['sitemap.xml', 'm'],
+  ['catalog.json', 'm'],
+  ['claude-code-fsi', 'd:v3-0a1b2c3d'],
+  ['checkpointless-training', 'd:v1-11111111'],
+  ['weird', 'zzz'],
+]);
+
+const stub = {
+  kvs: () => ({
+    get: async (key: string) => {
+      if (!KVS.has(key)) throw new Error('KeyNotFound');
+      return KVS.get(key);
+    },
+  }),
+};
+
+// Strip the ES import and expose the handler, as CloudFront's runtime does.
+const body = source.replace(/import cf from 'cloudfront';?/, '');
+const handler = new Function('cf', `${body}\nreturn handler;`)(stub) as (e: unknown) => Promise<any>;
+
+const run = (uri: string, querystring: Record<string, unknown> = {}) =>
+  handler({ request: { uri, querystring, headers: {} } });
+const uri = async (u: string) => (await run(u)).uri;
+const redirect = async (u: string, qs?: Record<string, unknown>) => {
+  const r = await run(u, qs);
+  return { statusCode: r.statusCode, location: r.headers?.location?.value };
+};
+const status = async (u: string) => (await run(u)).statusCode;
+
+describe('router', () => {
+  it('routes deck paths to the pinned version', async () => {
+    expect(await uri('/claude-code-fsi/01-regulation.html')).toBe('/decks/claude-code-fsi/v3-0a1b2c3d/01-regulation.html');
+    expect(await uri('/claude-code-fsi/')).toBe('/decks/claude-code-fsi/v3-0a1b2c3d/index.html');
+    expect(await uri('/checkpointless-training/docs/')).toBe('/decks/checkpointless-training/v1-11111111/docs/index.html');
+  });
+  it('redirects extensionless last segments to a trailing slash', async () => {
+    expect(await redirect('/claude-code-fsi')).toEqual({ statusCode: 301, location: '/claude-code-fsi/' });
+    expect(await redirect('/checkpointless-training/docs')).toEqual({
+      statusCode: 301,
+      location: '/checkpointless-training/docs/',
+    });
+    expect(await redirect('/assets/app')).toEqual({ statusCode: 301, location: '/assets/app/' });
+  });
+  it('keeps the querystring on a redirect', async () => {
+    const r = await run('/claude-code-fsi', { theme: { value: 'dark' }, a: { value: '1', multiValue: [{ value: '1' }, { value: '2' }] } });
+    expect(r.headers.location.value).toBe('/claude-code-fsi/?theme=dark&a=1&a=2');
+  });
+  it('answers 404 for deck markdown, including encoded dots', async () => {
+    expect(await status('/claude-code-fsi/_presentation.md')).toBe(404);
+    expect(await status('/claude-code-fsi/_presentation.v1%2Emd')).toBe(404);
+    expect(await status('/claude-code-fsi/sub/NOTES.MD')).toBe(404);
+  });
+  it('serves static markdown', async () => {
+    expect(await uri('/CallOps/PLAN.md')).toBe('/static/CallOps/PLAN.md');
+  });
+  it('routes static and meta keys', async () => {
+    expect(await uri('/common/theme.css')).toBe('/static/common/theme.css');
+    expect(await uri('/favicon.png')).toBe('/static/favicon.png');
+    expect(await uri('/catalog.json')).toBe('/meta/catalog.json');
+    expect(await uri('/sitemap.xml')).toBe('/meta/sitemap.xml');
+  });
+  it('sends everything else to the hub', async () => {
+    expect(await uri('/')).toBe('/hub/index.html');
+    expect(await uri('/index.html')).toBe('/hub/index.html');
+    expect(await uri('/assets/app.js')).toBe('/hub/assets/app.js');
+    expect(await uri('/unknown-deck/x.html')).toBe('/hub/unknown-deck/x.html');
+  });
+  it('treats an unknown KVS value as a miss', async () => {
+    expect(await uri('/weird/x.html')).toBe('/hub/weird/x.html');
+  });
+  it('preserves percent-encoding', async () => {
+    expect(await uri('/claude-code-fsi/media/%ED%95%9C.png')).toBe('/decks/claude-code-fsi/v3-0a1b2c3d/media/%ED%95%9C.png');
+  });
+  it('leaves the querystring untouched on a rewrite', async () => {
+    const qs = { theme: { value: 'dark' } };
+    const r = await run('/claude-code-fsi/01-regulation.html', qs);
+    expect(r.querystring).toEqual(qs);
+  });
+  it('skips the KVS lookup for the root', async () => {
+    const calls: string[] = [];
+    const h = new Function('cf', `${body}\nreturn handler;`)({
+      kvs: () => ({ get: async (k: string) => (calls.push(k), Promise.reject(new Error('x'))) }),
+    });
+    await h({ request: { uri: '/', querystring: {}, headers: {} } });
+    expect(calls).toEqual([]);
+  });
+});

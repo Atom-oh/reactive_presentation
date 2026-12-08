@@ -10,6 +10,9 @@ import { HttpError } from './http-error.js';
 import { badRequest, isStringArray, objectBody, type RouteContext, type RouteResult } from './route.js';
 import { validateSlug } from './slug.js';
 import {
+  allOf,
+  DECK_NOT_DELETED,
+  editorsUnchanged,
   getVersion,
   listUndeletedDecks,
   listVersions,
@@ -137,7 +140,7 @@ export async function patchDeck({ caller, params, body }: RouteContext): Promise
   }
   // SAFETY: every key was checked against PATCH_FIELDS, whose validators match DeckItem's field types.
   const patch = b as DeckPatch;
-  const updated = await updateDeck(deck.slug, { ...patch, updatedAt: new Date().toISOString() });
+  const updated = await updateDeck(deck.slug, { ...patch, updatedAt: new Date().toISOString() }, DECK_NOT_DELETED);
   await publishCatalog();
   return { status: 200, body: deckView(updated, true) };
 }
@@ -167,7 +170,12 @@ export async function putEditors({ caller, params, body }: RouteContext): Promis
   for (const email of add) added.push(await subForEmail(email));
   const drop = new Set(remove);
   const editors = [...new Set([...deck.editors, ...added])].filter((s) => !drop.has(s) && s !== deck.ownerSub);
-  const updated = await updateDeck(deck.slug, { editors, updatedAt: new Date().toISOString() });
+  // Conditional on the list we read, so a concurrent edit (e.g. a removal) is never silently overwritten.
+  const updated = await updateDeck(
+    deck.slug,
+    { editors, updatedAt: new Date().toISOString() },
+    allOf(DECK_NOT_DELETED, editorsUnchanged(deck.editors)),
+  );
   return { status: 200, body: { editors: updated.editors } };
 }
 
@@ -189,10 +197,11 @@ export async function takedownDeck({ caller, params, body, deps }: RouteContext)
   const updatedAt = new Date().toISOString();
   if (b.hidden) {
     await deps.edgeMap.remove(deck.slug);
-    await updateDeck(deck.slug, { takenDown: true, updatedAt });
+    await updateDeck(deck.slug, { takenDown: true, updatedAt }, DECK_NOT_DELETED);
   } else {
-    await updateDeck(deck.slug, { takenDown: false, updatedAt });
-    if (deck.headVid) await deps.edgeMap.put(deck.slug, `d:${deck.headVid}`);
+    // A deck deleted since the read fails here (409), so it is never routed again.
+    const updated = await updateDeck(deck.slug, { takenDown: false, updatedAt }, DECK_NOT_DELETED);
+    if (updated.headVid) await deps.edgeMap.put(updated.slug, `d:${updated.headVid}`);
   }
   await publishCatalog();
   return { status: 204 };

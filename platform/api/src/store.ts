@@ -60,10 +60,44 @@ export async function putNewDeck(item: DeckItem): Promise<void> {
   }
 }
 
-/** Sets the given fields on an existing deck (404 if it is missing); undefined values are skipped. */
-export async function updateDeck(slug: string, patch: DeckPatch): Promise<DeckItem> {
-  const names: Record<string, string> = { '#slug': 'slug' };
-  const values: Record<string, unknown> = {};
+/** An aliased condition fragment; usable in UpdateItem or in a TransactWriteItems Update. */
+export type DeckCondition = { expression: string; names: Record<string, string>; values: Record<string, unknown> };
+
+// `<>` alone is not trusted for missing attributes, so each flag also accepts attribute_not_exists.
+export const DECK_NOT_DELETED: DeckCondition = {
+  expression: '(attribute_not_exists(#cDeleted) OR #cDeleted <> :cTrue)',
+  names: { '#cDeleted': 'deleted' },
+  values: { ':cTrue': true },
+};
+
+export const DECK_NOT_TAKEN_DOWN: DeckCondition = {
+  expression: '(attribute_not_exists(#cTakenDown) OR #cTakenDown <> :cTrue)',
+  names: { '#cTakenDown': 'takenDown' },
+  values: { ':cTrue': true },
+};
+
+/** Guards a read-modify-write of the editors list. */
+export const editorsUnchanged = (prev: string[]): DeckCondition => ({
+  expression: '#cEditors = :cPrevEditors',
+  names: { '#cEditors': 'editors' },
+  values: { ':cPrevEditors': prev },
+});
+
+export function allOf(...conds: DeckCondition[]): DeckCondition {
+  return {
+    expression: conds.map((c) => c.expression).join(' AND '),
+    names: Object.assign({}, ...conds.map((c) => c.names)),
+    values: Object.assign({}, ...conds.map((c) => c.values)),
+  };
+}
+
+/**
+ * Sets the given fields on an existing deck; undefined values are skipped.
+ * Missing deck → 404; deck present but `condition` false → 409 `conflict`.
+ */
+export async function updateDeck(slug: string, patch: DeckPatch, condition?: DeckCondition): Promise<DeckItem> {
+  const names: Record<string, string> = { '#slug': 'slug', ...condition?.names };
+  const values: Record<string, unknown> = { ...condition?.values };
   const sets: string[] = [];
   Object.entries(patch).forEach(([k, v], i) => {
     if (v === undefined) return;
@@ -78,30 +112,34 @@ export async function updateDeck(slug: string, patch: DeckPatch): Promise<DeckIt
         TableName: decksTable(),
         Key: { slug },
         UpdateExpression: `SET ${sets.join(', ')}`,
-        ConditionExpression: 'attribute_exists(#slug)',
+        ConditionExpression: condition ? `attribute_exists(#slug) AND ${condition.expression}` : 'attribute_exists(#slug)',
         ExpressionAttributeNames: names,
         ExpressionAttributeValues: values,
         ReturnValues: 'ALL_NEW',
+        // Tells a missing deck (no Item on failure) from a failed extra condition.
+        ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
       }),
     );
     // SAFETY: ALL_NEW returns the whole stored deck item.
     return r.Attributes as DeckItem;
   } catch (e) {
-    if (isConditionFailure(e)) throw new HttpError(404, 'not_found');
-    throw e;
+    if (!isConditionFailure(e)) throw e;
+    const existed = typeof e === 'object' && e !== null && 'Item' in e && e.Item !== undefined;
+    if (condition && existed) throw new HttpError(409, 'conflict', 'deck changed concurrently; retry');
+    throw new HttpError(404, 'not_found');
   }
 }
 
-async function scanDecks(filter: string, names: Record<string, string>): Promise<DeckItem[]> {
+async function scanDecks(filter: DeckCondition): Promise<DeckItem[]> {
   const out: DeckItem[] = [];
   let start: Record<string, unknown> | undefined;
   do {
     const r = await dynamo().send(
       new ScanCommand({
         TableName: decksTable(),
-        FilterExpression: filter,
-        ExpressionAttributeNames: names,
-        ExpressionAttributeValues: { ':t': true },
+        FilterExpression: filter.expression,
+        ExpressionAttributeNames: filter.names,
+        ExpressionAttributeValues: filter.values,
         ConsistentRead: true, // catalog rewrites follow a write
         ExclusiveStartKey: start,
       }),
@@ -113,18 +151,14 @@ async function scanDecks(filter: string, names: Record<string, string>): Promise
   return out;
 }
 
-// `<>` alone is not trusted for missing attributes, so each flag also accepts attribute_not_exists.
-const NOT_DELETED = '(attribute_not_exists(#deleted) OR #deleted <> :t)';
-const NOT_TAKEN_DOWN = '(attribute_not_exists(#takenDown) OR #takenDown <> :t)';
-
 /** Live decks: not taken down and not deleted. */
 export function listDecks(): Promise<DeckItem[]> {
-  return scanDecks(`${NOT_TAKEN_DOWN} AND ${NOT_DELETED}`, { '#takenDown': 'takenDown', '#deleted': 'deleted' });
+  return scanDecks(allOf(DECK_NOT_TAKEN_DOWN, DECK_NOT_DELETED));
 }
 
 /** Every deck that is not deleted, taken-down ones included. */
 export function listUndeletedDecks(): Promise<DeckItem[]> {
-  return scanDecks(NOT_DELETED, { '#deleted': 'deleted' });
+  return scanDecks(DECK_NOT_DELETED);
 }
 
 export async function listVersions(slug: string): Promise<VersionItem[]> {

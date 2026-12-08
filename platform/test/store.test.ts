@@ -2,7 +2,16 @@ import { ConditionalCheckFailedException } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, QueryCommand, ScanCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { listDecks, listUndeletedDecks, listVersions, updateDeck } from '../api/src/store.js';
+import {
+  allOf,
+  DECK_NOT_DELETED,
+  DECK_NOT_TAKEN_DOWN,
+  editorsUnchanged,
+  listDecks,
+  listUndeletedDecks,
+  listVersions,
+  updateDeck,
+} from '../api/src/store.js';
 
 const ddb = mockClient(DynamoDBDocumentClient);
 
@@ -37,7 +46,7 @@ describe('listDecks', () => {
     expect(calls[1].ExclusiveStartKey).toEqual({ slug: 'a' });
     const { FilterExpression, ExpressionAttributeNames, ConsistentRead } = calls[0];
     expect(ConsistentRead).toBe(true);
-    expect(ExpressionAttributeNames).toEqual({ '#takenDown': 'takenDown', '#deleted': 'deleted' });
+    expect(ExpressionAttributeNames).toEqual({ '#cTakenDown': 'takenDown', '#cDeleted': 'deleted' });
     expectOnlyAliases(FilterExpression!, ExpressionAttributeNames!);
   });
 
@@ -45,7 +54,7 @@ describe('listDecks', () => {
     ddb.on(ScanCommand).resolves({ Items: [] });
     await listUndeletedDecks();
     const input = ddb.commandCalls(ScanCommand)[0].args[0].input;
-    expect(input.ExpressionAttributeNames).toEqual({ '#deleted': 'deleted' });
+    expect(input.ExpressionAttributeNames).toEqual({ '#cDeleted': 'deleted' });
     expectOnlyAliases(input.FilterExpression!, input.ExpressionAttributeNames!);
   });
 });
@@ -66,6 +75,26 @@ describe('updateDeck', () => {
   it('maps a failed condition to 404 not_found', async () => {
     ddb.on(UpdateCommand).rejects(new ConditionalCheckFailedException({ message: 'x', $metadata: {} }));
     await expect(updateDeck('missing', { title: 't' })).rejects.toMatchObject({ status: 404, code: 'not_found' });
+    await expect(updateDeck('missing', { title: 't' }, DECK_NOT_DELETED)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('ANDs an extra aliased condition and maps its failure on an existing deck to 409 conflict', async () => {
+    const cond = allOf(DECK_NOT_DELETED, DECK_NOT_TAKEN_DOWN, editorsUnchanged(['s1']));
+    ddb.on(UpdateCommand).rejects(
+      new ConditionalCheckFailedException({ message: 'x', $metadata: {}, Item: { slug: { S: 'a' } } }),
+    );
+    await expect(updateDeck('a', { editors: ['s1', 's2'] }, cond)).rejects.toMatchObject({ status: 409, code: 'conflict' });
+    const input = ddb.commandCalls(UpdateCommand)[0].args[0].input;
+    expect(input.ConditionExpression).toBe(`attribute_exists(#slug) AND ${cond.expression}`);
+    expect(input.ReturnValuesOnConditionCheckFailure).toBe('ALL_OLD');
+    expect(input.ExpressionAttributeValues).toMatchObject({ ':cTrue': true, ':cPrevEditors': ['s1'], ':f0': ['s1', 's2'] });
+    expectOnlyAliases(input.ConditionExpression!, input.ExpressionAttributeNames!);
+  });
+
+  it('exposes fragments whose placeholders never collide with patch placeholders', () => {
+    const c = allOf(DECK_NOT_DELETED, DECK_NOT_TAKEN_DOWN, editorsUnchanged([]));
+    for (const k of [...Object.keys(c.names), ...Object.keys(c.values)]) expect(k).toMatch(/^[#:]c[A-Z]/);
+    expect(c.values).toEqual({ ':cTrue': true, ':cPrevEditors': [] });
   });
 });
 

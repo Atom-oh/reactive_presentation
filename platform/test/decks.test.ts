@@ -39,8 +39,25 @@ let decks: Map<string, DeckItem>;
 let versions: VersionItem[];
 let manifests: Map<string, string>;
 let edgeMap: { put: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> };
+// Runs inside the next UpdateCommand, before its condition: simulates a write that raced the route's read.
+let raceBeforeUpdate: (() => void) | undefined;
 
-const ccf = () => new ConditionalCheckFailedException({ message: 'condition failed', $metadata: {} });
+const ccf = (item?: unknown) =>
+  new ConditionalCheckFailedException({ message: 'condition failed', $metadata: {}, Item: item as never });
+
+// Evaluates the condition shapes store.ts emits: attribute_exists, not-flag, and `#a = :v` equality.
+function conditionHolds(cur: Record<string, unknown>, input: Record<string, any>): boolean {
+  const cond = String(input.ConditionExpression ?? '');
+  const names: Record<string, string> = input.ExpressionAttributeNames ?? {};
+  const values: Record<string, unknown> = input.ExpressionAttributeValues ?? {};
+  for (const [, n] of cond.matchAll(/attribute_not_exists\((#\w+)\) OR \1 <> :\w+/g)) {
+    if (cur[names[n]] === true) return false;
+  }
+  for (const [, n, v] of cond.matchAll(/(?<!\S)(#\w+) = (:\w+)/g)) {
+    if (JSON.stringify(cur[names[n]]) !== JSON.stringify(values[v])) return false;
+  }
+  return true;
+}
 
 function installFakes() {
   ddb.on(GetCommand).callsFake(async (input) => {
@@ -54,8 +71,12 @@ function installFakes() {
     return {};
   });
   ddb.on(UpdateCommand).callsFake(async (input) => {
+    const race = raceBeforeUpdate;
+    raceBeforeUpdate = undefined;
+    race?.();
     const cur = decks.get(input.Key.slug);
     if (!cur) throw ccf();
+    if (!conditionHolds(cur, input)) throw ccf(structuredClone(cur));
     const next: Record<string, unknown> = { ...cur };
     for (const [, n, v] of String(input.UpdateExpression).matchAll(/(#\w+) = (:\w+)/g)) {
       next[input.ExpressionAttributeNames[n]] = input.ExpressionAttributeValues[v];
@@ -64,10 +85,7 @@ function installFakes() {
     return { Attributes: structuredClone(next) };
   });
   ddb.on(ScanCommand).callsFake(async (input) => {
-    const f = String(input.FilterExpression ?? '');
-    const items = [...decks.values()].filter(
-      (d) => !(f.includes('takenDown') && d.takenDown) && !(f.includes('deleted') && d.deleted),
-    );
+    const items = [...decks.values()].filter((d) => conditionHolds(d, { ...input, ConditionExpression: input.FilterExpression }));
     return { Items: structuredClone(items) };
   });
   ddb.on(QueryCommand).callsFake(async (input) => ({
@@ -164,6 +182,7 @@ beforeEach(() => {
   versions = [];
   manifests = new Map();
   edgeMap = { put: vi.fn(async () => {}), remove: vi.fn(async () => {}) };
+  raceBeforeUpdate = undefined;
   installFakes();
   handle = createHandler({ verifier, edgeMap: edgeMap satisfies EdgeMap });
 });
@@ -402,6 +421,13 @@ describe('PATCH /api/v1/decks/{slug}', () => {
     expect(r.json.code).toBe('bad_request');
   });
 
+  it('is 409 for a PATCH on a deck deleted since the read', async () => {
+    raceBeforeUpdate = () => decks.set('deck-a', { ...decks.get('deck-a')!, deleted: true });
+    const r = await call('PATCH', '/api/v1/decks/deck-a', { token: 'owner', body: { title: 'x' } });
+    expect(r.statusCode).toBe(409);
+    expect(decks.get('deck-a')!.title).toBe('deck-a');
+  });
+
   it.each(['{"constructor":"x"}', '{"__proto__":{}}', '{"valueOf":1}', '{"hasOwnProperty":true}'])(
     'rejects inherited key %s with 400 bad_request',
     async (rawBody) => {
@@ -459,6 +485,22 @@ describe('PUT /api/v1/decks/{slug}/editors', () => {
     expect(cognito.commandCalls(ListUsersCommand)).toHaveLength(0);
   });
 
+  it('is 409 conflict with no write when the editors list changed since the read', async () => {
+    raceBeforeUpdate = () => decks.set('deck-a', { ...decks.get('deck-a')!, editors: [] });
+    const r = await call('PUT', '/api/v1/decks/deck-a/editors', { token: 'owner', body: { add: ['new@x.io'] } });
+    expect(r.statusCode).toBe(409);
+    expect(r.json.code).toBe('conflict');
+    expect(decks.get('deck-a')!.editors).toEqual([]);
+    const cond = ddb.commandCalls(UpdateCommand)[0].args[0].input;
+    expect(cond.ExpressionAttributeValues).toMatchObject({ ':cPrevEditors': ['sub-editor'] });
+  });
+
+  it('is 409 for an editors change on a deck deleted since the read', async () => {
+    raceBeforeUpdate = () => decks.set('deck-a', { ...decks.get('deck-a')!, deleted: true });
+    const r = await call('PUT', '/api/v1/decks/deck-a/editors', { token: 'owner', body: { remove: ['sub-editor'] } });
+    expect(r.statusCode).toBe(409);
+  });
+
   it('rejects a body whose lists are not string arrays', async () => {
     const r = await call('PUT', '/api/v1/decks/deck-a/editors', { token: 'owner', body: { add: 'new@x.io' } });
     expect(r.statusCode).toBe(400);
@@ -514,6 +556,24 @@ describe('POST /api/v1/decks/{slug}/takedown', () => {
     expect(show.statusCode).toBe(204);
     expect(edgeMap.put).toHaveBeenCalledWith('deck-a', 'd:v3-cccccccc');
     expect(lastCatalog().map((d) => d.slug)).toEqual(['deck-a']);
+  });
+
+  it('refuses to unhide a deck deleted since the read: 409 and no KVS put', async () => {
+    decks.set('deck-a', { ...decks.get('deck-a')!, takenDown: true });
+    raceBeforeUpdate = () => decks.set('deck-a', { ...decks.get('deck-a')!, deleted: true });
+    const r = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: false } });
+    expect(r.statusCode).toBe(409);
+    expect(r.json.code).toBe('conflict');
+    expect(edgeMap.put).not.toHaveBeenCalled();
+    expect(decks.get('deck-a')).toMatchObject({ takenDown: true, deleted: true });
+  });
+
+  it('routes the headVid stored at unhide time, not the one read before', async () => {
+    decks.set('deck-a', { ...decks.get('deck-a')!, takenDown: true });
+    raceBeforeUpdate = () => decks.set('deck-a', { ...decks.get('deck-a')!, headRev: 4, headVid: 'v4-dddddddd' });
+    const r = await call('POST', '/api/v1/decks/deck-a/takedown', { token: 'admin', body: { hidden: false } });
+    expect(r.statusCode).toBe(204);
+    expect(edgeMap.put).toHaveBeenCalledWith('deck-a', 'd:v4-dddddddd');
   });
 
   it('requires a boolean hidden', async () => {

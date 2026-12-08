@@ -146,7 +146,140 @@ class Compare(unittest.TestCase):
         self.assertEqual(vp.compare('/sitemap.xml', ok(a, 'application/xml'), ok(b, 'application/xml'), False), [])
         c = b'<urlset><url><loc>https://h/a/</loc></url></urlset>'
         f = vp.compare('/sitemap.xml', ok(a, 'application/xml'), ok(c, 'application/xml'), False)
-        self.assertTrue(any('https://h/b/' in m for m in f))
+        self.assertEqual(len(f), 1)
+        self.assertIn('https://h/b/', f[0])
+
+    def test_sitemap_new_may_list_more_urls_and_reports_them(self):
+        old = b'<urlset><url><loc>https://h/a/</loc></url></urlset>'
+        new = b'<urlset><url><loc>https://h/a/</loc></url><url><loc>https://h/z/</loc></url></urlset>'
+        info = []
+        f = vp.compare('/sitemap.xml', ok(old, 'application/xml'), ok(new, 'application/xml'), False, info)
+        self.assertEqual(f, [])
+        self.assertEqual(len(info), 1)
+        self.assertIn('https://h/z/', info[0])
+
+
+class Classifications(unittest.TestCase):
+    TRACKED = ['index.html', 'common/t.css', 'deck-a/index.html', 'deck-a/notes.md', 'deck-a/_p.md',
+               'deck-a/img/p.png', 'deck-a/docs/index.html', 'deck-a/research.html', 'deck-a/research/r.md',
+               'deck-a/docker/Dockerfile', 'CLAUDE.md', 'CNAME']
+
+    def run_plan(self, old, new, tracked=None):
+        tracked = tracked or self.TRACKED
+        plan = vp.build_plan(tracked, ['deck-a'], ('common',))
+
+        def fetch(base, path):
+            return {'OLD': old, 'NEW': new}[base].get(path, ok(b'', status=404))
+        return vp.run(plan, 'OLD', 'NEW', fetch, lambda p: b'', workers=2)
+
+    BASE = {'/': ok(b'hub'), '/index.html': ok(b'hub'), '/common/t.css': ok(b'c', 'text/css'),
+            '/deck-a/index.html': ok(b'd'), '/deck-a/': ok(b'd'), '/deck-a': R(301, {'location': '/deck-a/'}, b''),
+            '/common': R(301, {'location': '/common/'}, b''), '/deck-a/docs/index.html': ok(b'g'),
+            '/deck-a/docs/': ok(b'g'), '/deck-a/docs': R(301, {'location': '/deck-a/docs/'}, b''),
+            '/deck-a/img': R(301, {'location': '/deck-a/img/'}, b''),
+            '/deck-a/research.html': ok(b'r'), '/deck-a/img/p.png': ok(b'p', 'image/png'),
+            '/deck-a/docker/Dockerfile': ok(b'df', 'application/octet-stream'),
+            '/deck-a/docker': R(301, {'location': '/deck-a/docker/'}, b''),
+            '/deck-a/research': R(301, {'location': '/deck-a/research/'}, b'')}
+
+    def pair(self, old_extra, new_extra=None):
+        old, new = dict(self.BASE), dict(self.BASE)
+        old.update(old_extra)
+        new.update(new_extra or {})
+        return old, new
+
+    def test_kind(self):
+        plan = vp.build_plan(self.TRACKED, ['deck-a'], ('common',))
+        self.assertEqual(plan.kind('deck-a/_p.md', '/deck-a/_p.md'), 'hidden')
+        self.assertEqual(plan.kind('deck-a/notes.md', '/deck-a/notes.md'), 'deck-md')
+        self.assertEqual(plan.kind('deck-a/img', '/deck-a/img/'), 'readme-index')
+        self.assertIsNone(plan.kind('deck-a/docs', '/deck-a/docs/'))
+        self.assertEqual(plan.kind('deck-a/research', '/deck-a/research'), 'extensionless')
+        self.assertEqual(plan.kind('deck-a/docker/Dockerfile', '/deck-a/docker/Dockerfile'), 'extensionless')
+        self.assertIsNone(plan.kind('deck-a/docker', '/deck-a/docker'))
+        self.assertIsNone(plan.kind('deck-a/index.html', '/deck-a/index.html'))
+
+    def test_deck_md_old_200_new_404_is_expected_difference(self):
+        old, new = self.pair({'/deck-a/notes.md': ok(b'n', 'text/markdown')})
+        res = self.run_plan(old, new)
+        self.assertEqual(res.failures, [])
+        self.assertIn(('/deck-a/notes.md', 'deck-md'), res.expected_differences)
+
+    def test_deck_md_old_404_passes_silently(self):
+        old, new = self.pair({})
+        res = self.run_plan(old, new)
+        self.assertEqual(res.failures, [])
+        self.assertNotIn('deck-md', [t for _, t in res.expected_differences])
+
+    def test_deck_md_served_by_new_fails(self):
+        old, new = self.pair({'/deck-a/notes.md': ok(b'n')}, {'/deck-a/notes.md': ok(b'n')})
+        res = self.run_plan(old, new)
+        self.assertTrue(any('/deck-a/notes.md' in m for m in res.failures))
+
+    def test_hidden_md_still_needs_404_on_both(self):
+        old, new = self.pair({'/deck-a/_p.md': ok(b'n')})
+        res = self.run_plan(old, new)
+        self.assertTrue(any('/deck-a/_p.md' in m and 'both' in m for m in res.failures))
+
+    def test_readme_index_old_200_new_404_is_expected_difference(self):
+        old, new = self.pair({'/deck-a/img/': ok(b'readme')})
+        res = self.run_plan(old, new)
+        self.assertEqual(res.failures, [])
+        self.assertIn(('/deck-a/img/', 'readme-index'), res.expected_differences)
+
+    def test_readme_index_served_by_new_fails(self):
+        old, new = self.pair({'/deck-a/img/': ok(b'r')}, {'/deck-a/img/': ok(b'r')})
+        res = self.run_plan(old, new)
+        self.assertTrue(any('/deck-a/img/' in m for m in res.failures))
+
+    def test_folder_with_index_html_is_compared_as_today(self):
+        old, new = self.pair({}, {'/deck-a/docs/': ok(b'other')})
+        res = self.run_plan(old, new)
+        self.assertTrue(any('/deck-a/docs/' in m for m in res.failures))
+
+    def test_extensionless_redirect_to_404_is_expected_difference(self):
+        old, new = self.pair({'/deck-a/research': ok(b'r'), '/deck-a/docker/Dockerfile': ok(b'df')},
+                             {'/deck-a/docker/Dockerfile': R(301, {'location': '/deck-a/docker/Dockerfile/'}, b'')})
+        res = self.run_plan(old, new)
+        self.assertEqual(res.failures, [])
+        self.assertIn(('/deck-a/research', 'extensionless'), res.expected_differences)
+        self.assertIn(('/deck-a/docker/Dockerfile', 'extensionless'), res.expected_differences)
+
+    def test_extensionless_redirect_target_that_resolves_is_a_failure(self):
+        old, new = self.pair({'/deck-a/research': ok(b'r')}, {'/deck-a/research/': ok(b'x')})
+        res = self.run_plan(old, new)
+        self.assertTrue(any('/deck-a/research' in m for m in res.failures))
+
+    def test_extensionless_redirect_elsewhere_is_a_failure(self):
+        old, new = self.pair({'/deck-a/research': ok(b'r')}, {'/deck-a/research': R(301, {'location': '/other/'}, b'')})
+        res = self.run_plan(old, new)
+        self.assertTrue(any('/deck-a/research' in m for m in res.failures))
+
+    def test_internal_301_to_404_passes_and_is_tagged(self):
+        old, new = self.pair({'/CNAME': ok(b'host', 'text/plain'), '/CLAUDE.md': ok(b'd', 'text/markdown')},
+                             {'/CNAME': R(301, {'location': '/CNAME/'}, b'')})
+        res = self.run_plan(old, new)
+        self.assertEqual(res.failures, [])
+        self.assertIn(('/CNAME', 'internal'), res.expected_differences)
+        self.assertIn(('/CLAUDE.md', 'internal'), res.expected_differences)
+
+    def test_internal_301_to_live_page_fails(self):
+        old, new = self.pair({}, {'/CNAME': R(301, {'location': '/deck-a/'}, b'')})
+        res = self.run_plan(old, new)
+        self.assertTrue(any('/CNAME' in m for m in res.failures))
+
+    def test_internal_200_on_new_fails(self):
+        old, new = self.pair({}, {'/CLAUDE.md': ok(b'd')})
+        res = self.run_plan(old, new)
+        self.assertTrue(any('/CLAUDE.md' in m for m in res.failures))
+
+    def test_summary_lists_tags_and_info(self):
+        res = vp.Result(2, [], [('/a.md', 'deck-md')], ['info line'])
+        text = vp.summary(res)
+        self.assertIn('Expected differences (old 200, new 404 or 301\u2192404): 1', text)
+        self.assertIn('/a.md', text)
+        self.assertIn('deck-md', text)
+        self.assertIn('info line', text)
 
 
 class Links(unittest.TestCase):
@@ -177,7 +310,7 @@ class Run(unittest.TestCase):
         old['/CLAUDE.md'] = ok(b'doc', 'text/markdown')
         res = vp.run(plan, 'OLD', 'NEW', self.fake({'OLD': old, 'NEW': dict(page)}), lambda p: b'', workers=2)
         self.assertEqual(res.failures, [])
-        self.assertEqual(res.expected_differences, ['/CLAUDE.md'])
+        self.assertEqual(res.expected_differences, [('/CLAUDE.md', 'internal')])
         self.assertGreater(res.passed, 0)
 
     def test_internal_path_live_on_new_host_fails(self):

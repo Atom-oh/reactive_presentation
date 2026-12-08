@@ -123,6 +123,9 @@ function installFakes() {
     return {};
   });
   s3.on(PutObjectCommand).callsFake(async (input) => {
+    if (input.IfNoneMatch === '*' && objects.has(input.Key)) {
+      throw Object.assign(new Error('PreconditionFailed'), { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } });
+    }
     objects.set(input.Key, { body: String(input.Body), size: Buffer.byteLength(String(input.Body)) });
     return {};
   });
@@ -472,6 +475,61 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     expect(versions.map((v) => v.requestId)).toEqual([RID_B]);
   });
 
+  // Shares the first 8 hex with RID_A, so both commit to vid v1-0a1b2c3d.
+  const RID_C = '0a1b2c3d-aaaa-4bbb-9ccc-dddddddddddd';
+  const prefixCopies = (vid: string) => copies().filter((c) => c.Key!.startsWith(`decks/deck-a/${vid}/`));
+
+  it('refuses a colliding vid with different files before copying anything (409 vid_collision)', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const files = deckFiles();
+    const other = [{ path: 'index.html', sha256: putBlob('<html>other</html>') }];
+    let collided: Awaited<ReturnType<typeof commit>> | undefined;
+    let copiesBefore = 0;
+    beforeTransact = async () => {
+      copiesBefore = copies().length;
+      collided = await commit({ baseRev: 0, requestId: RID_C, files: other });
+    };
+    const winner = await commit({ baseRev: 0, requestId: RID_A, files });
+    expect(collided!.statusCode).toBe(409);
+    expect(collided!.json.code).toBe('vid_collision');
+    expect(copies()).toHaveLength(copiesBefore);
+    expect(winner.statusCode).toBe(201);
+    expect(winner.json.vid).toBe('v1-0a1b2c3d');
+    expect(prefixCopies('v1-0a1b2c3d')).toHaveLength(files.length);
+    const stored = JSON.parse(objects.get('manifests/deck-a/v1-0a1b2c3d.json')!.body);
+    expect(stored.map((e: { sha256: string }) => e.sha256).sort()).toEqual(files.map((f) => f.sha256).sort());
+    expect(sha(objects.get('manifests/deck-a/v1-0a1b2c3d.json')!.body)).toBe(versions[0].contentHash);
+  });
+
+  it('lets identical content under a colliding vid proceed', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const files = deckFiles();
+    let same: Awaited<ReturnType<typeof commit>> | undefined;
+    beforeTransact = async () => {
+      same = await commit({ baseRev: 0, requestId: RID_C, files });
+    };
+    const first = await commit({ baseRev: 0, requestId: RID_A, files });
+    expect(same!.statusCode).toBe(201);
+    expect(same!.json.vid).toBe('v1-0a1b2c3d');
+    expect(first.statusCode).toBe(409);
+    expect(first.json.code).toBe('stale_base');
+    expect(kvs.get('deck-a')).toBe('d:v1-0a1b2c3d');
+  });
+
+  it('lets a same-requestId retry proceed after its manifest claim succeeded', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    seedDeck({ slug: 'deck-a' });
+    s3.on(CopyObjectCommand).rejectsOnce(new Error('copy failed'));
+    const body = { baseRev: 0, requestId: RID_A, files: deckFiles() };
+    expect((await commit(body)).statusCode).toBe(500);
+    expect(objects.has('manifests/deck-a/v1-0a1b2c3d.json')).toBe(true);
+    installFakes();
+    const retry = await commit(body);
+    expect(retry.statusCode).toBe(201);
+    expect(retry.json).toEqual({ rev: 1, vid: 'v1-0a1b2c3d' });
+    log.mockRestore();
+  });
+
   it('answers 200 when a duplicate in-flight request with the same requestId wins the transaction', async () => {
     seedDeck({ slug: 'deck-a' });
     const body = { baseRev: 0, requestId: RID_A, files: deckFiles() };
@@ -551,6 +609,8 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
 
   it.each([
     ['a non-UUID requestId', { baseRev: 0, requestId: 'abc', files: [{ path: 'a', sha256: sha('a') }] }],
+    ['a v7 requestId', { baseRev: 0, requestId: '01890a5d-ac96-7b3c-9d2e-1a2b3c4d5e6f', files: [{ path: 'a', sha256: sha('a') }] }],
+    ['a v1 requestId', { baseRev: 0, requestId: '0a1b2c3d-4e5f-11ef-8c7d-9e0f1a2b3c4d', files: [{ path: 'a', sha256: sha('a') }] }],
     ['a negative baseRev', { baseRev: -1, requestId: RID_A, files: [{ path: 'a', sha256: sha('a') }] }],
     ['a fractional baseRev', { baseRev: 0.5, requestId: RID_A, files: [{ path: 'a', sha256: sha('a') }] }],
     ['no files', { baseRev: 0, requestId: RID_A, files: [] }],

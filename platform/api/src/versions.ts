@@ -10,7 +10,7 @@ import { reconcileRoute } from './deck-route.js';
 import { isDeckRelativePath } from './decks.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
-import { manifestKey, readManifest, type ManifestEntry } from './manifest.js';
+import { manifestKey, readManifest, readManifestText, type ManifestEntry } from './manifest.js';
 import { mapLimit } from './map-limit.js';
 import { parsePresentationMd } from './metadata.js';
 import { badRequest, objectBody, type Deps, type RouteContext, type RouteResult } from './route.js';
@@ -31,7 +31,8 @@ const S3_CONCURRENCY = 32;
 const PRESIGN_SECONDS = 15 * 60;
 const IMMUTABLE = 'public, max-age=31536000, immutable';
 const SHA256_HEX = /^[0-9a-f]{64}$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// v4 only: its leading 8 hex are random, which the vid relies on (v7 starts with a timestamp).
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 const blobKey = (sha256: string) => `blobs/${sha256}`;
@@ -89,12 +90,13 @@ async function loadWritableDeck(slug: string, caller: Caller): Promise<DeckItem>
   return deck;
 }
 
-function isNotFound(e: unknown): boolean {
-  if (!(e instanceof Error)) return false;
-  if (e.name === 'NotFound' || e.name === 'NoSuchKey') return true;
+function httpStatus(e: Error): unknown {
   const meta: unknown = '$metadata' in e ? e.$metadata : undefined;
-  return typeof meta === 'object' && meta !== null && 'httpStatusCode' in meta && meta.httpStatusCode === 404;
+  return typeof meta === 'object' && meta !== null && 'httpStatusCode' in meta ? meta.httpStatusCode : undefined;
 }
+
+const isNotFound = (e: unknown) =>
+  e instanceof Error && (e.name === 'NotFound' || e.name === 'NoSuchKey' || httpStatus(e) === 404);
 
 /** Stored size per blob hash; absent hashes map to undefined. */
 async function blobSizes(hashes: string[]): Promise<Map<string, number | undefined>> {
@@ -172,11 +174,37 @@ async function repeatCommit(version: VersionItem, deps: Deps): Promise<RouteResu
   return { status: 200, body: { rev: version.rev, vid: version.vid } };
 }
 
+const isPreconditionFailed = (e: unknown) =>
+  e instanceof Error && (e.name === 'PreconditionFailed' || httpStatus(e) === 412);
+
+/**
+ * Claims `decks/<slug>/<vid>/` by creating its manifest before any copy. An existing manifest with the
+ * same body (a retry, or identical content) may proceed; a different one would overwrite an immutable prefix.
+ */
+async function claimVid(slug: string, vid: string, manifestJson: string): Promise<void> {
+  try {
+    await s3().send(
+      new PutObjectCommand({
+        Bucket: requiredEnv('BUCKET'),
+        Key: manifestKey(slug, vid),
+        Body: manifestJson,
+        ContentType: 'application/json',
+        IfNoneMatch: '*',
+      }),
+    );
+  } catch (e) {
+    if (!isPreconditionFailed(e)) throw e;
+    if ((await readManifestText(slug, vid)) !== manifestJson) {
+      throw new HttpError(409, 'vid_collision', 'another commit holds this version id; retry with a new requestId');
+    }
+  }
+}
+
 export async function commitVersion({ caller, params, body, deps }: RouteContext): Promise<RouteResult> {
   const b = objectBody(body);
   const baseRev = b.baseRev;
   if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 0) throw badRequest('invalid baseRev');
-  if (typeof b.requestId !== 'string' || !UUID.test(b.requestId)) throw badRequest('requestId must be a UUID');
+  if (typeof b.requestId !== 'string' || !UUID_V4.test(b.requestId)) throw badRequest('requestId must be a v4 UUID');
   const requestId = b.requestId.toLowerCase();
   const files = parseFiles(b.files, false);
   const deck = await loadWritableDeck(params.slug, caller);
@@ -204,6 +232,8 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
   const rev = baseRev + 1;
   const vid = `v${rev}-${requestId.replace(/-/g, '').slice(0, 8)}`;
   const bucket = requiredEnv('BUCKET');
+  const manifestJson = JSON.stringify(manifest);
+  await claimVid(slug, vid, manifestJson);
   // A losing commit leaves this prefix orphaned; it is never routed.
   await mapLimit(manifest, S3_CONCURRENCY, (e) =>
     s3().send(
@@ -216,15 +246,6 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
         CacheControl: IMMUTABLE,
       }),
     ),
-  );
-  const manifestJson = JSON.stringify(manifest);
-  await s3().send(
-    new PutObjectCommand({
-      Bucket: bucket,
-      Key: manifestKey(slug, vid),
-      Body: manifestJson,
-      ContentType: 'application/json',
-    }),
   );
 
   const version: VersionItem = {

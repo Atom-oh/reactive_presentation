@@ -590,10 +590,10 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     expect((await commit({ baseRev: 0, requestId: RID_A, files }, 'stranger', 'deck-t')).statusCode).toBe(404);
   });
 
-  it('answers 409 and never routes when a takedown lands before the transaction', async () => {
+  it.each(['takenDown', 'deleted'] as const)('answers 409 and never routes when %s lands before the transaction', async (flag) => {
     seedDeck({ slug: 'deck-a' });
     beforeTransact = async () => {
-      decks.get('deck-a')!.takenDown = true;
+      decks.get('deck-a')![flag] = true;
     };
     const r = await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() });
     expect(r.statusCode).toBe(409);

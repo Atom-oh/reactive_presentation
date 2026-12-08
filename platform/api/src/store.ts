@@ -242,7 +242,14 @@ export async function commitHead(version: VersionItem): Promise<boolean> {
     await dynamo().send(
       new TransactWriteCommand({
         TransactItems: [
-          { Put: { TableName: versionsTable(), Item: version, ConditionExpression: 'attribute_not_exists(rev)' } },
+          {
+            Put: {
+              TableName: versionsTable(),
+              Item: version,
+              ConditionExpression: 'attribute_not_exists(#rev)',
+              ExpressionAttributeNames: { '#rev': 'rev' },
+            },
+          },
           {
             Update: {
               TableName: decksTable(),

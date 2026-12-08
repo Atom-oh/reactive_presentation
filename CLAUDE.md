@@ -102,3 +102,4 @@ python3 ~/.claude/skills/reactive-presentation/scripts/marp_to_slides.py content
 - Slide pacing: ~2-2.5 min per slide, interactive slides ~3-4 min
 - Blocks should be 20-35 minutes, with 5 min breaks between
 - When adding a new presentation: create folder, add TOC index.html, add card to root index.html
+- Publishing: GitHub Pages (`git push`) serves until the platform cutover; after that, publish with `remarp publish` (see `platform/README.md`) instead of pushing deck folders

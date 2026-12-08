@@ -81,7 +81,20 @@ platform/cli/remarp --base-url <base> editors my-deck --remove <sub>
 platform/cli/remarp --base-url <base> logout
 ```
 
-`--base-url` may also come from `REMARP_BASE_URL`; the built-in default is the production URL. `publish` uploads the folder as it is (it does not build HTML), refuses to overwrite hand fixes it cannot account for, and a stale base exits with code 4 so you can pull and retry.
+`--base-url` may also come from `REMARP_BASE_URL`; the built-in default is the production URL. `publish` uploads the folder as it is (it does not build HTML) and refuses to overwrite hand fixes it cannot account for: changed `common/` files exit with code 3 unless you pass `--allow-common-changes`.
+
+Every `pull` and every successful `publish` leaves `.remarp-manifest.json` in the folder with the rev it holds (git ignores it, and `publish` never uploads it). `publish` only builds on that rev:
+
+- A folder pulled or published at rev N publishes as rev N+1 only while the head is still N. If someone published in between, it exits with code 4: pull the head into a new folder, reapply your changes there and publish that folder.
+- A folder with no `.remarp-manifest.json` for this slug (built locally, copied, or pulled for another slug) may create a new deck, but on a deck that already has versions it exits with code 4. Pull the deck instead, or pass `--overwrite` to replace the head with this folder.
+
+To roll back to an older version, pull it into a new folder, delete that folder's `.remarp-manifest.json` and publish it with `--overwrite` (add `--allow-common-changes` if its `common/` differs). The result is a new rev with the old files; nothing is deleted:
+
+```bash
+platform/cli/remarp --base-url <base> pull my-deck ./my-deck-rev3 --rev 3
+rm ./my-deck-rev3/.remarp-manifest.json
+platform/cli/remarp --base-url <base> publish ./my-deck-rev3 --slug my-deck --overwrite
+```
 
 Admin-only import of this repository (the 13 decks linked from the hub, the static prefixes, `robots.txt` and the temporary hub page):
 
@@ -89,6 +102,8 @@ Admin-only import of this repository (the 13 decks linked from the hub, the stat
 platform/cli/remarp --base-url <base> import . --dry-run
 platform/cli/remarp --base-url <base> import .
 ```
+
+Import records the rev it left each deck at in `import-state.json`, next to the CLI credentials (`$XDG_CONFIG_HOME/remarp/`, default `~/.config/remarp/`), keyed by base URL. On a re-run it builds each deck on that rev, so a deck someone published on the platform since then fails with code 4 instead of being replaced; the other decks still import and the run exits non-zero. A deck that has versions but no record (an import from another machine, or before this record existed) is adopted when its head holds exactly the repository's files and fails otherwise.
 
 ### Temporary domain versus production
 

@@ -59,6 +59,16 @@ class PublishNewDeckTest(Base):
         self.assertEqual(sorted(f['path'] for f in commit[2]['files']), sorted(list(DECK) + ['_presentation.md']))
         self.assertNotIn('size', commit[2]['files'][0])
         self.assertEqual(self.api.heads[('deck-a', 1)]['index.html'][0], sha(DECK['index.html']))
+        state = json.loads((folder / '.remarp-manifest.json').read_text())
+        self.assertEqual((state['slug'], state['rev'], state['vid']), ('deck-a', 1, self.api.decks['deck-a']['headVid']))
+
+    def test_the_first_publish_makes_the_folder_tracked(self):
+        folder = self.folder()
+        publish.publish(self.api, folder, 'deck-a')
+        (folder / '01-intro.html').write_bytes(b'v2')
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a'), 2)
+        self.assertEqual(self.api.commits()[-1][2]['baseRev'], 1)
+        self.assertEqual(json.loads((folder / '.remarp-manifest.json').read_text())['rev'], 2)
 
     def test_puts_send_only_the_returned_headers_and_the_exact_body(self):
         publish.publish(self.api, self.folder(), 'deck-a')
@@ -105,10 +115,18 @@ class PublishNewDeckTest(Base):
         self.assertEqual(self.api.commits(), [])
 
 
+def track(folder: Path, slug: str = 'deck-a', rev: int = 1) -> Path:
+    (folder / '.remarp-manifest.json').write_text(json.dumps({'slug': slug, 'rev': rev, 'vid': 'v%d-x' % rev}))
+    return folder
+
+
 class PublishExistingDeckTest(Base):
     def setUp(self):
         super().setUp()
         self.api.seed('deck-a', DECK)
+
+    def folder(self, files=None, name='deck-a'):
+        return track(super().folder(files, name))
 
     def test_identical_manifest_is_no_changes(self):
         rev = publish.publish(self.api, self.folder(), 'deck-a')
@@ -193,7 +211,8 @@ class PublishExistingDeckTest(Base):
         self.assertNotEqual(ids[1], rid)
         self.api.commit_errors = [collision, collision]
         with self.assertRaises(ApiError):
-            publish.publish(self.api, self.folder(dict(DECK, **{'01-intro.html': b'v3'})), 'deck-a')
+            publish.publish(self.api, track(Base.folder(self, dict(DECK, **{'01-intro.html': b'v3'})), rev=2),
+                            'deck-a')
 
     def test_pulled_folder_uses_its_rev_as_the_base(self):
         folder = self.folder(dict(DECK, **{'01-intro.html': b'mine'}))
@@ -212,10 +231,97 @@ class PublishExistingDeckTest(Base):
         state = json.loads((folder / '.remarp-manifest.json').read_text())
         self.assertEqual((state['slug'], state['rev']), ('deck-a', rev))
 
-    def test_plain_folder_gets_no_state_file(self):
-        folder = self.folder(dict(DECK, **{'01-intro.html': b'v2'}))
-        publish.publish(self.api, folder, 'deck-a')
+    def test_no_changes_records_the_head(self):
+        folder = self.folder()
+        (folder / '.remarp-manifest.json').unlink()
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a', base_rev=1), 1)
+        state = json.loads((folder / '.remarp-manifest.json').read_text())
+        self.assertEqual((state['slug'], state['rev'], state['vid']), ('deck-a', 1, 'v1-00000000'))
+
+    def test_write_state_false_leaves_the_folder_alone(self):
+        folder = Base.folder(self, dict(DECK, **{'01-intro.html': b'v2'}))
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a', base_rev=1, write_state=False), 2)
+        self.assertEqual(publish.publish(self.api, Base.folder(self, name='same'), 'deck-a', base_rev=2,
+                                         allow_common_changes=True, write_state=False), 3)
         self.assertFalse((folder / '.remarp-manifest.json').exists())
+        self.assertFalse((self.tmp / 'same' / '.remarp-manifest.json').exists())
+
+    def test_explicit_base_rev_wins_over_the_folder_state(self):
+        folder = track(Base.folder(self, dict(DECK, **{'01-intro.html': b'v2'})), rev=5)
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a', base_rev=1), 2)
+        self.assertEqual(self.api.commits()[0][2]['baseRev'], 1)
+
+    def test_explicit_base_rev_behind_the_head_is_stale(self):
+        self.api.decks['deck-a']['headRev'] = 2
+        self.api.heads[('deck-a', 2)] = self.api.heads[('deck-a', 1)]
+        with self.assertRaises(publish.CommandExit) as cm:
+            publish.publish(self.api, Base.folder(self, dict(DECK, **{'01-intro.html': b'v2'})), 'deck-a',
+                            base_rev=1, overwrite=True)
+        self.assertEqual(cm.exception.exit_code, 4)
+        self.assertEqual(self.api.writes(), [])
+
+
+class UntrackedFolderTest(Base):
+    """A folder with no state for this slug never silently replaces an existing head."""
+
+    def setUp(self):
+        super().setUp()
+        self.api.seed('deck-a', DECK)
+
+    def test_refuses_to_replace_a_head_it_did_not_start_from(self):
+        folder = self.folder(dict(DECK, **{'01-intro.html': b'older copy'}))
+        with self.assertRaises(publish.CommandExit) as cm:
+            publish.publish(self.api, folder, 'deck-a')
+        self.assertEqual(cm.exception.exit_code, 4)
+        self.assertIn('remarp pull deck-a', str(cm.exception))
+        self.assertIn('--overwrite', str(cm.exception))
+        self.assertEqual(self.api.writes(), [])
+        self.assertFalse((folder / '.remarp-manifest.json').exists())
+
+    def test_refuses_even_when_the_files_are_identical(self):
+        with self.assertRaises(publish.CommandExit) as cm:
+            publish.publish(self.api, self.folder(), 'deck-a')
+        self.assertEqual(cm.exception.exit_code, 4)
+
+    def test_state_for_another_slug_counts_as_untracked(self):
+        folder = track(self.folder(dict(DECK, **{'01-intro.html': b'v2'})), slug='other', rev=1)
+        with self.assertRaises(publish.CommandExit):
+            publish.publish(self.api, folder, 'deck-a')
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a', overwrite=True), 2)
+        self.assertEqual(json.loads((folder / '.remarp-manifest.json').read_text())['slug'], 'deck-a')
+
+    def test_overwrite_publishes_on_the_head_and_records_it(self):
+        folder = self.folder(dict(DECK, **{'01-intro.html': b'v2'}))
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a', overwrite=True), 2)
+        self.assertEqual(self.api.commits()[0][2]['baseRev'], 1)
+        state = json.loads((folder / '.remarp-manifest.json').read_text())
+        self.assertEqual((state['slug'], state['rev']), ('deck-a', 2))
+
+    def test_overwrite_with_identical_files_only_records_the_head(self):
+        folder = self.folder()
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a', overwrite=True), 1)
+        self.assertEqual(self.api.writes(), [])
+        self.assertEqual(json.loads((folder / '.remarp-manifest.json').read_text())['rev'], 1)
+
+    def test_overwrite_does_not_override_a_stale_pulled_copy(self):
+        folder = track(self.folder(dict(DECK, **{'01-intro.html': b'v2'})), rev=1)
+        self.api.decks['deck-a']['headRev'] = 2
+        self.api.heads[('deck-a', 2)] = self.api.heads[('deck-a', 1)]
+        with self.assertRaises(publish.CommandExit) as cm:
+            publish.publish(self.api, folder, 'deck-a', overwrite=True)
+        self.assertEqual(cm.exception.exit_code, 4)
+
+    def test_roll_back_to_an_older_rev(self):
+        """The README recipe: pull the old rev, drop its state file, publish with --overwrite."""
+        publish.publish(self.api, track(self.folder(dict(DECK, **{'common/theme.css': b'bad{}'}), name='v2')),
+                        'deck-a', allow_common_changes=True)
+        old = self.tmp / 'rev1'
+        publish.pull(self.api, 'deck-a', old, rev=1)
+        with self.assertRaises(publish.CommandExit):
+            publish.publish(self.api, old, 'deck-a', allow_common_changes=True)
+        (old / '.remarp-manifest.json').unlink()
+        self.assertEqual(publish.publish(self.api, old, 'deck-a', overwrite=True, allow_common_changes=True), 3)
+        self.assertEqual(self.api.heads[('deck-a', 3)], self.api.heads[('deck-a', 1)])
 
 
 class PullTest(Base):
@@ -307,7 +413,7 @@ class CliTest(Base):
 
     def test_publish_maps_common_changes_to_exit_3(self):
         self.api.seed('deck-a', DECK)
-        folder = self.folder(dict(DECK, **{'common/theme.css': b'x'}))
+        folder = track(self.folder(dict(DECK, **{'common/theme.css': b'x'})))
         code, err = self.run_cli('publish', str(folder))
         self.assertEqual(code, 3, err)
         self.assertIn('common/theme.css', err)
@@ -323,8 +429,19 @@ class CliTest(Base):
     def test_stale_base_maps_to_exit_4(self):
         self.api.seed('deck-a', DECK)
         self.api.commit_errors = [ApiError(409, 'stale_base', {'code': 'stale_base', 'headRev': 3})]
-        code, err = self.run_cli('publish', str(self.folder(dict(DECK, **{'01-intro.html': b'v2'}))))
+        code, err = self.run_cli('publish', str(track(self.folder(dict(DECK, **{'01-intro.html': b'v2'})))))
         self.assertEqual(code, 4, err)
+        self.assertEqual(len(self.api.commits()), 1)
+
+    def test_publish_overwrite_flag(self):
+        self.api.seed('deck-a', DECK)
+        folder = self.folder(dict(DECK, **{'01-intro.html': b'v2'}))
+        code, err = self.run_cli('publish', str(folder))
+        self.assertEqual(code, 4, err)
+        self.assertIn('--overwrite', err)
+        code, err = self.run_cli('publish', str(folder), '--overwrite')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.api.decks['deck-a']['headRev'], 2)
 
     def test_pull_defaults_to_a_folder_named_after_the_slug(self):
         self.api.seed('deck-a', DECK)

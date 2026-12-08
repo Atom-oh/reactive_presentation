@@ -118,7 +118,11 @@ def _load_all() -> dict:
 
 
 def _save_all(data: dict) -> None:
-    path = credentials_path()
+    save_private_json(credentials_path(), data)
+
+
+def save_private_json(path: str, data: dict) -> None:
+    """Replaces `path` atomically with mode 0600 (its folder 0700)."""
     try:
         _write_private(path, data)
     except OSError as e:

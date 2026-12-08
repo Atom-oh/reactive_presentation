@@ -9,7 +9,7 @@ import shutil
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import manifest
 from .api import ApiError
@@ -78,6 +78,16 @@ def _write_state(folder: Path, slug: str, rev: int, vid: Any) -> None:
                                            encoding='utf-8')
 
 
+def head_files(api: Any, slug: str, rev: int) -> Tuple[Dict[str, str], Any]:
+    """{path: sha256} of a version and its vid."""
+    listing = api.get(deck_path(slug, '/files?rev=%d' % rev)) or {}
+    return {f['path']: f['sha256'] for f in listing.get('files') or []}, listing.get('vid')
+
+
+def local_files(files: Sequence[manifest.ScannedFile]) -> Dict[str, str]:
+    return {f.path: f.sha256 for f in files}
+
+
 def upload_missing(api: Any, uploads_path: str, files: Sequence[manifest.ScannedFile]) -> int:
     """Asks for presigned PUTs and sends each missing blob; returns how many were sent."""
     resp = api.post(uploads_path, {'files': [f.entry() for f in files]}) or {}
@@ -132,8 +142,13 @@ def _commit(api: Any, slug: str, base_rev: int, files: Sequence[manifest.Scanned
 
 
 def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = False,
-            request_id: Optional[str] = None) -> int:
-    """Publishes the folder byte for byte as the deck's next version; returns the head rev afterwards."""
+            request_id: Optional[str] = None, base_rev: Optional[int] = None, write_state: bool = True,
+            overwrite: bool = False) -> int:
+    """Publishes the folder byte for byte as the deck's next version; returns the head rev afterwards.
+
+    The base is `base_rev`, else the folder's pulled rev, else the head only when the deck has none yet
+    or `overwrite` is set; any other base than the head is refused, so no one's version is lost unseen.
+    """
     folder = Path(folder)
     files = manifest.scan_files(folder)
     if not files:
@@ -148,20 +163,29 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
         print('Created deck %s' % slug)
     head_rev = int(deck.get('headRev') or 0)
 
-    state = read_state(folder)
-    tracked = state is not None and state['slug'] == slug
-    base_rev = state['rev'] if tracked else head_rev
+    if base_rev is None:
+        state = read_state(folder)
+        if state is not None and state['slug'] == slug:
+            base_rev = state['rev']
+        elif head_rev > 0 and not overwrite:
+            raise CommandExit('%s: the platform already has rev %d and this folder was not pulled from it; '
+                              'nothing was published. Pull the head into a new folder (remarp pull %s <folder>) '
+                              'and reapply your changes there, or pass --overwrite to replace the head with '
+                              'this folder.' % (slug, head_rev, slug), EXIT_STALE_BASE)
+        else:
+            base_rev = head_rev
     if base_rev != head_rev:
-        raise CommandExit('%s: this copy was pulled at rev %d but the platform head is rev %d; nothing was '
+        raise CommandExit('%s: this copy is based on rev %d but the platform head is rev %d; nothing was '
                           'published. Pull the head and reapply your changes.' % (slug, base_rev, head_rev),
                           EXIT_STALE_BASE)
 
     if head_rev > 0:
-        head = {f['path']: f['sha256'] for f in
-                (api.get(deck_path(slug, '/files?rev=%d' % head_rev)) or {}).get('files') or []}
-        local = {f.path: f.sha256 for f in files}
+        head, head_vid = head_files(api, slug, head_rev)
+        local = local_files(files)
         if local == head:
             print('%s: no changes (rev %d)' % (slug, head_rev))
+            if write_state:
+                _write_state(folder, slug, head_rev, head_vid)
             return head_rev
         changed = sorted(p for p in set(local) | set(head)
                          if p.startswith('common/') and local.get(p) != head.get(p))
@@ -175,7 +199,7 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
     result = _commit(api, slug, head_rev, files, request_id)
     rev = int(result.get('rev') or 0)
     print('Published %s rev %d (%d files, %d uploaded)' % (slug, rev, len(files), sent))
-    if state is not None:
+    if write_state:
         _write_state(folder, slug, rev, result.get('vid'))
     return rev
 

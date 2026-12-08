@@ -1,15 +1,17 @@
 import contextlib
 import io
+import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from remarp_cli import importer  # noqa: E402
+from remarp_cli import importer, publish  # noqa: E402
 from fake_platform import FakePlatform, ReadOnlyApi  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -99,15 +101,24 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix='remarp-import-'))
         self.addCleanup(shutil.rmtree, self.root)
+        self.xdg = Path(tempfile.mkdtemp(prefix='remarp-xdg-'))
+        self.addCleanup(shutil.rmtree, self.xdg)
+        env = mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.xdg)})
+        env.start()
+        self.addCleanup(env.stop)
         for rel, data in TREE.items():
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(data)
         self.out = io.StringIO()
 
-    def run_import(self, api, dry_run=False, root=None):
+    def run_import(self, api, dry_run=False, root=None, **kwargs):
         with contextlib.redirect_stdout(self.out):
-            return importer.run(api, root or self.root, dry_run=dry_run)
+            return importer.run(api, root or self.root, dry_run=dry_run, **kwargs)
+
+    def state(self):
+        path = self.xdg / 'remarp' / 'import-state.json'
+        return json.loads(path.read_text()) if path.exists() else None
 
 
 class ParseCardsTest(unittest.TestCase):
@@ -155,6 +166,7 @@ class DryRunTest(Base):
         self.assertEqual(report.static['hub'], ['404.html', 'index.html'])
         self.assertEqual(api.calls, [])
         self.assertEqual(report.exit_code, 0)
+        self.assertIsNone(self.state())
         out = self.out.getvalue()
         self.assertIn('deck-one', out)
         self.assertIn('vllm-style', out)
@@ -200,6 +212,9 @@ class ImportRunTest(Base):
         self.assertEqual(order, ['static', 'meta', '/api/v1/decks/deck-one/versions',
                                  '/api/v1/decks/vllm-style/versions', 'hub'])
         self.assertIn(b'404', api.blobs[api.static['hub/404.html']])
+        self.assertEqual(self.state(), {'https://fake.test': {'deck-one': 1, 'vllm-style': 1}})
+        # Import keeps its own record; it leaves no state file in the repository.
+        self.assertFalse((self.root / 'deck-one' / '.remarp-manifest.json').exists())
 
     def test_rerun_without_changes_publishes_nothing(self):
         api = FakePlatform()
@@ -218,6 +233,8 @@ class ImportRunTest(Base):
         report = self.run_import(api)
         self.assertEqual(report.published, {'deck-one': 2})
         self.assertEqual([c[1] for c in api.commits()], ['/api/v1/decks/deck-one/versions'])
+        self.assertEqual(api.commits()[0][2]['baseRev'], 1)
+        self.assertEqual(self.state()['https://fake.test'], {'deck-one': 2, 'vllm-style': 1})
 
     def test_rerun_guards_common_and_carries_on_with_other_decks(self):
         api = FakePlatform()
@@ -230,6 +247,85 @@ class ImportRunTest(Base):
         self.assertIn('common/slide-framework.js', report.failed['deck-one'])
         self.assertEqual(report.published, {'vllm-style': 2})
 
+
+
+class ImportStateTest(Base):
+    """Import replaces only heads it produced itself (state per base URL and slug)."""
+
+    @staticmethod
+    def local(slug):
+        return {p[len(slug) + 1:]: data for p, data in TREE.items() if p.startswith(slug + '/')}
+
+    def test_adopts_an_unrecorded_head_equal_to_the_local_folder(self):
+        api = FakePlatform()
+        api.seed('deck-one', self.local('deck-one'))
+        report = self.run_import(api)
+        self.assertEqual(report.exit_code, 0, report.failed)
+        self.assertIn('deck-one', report.unchanged)
+        self.assertEqual(api.commits('deck-one'), [])
+        self.assertIn('deck-one: unchanged (adopted rev 1)', self.out.getvalue())
+        self.assertEqual(self.state(), {'https://fake.test': {'deck-one': 1, 'vllm-style': 1}})
+        # Metadata from the card still applies to an adopted deck.
+        self.assertEqual(api.decks['deck-one']['duration'], 150)
+
+    def test_refuses_an_unrecorded_head_that_differs(self):
+        api = FakePlatform()
+        api.seed('deck-one', dict(self.local('deck-one'), **{'01-a.html': b'<html>published elsewhere</html>'}))
+        report = self.run_import(api)
+        self.assertEqual(report.exit_code, publish.EXIT_STALE_BASE)
+        self.assertIn('not produced by import', report.failed['deck-one'])
+        self.assertEqual(api.commits('deck-one'), [])
+        self.assertEqual(report.published, {'vllm-style': 1})
+        self.assertEqual(self.state(), {'https://fake.test': {'vllm-style': 1}})
+        # The hub still goes out last.
+        self.assertIn('hub/index.html', api.static)
+
+    def test_rerun_after_a_platform_side_publish_fails_that_deck(self):
+        api = FakePlatform()
+        self.run_import(api)
+        other = self.root.parent / (self.root.name + '-colleague')
+        self.addCleanup(shutil.rmtree, other, True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            publish.pull(api, 'deck-one', other)
+            (other / '01-a.html').write_bytes(b'<html>colleague fix</html>')
+            self.assertEqual(publish.publish(api, other, 'deck-one'), 2)
+        for change in (False, True):
+            if change:
+                (self.root / 'deck-one' / 'index.html').write_bytes(b'<html>one v2</html>')
+            api.calls.clear()
+            report = self.run_import(api)
+            self.assertEqual(report.exit_code, publish.EXIT_STALE_BASE, change)
+            self.assertIn('deck-one', report.failed)
+            self.assertEqual(api.decks['deck-one']['headRev'], 2)
+            self.assertEqual(api.writes('/api/v1/decks/deck-one'), [])
+            self.assertEqual(self.state()['https://fake.test']['deck-one'], 1)
+            self.assertIn('vllm-style', report.unchanged)
+
+    def test_records_are_kept_per_base_url(self):
+        api = FakePlatform()
+        self.run_import(api)
+        api.session.base_url = 'https://other.test/'
+        report = self.run_import(api)
+        self.assertEqual(sorted(report.unchanged), ['deck-one', 'vllm-style'])
+        self.assertIn('unchanged (adopted rev 1)', self.out.getvalue())
+        self.assertEqual(self.state(), {'https://fake.test': {'deck-one': 1, 'vllm-style': 1},
+                                        'https://other.test': {'deck-one': 1, 'vllm-style': 1}})
+
+    def test_a_broken_state_file_stops_before_any_upload(self):
+        (self.xdg / 'remarp').mkdir()
+        (self.xdg / 'remarp' / 'import-state.json').write_text('{not json')
+        api = FakePlatform()
+        with self.assertRaises(importer.CliError) as cm:
+            self.run_import(api)
+        self.assertIn('import-state.json', str(cm.exception))
+        self.assertEqual(api.writes(), [])
+
+    def test_ignores_a_state_file_left_in_the_deck_folder(self):
+        (self.root / 'deck-one' / '.remarp-manifest.json').write_text(
+            json.dumps({'slug': 'deck-one', 'rev': 7, 'vid': 'v7-x'}))
+        report = self.run_import(FakePlatform())
+        self.assertEqual(report.exit_code, 0, report.failed)
+        self.assertEqual(report.published['deck-one'], 1)
 
 class RealRepositoryDryRunTest(Base):
     EXPECTED = [

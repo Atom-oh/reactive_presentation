@@ -1,6 +1,8 @@
 """remarp import: moves the GitHub Pages repository onto the platform (decks, static prefixes, temporary hub)."""
 from __future__ import annotations
 
+import json
+import os
 import re
 import urllib.parse
 from dataclasses import dataclass, field
@@ -10,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from . import manifest, publish
 from .api import ApiError
-from .session import CliError
+from .session import CliError, credentials_path, normalize_base_url, save_private_json
 
 # Keep in step with STATIC_PREFIXES in platform/api/src/slug.ts.
 STATIC_PREFIXES = ('common', 'favicon.png', 'CallOps', 'architecture-diagrams', 'eks-capabilities')
@@ -214,7 +216,48 @@ def _desired_metadata(card: HubCard, has_markdown: bool) -> Dict[str, Any]:
     return want
 
 
-def _import_deck(api: Any, root: Path, card: HubCard, report: ImportReport) -> None:
+class ImportState:
+    """The rev each deck had after the last import, per platform: `{base URL: {slug: rev}}`.
+
+    Kept beside the credentials, outside the repository, so import only replaces heads it produced.
+    """
+
+    def __init__(self, base_url: str, path: Optional[str] = None):
+        self.path = path or os.path.join(os.path.dirname(credentials_path()), 'import-state.json')
+        self.base_url = normalize_base_url(base_url)
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                self.data = json.load(f)
+        except FileNotFoundError:
+            self.data = {}
+        except (OSError, ValueError) as e:
+            raise CliError('cannot read %s (%s); fix or delete it' % (self.path, e)) from e
+        if not isinstance(self.data, dict) or not isinstance(self.data.get(self.base_url, {}), dict):
+            raise CliError('%s is not a {base URL: {slug: rev}} object; fix or delete it' % self.path)
+
+    def rev(self, slug: str) -> Optional[int]:
+        value = self.data.get(self.base_url, {}).get(slug)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def record(self, slug: str, rev: int) -> None:
+        self.data.setdefault(self.base_url, {})[slug] = rev
+        save_private_json(self.path, self.data)
+
+
+def _adopt(api: Any, folder: Path, slug: str, head_rev: int) -> int:
+    """Accepts a head import never recorded (an earlier import) only when it holds exactly these files."""
+    head, _ = publish.head_files(api, slug, head_rev)
+    if publish.local_files(manifest.scan_files(folder)) != head:
+        raise publish.CommandExit(
+            '%s: the platform head rev %d was not produced by import and differs from %s; nothing was '
+            'published. Pull it (remarp pull %s <folder>) and reconcile it with the repository, or publish '
+            'the folder with remarp publish --overwrite.' % (slug, head_rev, folder, slug),
+            publish.EXIT_STALE_BASE)
+    print('%s: unchanged (adopted rev %d)' % (slug, head_rev))
+    return head_rev
+
+
+def _import_deck(api: Any, root: Path, card: HubCard, report: ImportReport, state: ImportState) -> None:
     folder = root / card.slug
     try:
         before = api.get(publish.deck_path(card.slug)) or {}
@@ -222,10 +265,17 @@ def _import_deck(api: Any, root: Path, card: HubCard, report: ImportReport) -> N
         if e.status != 404:
             raise
         before = {}
+    head_rev = int(before.get('headRev') or 0)
     # common/ is guarded only once the deck has a head of its own.
-    first = int(before.get('headRev') or 0) == 0
-    rev = publish.publish(api, folder, card.slug, allow_common_changes=first)
-    if before and rev == int(before.get('headRev') or 0):
+    allow = head_rev == 0
+    recorded = state.rev(card.slug)
+    if recorded is None and head_rev > 0:
+        rev = _adopt(api, folder, card.slug, head_rev)
+    else:
+        rev = publish.publish(api, folder, card.slug, allow_common_changes=allow,
+                              base_rev=head_rev if recorded is None else recorded, write_state=False)
+    state.record(card.slug, rev)
+    if before and rev == head_rev:
         report.unchanged.append(card.slug)
     else:
         report.published[card.slug] = rev
@@ -285,11 +335,12 @@ def run(api: Any, repo_root: Path, dry_run: bool = False) -> ImportReport:
         print('Dry run: nothing was uploaded.')
         return report
 
+    state = ImportState(api.session.base_url)
     for target in ('static', 'meta'):
         _publish_static(api, target, statics[target])
     for card in decks:
         try:
-            _import_deck(api, root, card, report)
+            _import_deck(api, root, card, report, state)
         except CliError as e:
             _fail(report, card.slug, str(e), getattr(e, 'exit_code', 1))
     # Last, so the hub only links to decks that already exist.

@@ -1,0 +1,232 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { Annotations, CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
+import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
+import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
+import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import { LogLevel, NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
+import * as ssm from 'aws-cdk-lib/aws-ssm';
+import type { Construct } from 'constructs';
+
+const file = (rel: string) => fileURLToPath(new URL(rel, import.meta.url));
+
+const DEFAULT_BASE_URL = 'https://presentation.atomai.click';
+const KVS_PLACEHOLDER = '__KVS_ID__';
+
+export class PlatformStack extends Stack {
+  constructor(scope: Construct, id: string, props?: StackProps) {
+    super(scope, id, props);
+
+    // Checked before any construct so a missing value fails fast, without bundling.
+    const userPoolId = this.requiredContext('userPoolId', 'the ID of the existing Cognito user pool to import');
+    const authPrefix = this.requiredContext('authDomain', "the user pool's managed login domain prefix");
+    const baseUrl = this.optionalContext('baseUrl') ?? DEFAULT_BASE_URL;
+    const publisherGroup = this.optionalContext('publisherGroup');
+    const authDomain = `${authPrefix}.auth.${this.region}.amazoncognito.com`;
+
+    const bucket = new s3.Bucket(this, 'Content', {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      versioned: false,
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+
+    const tableProps = {
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      encryption: dynamodb.TableEncryption.AWS_MANAGED,
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      removalPolicy: RemovalPolicy.RETAIN,
+    };
+    const decks = new dynamodb.Table(this, 'Decks', {
+      ...tableProps,
+      partitionKey: { name: 'slug', type: dynamodb.AttributeType.STRING },
+    });
+    const versions = new dynamodb.Table(this, 'Versions', {
+      ...tableProps,
+      partitionKey: { name: 'slug', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'rev', type: dynamodb.AttributeType.NUMBER },
+    });
+
+    const pool = cognito.UserPool.fromUserPoolId(this, 'Pool', userPoolId);
+    const client = pool.addClient('RemarpApp', {
+      userPoolClientName: 'remarp-app',
+      generateSecret: false,
+      authFlows: { userSrp: true },
+      oAuth: {
+        flows: { authorizationCodeGrant: true },
+        scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
+        callbackUrls: ['remarp://auth/callback'],
+        logoutUrls: ['remarp://auth/signout'],
+      },
+      supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.COGNITO],
+      preventUserExistenceErrors: true,
+      enableTokenRevocation: true,
+      idTokenValidity: Duration.hours(1),
+      accessTokenValidity: Duration.hours(1),
+      refreshTokenValidity: Duration.days(30),
+      readAttributes: new cognito.ClientAttributes().withStandardAttributes({ fullname: true, email: true }),
+      writeAttributes: new cognito.ClientAttributes().withStandardAttributes({ fullname: true, email: true }),
+    });
+    // The pool's domain uses managed login v2, which needs a branding record per client.
+    new cognito.CfnManagedLoginBranding(this, 'RemarpAppBranding', {
+      userPoolId,
+      clientId: client.userPoolClientId,
+      useCognitoProvidedValues: true,
+    });
+
+    const kvs = new cloudfront.KeyValueStore(this, 'Routes', {
+      source: cloudfront.ImportSource.fromAsset(file('./edge/kvs-seed.json')),
+    });
+
+    const api = new NodejsFunction(this, 'Api', {
+      entry: file('../api/src/handler.ts'),
+      handler: 'handler',
+      projectRoot: file('..'),
+      depsLockFilePath: file('../package-lock.json'),
+      runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: lambda.Architecture.ARM_64,
+      memorySize: 1024,
+      timeout: Duration.seconds(55),
+      // The pure-JS SigV4A signer must ship in the bundle; the runtime's SDK lacks it.
+      bundling: { bundleAwsSDK: true, logLevel: LogLevel.WARNING },
+      environment: {
+        USER_POOL_ID: userPoolId,
+        CLIENT_ID: client.userPoolClientId,
+        TABLE_DECKS: decks.tableName,
+        TABLE_VERSIONS: versions.tableName,
+        BUCKET: bucket.bucketName,
+        KVS_ARN: kvs.keyValueStoreArn,
+        // Not the distribution domain: that would be a dependency cycle.
+        BASE_URL: baseUrl,
+        ...(publisherGroup ? { PUBLISHER_GROUP: publisherGroup } : {}),
+      },
+    });
+    bucket.grantRead(api);
+    bucket.grantPut(api);
+    decks.grantReadWriteData(api);
+    versions.grantReadWriteData(api);
+    api.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          'cloudfront-keyvaluestore:DescribeKeyValueStore',
+          'cloudfront-keyvaluestore:PutKey',
+          'cloudfront-keyvaluestore:DeleteKey',
+        ],
+        resources: [kvs.keyValueStoreArn],
+      }),
+    );
+    api.addToRolePolicy(new iam.PolicyStatement({ actions: ['cognito-idp:ListUsers'], resources: [pool.userPoolArn] }));
+    const apiUrl = api.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
+
+    const routerSource = readFileSync(file('./edge/router.js'), 'utf8');
+    if (routerSource.split(KVS_PLACEHOLDER).length !== 2) {
+      throw new Error(`router.js must contain ${KVS_PLACEHOLDER} exactly once`);
+    }
+    const router = new cloudfront.Function(this, 'Router', {
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+      code: cloudfront.FunctionCode.fromInline(routerSource.replace(KVS_PLACEHOLDER, kvs.keyValueStoreId)),
+      keyValueStore: kvs,
+    });
+
+    // READ+LIST so a missing key is 404 (not 403) and hits the error page.
+    const contentOrigin = origins.S3BucketOrigin.withOriginAccessControl(bucket, {
+      originAccessLevels: [cloudfront.AccessLevel.READ, cloudfront.AccessLevel.LIST],
+    });
+    const apiOrigin = origins.FunctionUrlOrigin.withOriginAccessControl(apiUrl, { readTimeout: Duration.seconds(60) });
+    const apiRequestPolicy = new cloudfront.OriginRequestPolicy(this, 'ApiRequestPolicy', {
+      comment: 'Remarp API: querystrings and the API headers only',
+      queryStringBehavior: cloudfront.OriginRequestQueryStringBehavior.all(),
+      // Never authorization or host: OAC signs the origin request itself.
+      headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(
+        'x-remarp-token',
+        'x-amz-content-sha256',
+        'content-type',
+      ),
+      cookieBehavior: cloudfront.OriginRequestCookieBehavior.none(),
+    });
+
+    const distribution = new cloudfront.Distribution(this, 'Cdn', {
+      comment: 'Remarp presentation platform',
+      httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
+      // LIST access must never answer `/` with a bucket listing; the router maps it to /hub/index.html anyway.
+      defaultRootObject: 'index.html',
+      defaultBehavior: {
+        origin: contentOrigin,
+        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+        cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+        functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: router }],
+      },
+      additionalBehaviors: {
+        '/api/*': {
+          origin: apiOrigin,
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+          allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+          cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+          originRequestPolicy: apiRequestPolicy,
+        },
+        // The error page is fetched without the router, so it is never rewritten (R18).
+        '/hub/404.html': {
+          origin: contentOrigin,
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+          cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+        },
+      },
+      errorResponses: [
+        { httpStatus: 404, responseHttpStatus: 404, responsePagePath: '/hub/404.html', ttl: Duration.seconds(10) },
+      ],
+    });
+
+    Annotations.of(distribution).acknowledgeWarning(
+      '@aws-cdk/aws-cloudfront-origins:listBucketSecurityRisk',
+      'defaultRootObject is set and the router rewrites every URI to an object key',
+    );
+
+    new s3deploy.BucketDeployment(this, 'BootstrapConfig', {
+      destinationBucket: bucket,
+      destinationKeyPrefix: 'meta',
+      // The API owns the other meta/ files; pruning would delete them.
+      prune: false,
+      sources: [
+        s3deploy.Source.jsonData('config.json', {
+          region: this.region,
+          userPoolId,
+          clientId: client.userPoolClientId,
+          authDomain,
+          apiVersion: 1,
+        }),
+      ],
+      cacheControl: [s3deploy.CacheControl.fromString('public, max-age=300')],
+      contentType: 'application/json',
+    });
+
+    const param = (id: string, parameterName: string, stringValue: string) =>
+      new ssm.StringParameter(this, id, { parameterName, stringValue });
+    param('ApiBaseUrlParam', '/remarp/api/base-url', `https://${distribution.distributionDomainName}`);
+    param('UserPoolIdParam', '/remarp/auth/user-pool-id', userPoolId);
+    param('ClientIdParam', '/remarp/auth/client-id', client.userPoolClientId);
+    param('AuthDomainParam', '/remarp/auth/domain', authDomain);
+
+    new CfnOutput(this, 'BucketName', { value: bucket.bucketName });
+    new CfnOutput(this, 'DistributionId', { value: distribution.distributionId });
+    new CfnOutput(this, 'DistributionDomainName', { value: distribution.distributionDomainName });
+  }
+
+  private optionalContext(key: string): string | undefined {
+    const v: unknown = this.node.tryGetContext(key);
+    if (v === undefined || v === null || v === '') return undefined;
+    if (typeof v !== 'string') throw new Error(`CDK context "${key}" must be a string`);
+    return v;
+  }
+
+  private requiredContext(key: string, what: string): string {
+    const v = this.optionalContext(key);
+    if (!v) throw new Error(`Missing CDK context "${key}" (${what}). Pass it with: cdk synth -c ${key}=<value>`);
+    return v;
+  }
+}

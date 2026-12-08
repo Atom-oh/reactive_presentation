@@ -1,0 +1,8 @@
+{
+  "data": [
+    { "key": "config.json", "value": "m" },
+    { "key": "sitemap.xml", "value": "m" },
+    { "key": "robots.txt", "value": "m" },
+    { "key": "catalog.json", "value": "m" }
+  ]
+}

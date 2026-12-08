@@ -1,0 +1,313 @@
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { App } from 'aws-cdk-lib';
+import { Match, Template } from 'aws-cdk-lib/assertions';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { PlatformStack } from '../lib/platform-stack.js';
+
+const CONTEXT = { userPoolId: 'ap-northeast-2_TEST', authDomain: 'example-auth' };
+
+const outdirs: string[] = [];
+afterAll(() => outdirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
+
+function synth(context: Record<string, string>) {
+  const dir = mkdtempSync(join(tmpdir(), 'remarp-stack-'));
+  outdirs.push(dir);
+  const app = new App({ context, outdir: dir });
+  // Silences CDK's "Bundling asset ..." progress line.
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  try {
+    const stack = new PlatformStack(app, 'Test', { env: { region: 'ap-northeast-2' } });
+    return { app, template: Template.fromStack(stack) };
+  } finally {
+    stderr.mockRestore();
+  }
+}
+
+type Statement = { Effect: string; Principal?: unknown; Action: string | string[]; Resource?: unknown };
+type Resource = { Type: string; Properties: Record<string, any> };
+
+const actionsOf = (s: Statement) => (Array.isArray(s.Action) ? s.Action : [s.Action]);
+
+let template: Template;
+let resources: Record<string, Resource>;
+let outdir: string;
+
+beforeAll(() => {
+  const r = synth(CONTEXT);
+  template = r.template;
+  resources = template.toJSON().Resources;
+  outdir = r.app.outdir;
+}, 180_000);
+
+const ofType = (type: string) => Object.entries(resources).filter(([, r]) => r.Type === type);
+const onlyOne = (type: string) => {
+  const found = ofType(type);
+  expect(found).toHaveLength(1);
+  return found[0];
+};
+
+describe('PlatformStack', () => {
+  it('fails with a clear error when userPoolId context is missing', () => {
+    expect(() => synth({ authDomain: 'example-auth' })).toThrow(/userPoolId/);
+  });
+
+  it('fails with a clear error when authDomain context is missing', () => {
+    expect(() => synth({ userPoolId: 'ap-northeast-2_TEST' })).toThrow(/authDomain/);
+  });
+
+  it('creates no network, API Gateway or load balancer resources and no user pool', () => {
+    const types = Object.values(resources).map((r) => r.Type);
+    expect(types.filter((t) => /^AWS::(EC2|ApiGateway|ApiGatewayV2|ElasticLoadBalancing|ElasticLoadBalancingV2)::/.test(t))).toEqual([]);
+    expect(types).not.toContain('AWS::Cognito::UserPool');
+    expect(JSON.stringify(resources)).not.toContain('0.0.0.0/0');
+  });
+
+  it('blocks public access on the bucket and grants nobody an Allow to Principal *', () => {
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      PublicAccessBlockConfiguration: {
+        BlockPublicAcls: true,
+        BlockPublicPolicy: true,
+        IgnorePublicAcls: true,
+        RestrictPublicBuckets: true,
+      },
+      BucketEncryption: {
+        ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }],
+      },
+    });
+    const statements = ofType('AWS::S3::BucketPolicy').flatMap(
+      ([, r]) => r.Properties.PolicyDocument.Statement as Statement[],
+    );
+    expect(statements.length).toBeGreaterThan(0);
+    const isStar = (p: unknown) => p === '*' || (typeof p === 'object' && p !== null && (p as { AWS?: unknown }).AWS === '*');
+    expect(statements.filter((s) => s.Effect === 'Allow' && isStar(s.Principal))).toEqual([]);
+    // enforceSSL
+    expect(statements.some((s) => s.Effect === 'Deny' && isStar(s.Principal))).toBe(true);
+    // OAC READ+LIST, so missing keys are 404 rather than 403
+    const cf = statements.filter((s) => s.Effect === 'Allow' && JSON.stringify(s.Principal).includes('cloudfront.amazonaws.com'));
+    expect(cf.flatMap(actionsOf)).toEqual(expect.arrayContaining(['s3:GetObject', 's3:ListBucket']));
+  });
+
+  it('exposes the API only through an IAM-auth Function URL behind CloudFront OAC', () => {
+    const [, url] = onlyOne('AWS::Lambda::Url');
+    expect(url.Properties.AuthType).toBe('AWS_IAM');
+    const [distId] = onlyOne('AWS::CloudFront::Distribution');
+    const perms = ofType('AWS::Lambda::Permission').map(([, r]) => r.Properties);
+    expect(perms.length).toBeGreaterThan(0);
+    for (const p of perms) {
+      expect(p.Principal).toBe('cloudfront.amazonaws.com');
+      expect(JSON.stringify(p.SourceArn)).toContain(distId);
+    }
+    expect(perms.map((p) => p.Action)).toEqual(expect.arrayContaining(['lambda:InvokeFunctionUrl']));
+    const oacTypes = ofType('AWS::CloudFront::OriginAccessControl').map(
+      ([, r]) => r.Properties.OriginAccessControlConfig.OriginAccessControlOriginType,
+    );
+    expect(oacTypes.sort()).toEqual(['lambda', 's3']);
+  });
+
+  it('routes /api/* to the Function URL uncached, forwarding only the API headers', () => {
+    const [, dist] = onlyOne('AWS::CloudFront::Distribution');
+    const cfg = dist.Properties.DistributionConfig;
+    const api = cfg.CacheBehaviors.find((b: { PathPattern: string }) => b.PathPattern === '/api/*');
+    expect(api.AllowedMethods).toHaveLength(7);
+    expect(api.CachePolicyId).toBe('4135ea2d-6df8-44a3-9df3-4b5a84be39ad'); // CACHING_DISABLED
+    expect(api.FunctionAssociations).toBeUndefined();
+    expect(api.ViewerProtocolPolicy).not.toBe('allow-all');
+    const apiOrigin = cfg.Origins.find((o: { Id: string }) => o.Id === api.TargetOriginId);
+    expect(apiOrigin.OriginAccessControlId).toBeDefined();
+    expect(apiOrigin.CustomOriginConfig.OriginReadTimeout).toBe(60);
+
+    const [orpId, orp] = onlyOne('AWS::CloudFront::OriginRequestPolicy');
+    expect(api.OriginRequestPolicyId).toEqual({ Ref: orpId });
+    const orpCfg = orp.Properties.OriginRequestPolicyConfig;
+    expect(orpCfg.QueryStringsConfig.QueryStringBehavior).toBe('all');
+    expect(orpCfg.HeadersConfig.HeaderBehavior).toBe('whitelist');
+    const headers = (orpCfg.HeadersConfig.Headers as string[]).map((h) => h.toLowerCase()).sort();
+    expect(headers).toEqual(['content-type', 'x-amz-content-sha256', 'x-remarp-token']);
+  });
+
+  it('runs the router on the default behavior with the KVS id substituted', () => {
+    const [kvsId] = onlyOne('AWS::CloudFront::KeyValueStore');
+    const [fnId, fn] = onlyOne('AWS::CloudFront::Function');
+    expect(fn.Properties.FunctionConfig.Runtime).toBe('cloudfront-js-2.0');
+    expect(JSON.stringify(fn.Properties.FunctionConfig.KeyValueStoreAssociations)).toContain(kvsId);
+    const code = JSON.stringify(fn.Properties.FunctionCode);
+    expect(code).not.toContain('__KVS_ID__');
+    expect(code).toContain(JSON.stringify({ 'Fn::GetAtt': [kvsId, 'Id'] }));
+
+    const cfg = onlyOne('AWS::CloudFront::Distribution')[1].Properties.DistributionConfig;
+    const def = cfg.DefaultCacheBehavior;
+    expect(def.ViewerProtocolPolicy).toBe('redirect-to-https');
+    expect(cfg.DefaultRootObject).toBe('index.html');
+    expect(def.FunctionAssociations).toEqual([
+      { EventType: 'viewer-request', FunctionARN: { 'Fn::GetAtt': [fnId, 'FunctionARN'] } },
+    ]);
+  });
+
+  it('serves 404s from /hub/404.html through a behavior the router never rewrites', () => {
+    const cfg = onlyOne('AWS::CloudFront::Distribution')[1].Properties.DistributionConfig;
+    expect(cfg.CustomErrorResponses).toEqual([
+      expect.objectContaining({ ErrorCode: 404, ResponseCode: 404, ResponsePagePath: '/hub/404.html' }),
+    ]);
+    const page = cfg.CacheBehaviors.find((b: { PathPattern: string }) => b.PathPattern === '/hub/404.html');
+    expect(page.TargetOriginId).toBe(cfg.DefaultCacheBehavior.TargetOriginId);
+    expect(page.FunctionAssociations).toBeUndefined();
+    expect(page.ViewerProtocolPolicy).toBe('redirect-to-https');
+  });
+
+  it('seeds the KVS with the meta keys', () => {
+    const [, kvs] = onlyOne('AWS::CloudFront::KeyValueStore');
+    expect(kvs.Properties.ImportSource.SourceType).toBe('S3');
+    const seed = JSON.parse(readFileSync(new URL('../lib/edge/kvs-seed.json', import.meta.url), 'utf8'));
+    expect(seed.data).toEqual(
+      ['config.json', 'sitemap.xml', 'robots.txt', 'catalog.json'].map((key) => ({ key, value: 'm' })),
+    );
+  });
+
+  it('adds the remarp-app client to the imported pool', () => {
+    template.resourceCountIs('AWS::Cognito::UserPoolClient', 1);
+    template.hasResourceProperties('AWS::Cognito::UserPoolClient', {
+      UserPoolId: 'ap-northeast-2_TEST',
+      ClientName: 'remarp-app',
+      GenerateSecret: false,
+      CallbackURLs: ['remarp://auth/callback'],
+      LogoutURLs: ['remarp://auth/signout'],
+      AllowedOAuthFlows: ['code'],
+      AllowedOAuthScopes: Match.arrayEquals(['openid', 'email', 'profile']),
+      SupportedIdentityProviders: ['COGNITO'],
+      ExplicitAuthFlows: Match.arrayWith(['ALLOW_USER_SRP_AUTH', 'ALLOW_REFRESH_TOKEN_AUTH']),
+      PreventUserExistenceErrors: 'ENABLED',
+      EnableTokenRevocation: true,
+      ReadAttributes: Match.arrayEquals(['email', 'name']),
+      WriteAttributes: Match.arrayEquals(['email', 'name']),
+    });
+    const [clientId] = onlyOne('AWS::Cognito::UserPoolClient');
+    template.hasResourceProperties('AWS::Cognito::ManagedLoginBranding', {
+      UserPoolId: 'ap-northeast-2_TEST',
+      ClientId: { Ref: clientId },
+      UseCognitoProvidedValues: true,
+    });
+  });
+
+  it('creates encrypted, PITR-enabled, retained tables with the keys the API uses', () => {
+    const tables = ofType('AWS::DynamoDB::Table');
+    expect(tables).toHaveLength(2);
+    for (const [, t] of tables) {
+      expect((t as Resource & { DeletionPolicy?: string }).DeletionPolicy).toBe('Retain');
+      expect(t.Properties.TableName).toBeUndefined();
+      expect(t.Properties.SSESpecification).toEqual({ SSEEnabled: true });
+      expect(t.Properties.PointInTimeRecoverySpecification).toEqual({ PointInTimeRecoveryEnabled: true });
+    }
+    const schemas = tables.map(([, t]) => JSON.stringify(t.Properties.KeySchema)).sort();
+    expect(schemas).toEqual(
+      [
+        [{ AttributeName: 'slug', KeyType: 'HASH' }],
+        [
+          { AttributeName: 'slug', KeyType: 'HASH' },
+          { AttributeName: 'rev', KeyType: 'RANGE' },
+        ],
+      ]
+        .map((s) => JSON.stringify(s))
+        .sort(),
+    );
+  });
+
+  it('configures the API Lambda with the env the handler reads', () => {
+    const [, url] = onlyOne('AWS::Lambda::Url');
+    const fnId = url.Properties.TargetFunctionArn['Fn::GetAtt'][0];
+    const p = resources[fnId].Properties;
+    expect(p.Runtime).toBe('nodejs22.x');
+    expect(p.Architectures).toEqual(['arm64']);
+    expect(p.MemorySize).toBe(1024);
+    expect(p.Timeout).toBe(55);
+    expect(p.VpcConfig).toBeUndefined();
+    const env = p.Environment.Variables;
+    expect(Object.keys(env).sort()).toEqual(
+      ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID'].sort(),
+    );
+    expect(env.USER_POOL_ID).toBe('ap-northeast-2_TEST');
+    expect(env.BASE_URL).toBe('https://presentation.atomai.click');
+    // A distribution reference here would be a dependency cycle (R6).
+    expect(JSON.stringify(env)).not.toContain('Distribution');
+  });
+
+  it('passes PUBLISHER_GROUP and baseUrl from context', () => {
+    const { template: t } = synth({ ...CONTEXT, publisherGroup: 'publishers', baseUrl: 'https://example.test' });
+    t.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: { Variables: Match.objectLike({ PUBLISHER_GROUP: 'publishers', BASE_URL: 'https://example.test' }) },
+    });
+  }, 180_000);
+
+  it('grants the API role the S3, DynamoDB, KVS and ListUsers access it needs', () => {
+    const [, url] = onlyOne('AWS::Lambda::Url');
+    const fnId = url.Properties.TargetFunctionArn['Fn::GetAtt'][0];
+    const roleId = resources[fnId].Properties.Role['Fn::GetAtt'][0];
+    // Only the API role's policy: the BucketDeployment role also has bucket access.
+    const statements = ofType('AWS::IAM::Policy')
+      .filter(([, r]) => JSON.stringify(r.Properties.Roles) === JSON.stringify([{ Ref: roleId }]))
+      .flatMap(([, r]) => r.Properties.PolicyDocument.Statement as Statement[]);
+    const actions = statements.flatMap(actionsOf);
+    for (const a of ['s3:GetObject*', 's3:PutObject', 'dynamodb:Query', 'dynamodb:Scan', 'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:ConditionCheckItem']) {
+      expect(actions).toContain(a);
+    }
+    expect(actions.filter((a) => a.startsWith('s3:Delete'))).toEqual([]);
+    // ListBucket on the bucket itself, so HeadObject on a missing blob is 404 rather than 403.
+    const [bucketId] = onlyOne('AWS::S3::Bucket');
+    const list = statements.find((s) => actionsOf(s).includes('s3:List*'));
+    expect(list!.Resource).toEqual(expect.arrayContaining([{ 'Fn::GetAtt': [bucketId, 'Arn'] }]));
+    const kvs = statements.find((s) => actionsOf(s).includes('cloudfront-keyvaluestore:PutKey'));
+    expect(actionsOf(kvs!).sort()).toEqual([
+      'cloudfront-keyvaluestore:DeleteKey',
+      'cloudfront-keyvaluestore:DescribeKeyValueStore',
+      'cloudfront-keyvaluestore:PutKey',
+    ]);
+    const [kvsId] = onlyOne('AWS::CloudFront::KeyValueStore');
+    expect(kvs!.Resource).toEqual({ 'Fn::GetAtt': [kvsId, 'Arn'] });
+    const listUsers = statements.find((s) => actionsOf(s).includes('cognito-idp:ListUsers'));
+    expect(JSON.stringify(listUsers!.Resource)).toContain('userpool/ap-northeast-2_TEST');
+    expect(statements.filter((s) => s.Resource === '*')).toEqual([]);
+  });
+
+  it('publishes the client bootstrap through SSM, outputs and meta/config.json', () => {
+    const params: Record<string, { Type: string; Value: unknown }> = Object.fromEntries(
+      ofType('AWS::SSM::Parameter').map(([, r]) => [r.Properties.Name, r.Properties]),
+    );
+    expect(Object.keys(params).sort()).toEqual([
+      '/remarp/api/base-url',
+      '/remarp/auth/client-id',
+      '/remarp/auth/domain',
+      '/remarp/auth/user-pool-id',
+    ]);
+    for (const p of Object.values(params)) expect(p.Type).toBe('String');
+    expect(params['/remarp/auth/user-pool-id'].Value).toBe('ap-northeast-2_TEST');
+    expect(params['/remarp/auth/domain'].Value).toBe('example-auth.auth.ap-northeast-2.amazoncognito.com');
+    const [distId] = onlyOne('AWS::CloudFront::Distribution');
+    expect(JSON.stringify(params['/remarp/api/base-url'].Value)).toContain(distId);
+    expect(JSON.stringify(params['/remarp/api/base-url'].Value)).toContain('https://');
+
+    const outputs = template.toJSON().Outputs;
+    expect(Object.keys(outputs)).toEqual(expect.arrayContaining(['BucketName', 'DistributionId']));
+
+    const [, deploy] = onlyOne('Custom::CDKBucketDeployment');
+    expect(deploy.Properties.Prune).toBe(false);
+    expect(deploy.Properties.DestinationBucketKeyPrefix).toBe('meta');
+    expect(deploy.Properties.SystemMetadata).toEqual(
+      expect.objectContaining({ 'cache-control': 'public, max-age=300', 'content-type': 'application/json' }),
+    );
+  });
+
+  it('bundles the AWS SDK and the pure-JS SigV4A signer into the API asset', () => {
+    const dirs = readdirSync(outdir).filter((d) => d.startsWith('asset.') && existsSync(join(outdir, d, 'index.js')));
+    const bundles = dirs.map((d) => readFileSync(join(outdir, d, 'index.js'), 'utf8')).filter((s) => s.includes('KVS_ARN'));
+    expect(bundles).toHaveLength(1);
+    const bundle = bundles[0];
+    // The signer registers itself with the SDK when edge-map.ts loads it.
+    expect(bundle).toContain('// node_modules/@aws-sdk/signature-v4a/');
+    expect(bundle).toContain('signatureV4aContainer.SignatureV4a = SignatureV4a');
+    expect(bundle).toContain('// node_modules/@aws-sdk/client-cloudfront-keyvaluestore/');
+    // No SDK module left external (the SDK's error messages quote require() calls, so match statements only).
+    expect(bundle).not.toMatch(/(?:=|^)\s*require\(["']@aws-sdk\//m);
+    expect(bundle).not.toContain('// node_modules/@aws-sdk/signature-v4-crt/');
+  });
+});

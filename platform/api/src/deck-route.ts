@@ -1,4 +1,5 @@
 import type { EdgeMap } from './edge-map.js';
+import { HttpError } from './http-error.js';
 import { getDeck, type DeckItem } from './store.js';
 
 export type ReconcileDeps = {
@@ -29,9 +30,9 @@ export async function reconcileRoute(slug: string, deps: ReconcileDeps): Promise
     const now = desiredRoute(await read(slug));
     if (now === want) return;
     if (pass >= MAX_PASSES) {
-      // Still flapping means another writer is active; it reconciles after its own write.
+      // Fail the request so its idempotent retry reconciles again (R17); HttpErrors are not logged upstream.
       console.warn(`reconcileRoute(${slug}): state still changing after ${MAX_PASSES} passes`);
-      return;
+      throw new HttpError(500, 'route_unsettled', 'edge route did not settle; retry');
     }
     want = now;
   }

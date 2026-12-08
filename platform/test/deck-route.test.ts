@@ -82,11 +82,11 @@ describe('reconcileRoute', () => {
     expect(h.kvs.get('deck-a')).toBe('d:v2-bbbbbbbb');
   });
 
-  it('stops after 3 passes on a flapping deck', async () => {
+  it('throws route_unsettled after 3 passes on a flapping deck', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const flap = [deck(), deck({ deleted: true })];
     const h = harness(Array.from({ length: 10 }, (_, n) => flap[n % 2]));
-    await reconcileRoute('deck-a', h);
+    await expect(reconcileRoute('deck-a', h)).rejects.toMatchObject({ status: 500, code: 'route_unsettled' });
     expect(h.ops).toEqual(['put d:v1-aaaaaaaa', 'remove', 'put d:v1-aaaaaaaa']);
     expect(h.readDeck).toHaveBeenCalledTimes(4);
     expect(warn).toHaveBeenCalledOnce();

@@ -32,7 +32,7 @@ async function handler(event) {
     return {
       statusCode: 301,
       statusDescription: 'Moved Permanently',
-      headers: { location: { value: uri + '/' + queryString(request.querystring) } },
+      headers: { location: { value: '/' + uri.replace(/^[\/\\]+/, '') + '/' + queryString(request.querystring) } },
     };
   }
 

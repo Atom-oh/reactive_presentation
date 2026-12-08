@@ -50,6 +50,13 @@ describe('router', () => {
     });
     expect(await redirect('/assets/app')).toEqual({ statusCode: 301, location: '/assets/app/' });
   });
+  it('never redirects off-site', async () => {
+    for (const u of ['//evil.com/x', '///evil.com/x', '/\\evil.com/x', '/\\/evil.com/x']) {
+      const loc = (await run(u)).headers.location.value as string;
+      expect(loc).toMatch(/^\/[^/\\]/);
+    }
+    expect((await run('//evil.com/x')).headers.location.value).toBe('/evil.com/x/');
+  });
   it('keeps the querystring on a redirect', async () => {
     const r = await run('/claude-code-fsi', { theme: { value: 'dark' }, a: { value: '1', multiValue: [{ value: '1' }, { value: '2' }] } });
     expect(r.headers.location.value).toBe('/claude-code-fsi/?theme=dark&a=1&a=2');

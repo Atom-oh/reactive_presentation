@@ -68,6 +68,8 @@ jobs:
           set -euo pipefail
           # Instruction files inside the PR head must not load as project instructions.
           find pr-head \( -name CLAUDE.md -o -name AGENTS.md -o -name .claude \) -prune -print0 | xargs -0 -r rm -rf
+          # A PR symlink could point outside the workspace (e.g. /proc/self/environ).
+          find pr-head -type l -delete
           raw="$RUNNER_TEMP/pr-raw.diff"
           filtered="$RUNNER_TEMP/pr-filtered.diff"
           gh pr diff "$PR_NUMBER" > "$raw"
@@ -164,6 +166,7 @@ jobs:
           LINES: ${{ steps.diff.outputs.lines }}
           TRUNCATED: ${{ steps.diff.outputs.truncated }}
           OUTPUT: ${{ steps.claude.outputs.structured_output }}
+          JOB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           status=""
@@ -180,8 +183,18 @@ jobs:
             status=$(field status)
             body=$(field body)
           fi
-          # An injected prompt could make Claude quote a credential; never post one.
-          if printf '%s' "$body" | grep -Eq 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY'; then
+          # Defense in depth behind the read deny-list: an injected prompt could make
+          # Claude quote a credential, so never post a body that contains one, either
+          # verbatim (job token, pod identity token) or by well-known shape.
+          leaked=false
+          flat=$(printf '%s' "$body" | tr -d '[:space:]')
+          for secret in "${JOB_TOKEN:-}" "$(cat "${AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE:-/nonexistent}" 2>/dev/null || true)"; do
+            if [ -n "$secret" ] && { printf '%s' "$flat" | grep -qF -- "$secret" \
+                || printf '%s' "$flat" | grep -qF -- "$(printf '%s' "$secret" | base64 -w0)"; }; then
+              leaked=true
+            fi
+          done
+          if [ "$leaked" = true ] || printf '%s' "$flat" | grep -Eq 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY'; then
             status=""
             body=""
             echo "::warning::Review body matched a credential pattern; not posting it."

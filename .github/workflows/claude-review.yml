@@ -12,7 +12,11 @@ name: Claude PR Review
 #   `pr-head/` as data only: nothing in it is executed, and hooks are disabled.
 # - Claude gets read-only tools (Read, Grep, Glob); Bash, edits and network tools are
 #   disallowed. The diff and every file are treated as untrusted data in the prompt.
-# - AWS credentials come from the runner's Pod Identity (shared claude-runner SA).
+# - AWS credentials come from the runner's Pod Identity: the bedrock-review-runner SA,
+#   whose role can only invoke Anthropic models on Bedrock. Runners are ephemeral.
+# - Claude's reads are denied outside the workspace (process env, pod identity token,
+#   runner temp, home config), and the comment is scanned for credential patterns
+#   before it is posted.
 # - A separate GitHub-hosted job with pull-requests:write posts the comment.
 
 on:
@@ -103,7 +107,19 @@ jobs:
           github_token: ${{ github.token }}
           classify_inline_comments: "false"
           include_fix_links: "false"
-          settings: '{"disableAllHooks": true}'
+          settings: |
+            {
+              "disableAllHooks": true,
+              "permissions": {
+                "deny": [
+                  "Read(//proc/**)", "Read(//sys/**)", "Read(//etc/**)",
+                  "Read(//run/**)", "Read(//var/**)", "Read(//tmp/**)",
+                  "Read(//home/runner/_work/_temp/**)", "Read(//home/runner/_work/_actions/**)",
+                  "Read(~/.claude/**)", "Read(~/.config/**)", "Read(~/.aws/**)",
+                  "Read(~/.ssh/**)", "Read(~/.local/**)", "Read(//root/**)"
+                ]
+              }
+            }
           claude_args: |
             --model global.anthropic.claude-opus-5-5
             --allowedTools Read,Grep,Glob
@@ -163,6 +179,12 @@ jobs:
           print(v if isinstance(v, str) else "")' "$1"; }
             status=$(field status)
             body=$(field body)
+          fi
+          # An injected prompt could make Claude quote a credential; never post one.
+          if printf '%s' "$body" | grep -Eq 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY'; then
+            status=""
+            body=""
+            echo "::warning::Review body matched a credential pattern; not posting it."
           fi
           case "$status" in
             PASSED) badge="**Status: PASSED**: CRITICAL/MAJOR 없음" ;;

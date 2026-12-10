@@ -206,6 +206,16 @@ export class PlatformStack extends Stack {
       contentType: 'application/json',
     });
 
+    // Served at customer URLs, so a cached copy would outlive a cookie change. No prune: hub/ holds the imported hub.
+    new s3deploy.BucketDeployment(this, 'CustomerPages', {
+      destinationBucket: bucket,
+      destinationKeyPrefix: 'hub',
+      prune: false,
+      sources: [s3deploy.Source.asset(file('./customer-pages'))],
+      cacheControl: [s3deploy.CacheControl.fromString('no-store')],
+      contentType: 'text/html; charset=utf-8',
+    });
+
     const param = (id: string, parameterName: string, stringValue: string) =>
       new ssm.StringParameter(this, id, { parameterName, stringValue });
     param('ApiBaseUrlParam', '/remarp/api/base-url', `https://${distribution.distributionDomainName}`);

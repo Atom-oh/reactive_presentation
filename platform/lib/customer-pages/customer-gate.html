@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>비밀번호 입력</title>
+<style>
+  :root {
+    --bg-primary: #0f1117;
+    --bg-secondary: #1a1d2e;
+    --border: #2d3250;
+    --border-focus: #5b6abf;
+    --text-primary: #e8eaf0;
+    --text-secondary: #9ba1b8;
+    --accent: #6c5ce7;
+    --danger: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", "Segoe UI", sans-serif;
+    word-break: keep-all;
+  }
+  main {
+    width: 100%;
+    max-width: 380px;
+    padding: 32px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  h1 { margin: 0 0 8px; font-size: 1.4rem; }
+  p { margin: 0 0 24px; color: var(--text-secondary); line-height: 1.5; }
+  label { display: block; margin-bottom: 8px; font-size: .9rem; color: var(--text-secondary); }
+  input {
+    width: 100%;
+    padding: 10px 12px;
+    font-size: 1rem;
+    color: var(--text-primary);
+    background: var(--bg-primary);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  input:focus { outline: none; border-color: var(--border-focus); }
+  button {
+    width: 100%;
+    margin-top: 16px;
+    padding: 10px 12px;
+    font-size: 1rem;
+    font-weight: 600;
+    color: #fff;
+    background: var(--accent);
+    border: 0;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  #error { margin: 12px 0 0; color: var(--danger); font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>비밀번호를 입력하세요</h1>
+  <p>이 장표는 비밀번호를 아는 분만 볼 수 있습니다.</p>
+  <!-- No action and no input name: even a native submit cannot carry the password anywhere. -->
+  <form id="gate-form" autocomplete="on">
+    <label for="password">비밀번호</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <p id="error" role="alert" hidden></p>
+    <button type="submit">열기</button>
+  </form>
+</main>
+<script>
+  function customerFromPath(pathname) {
+    return pathname.split('/')[1] || '';
+  }
+
+  // Must match customerHash in platform/api/src/customer.ts.
+  async function customerHash(customer, password) {
+    var bytes = new TextEncoder().encode('remarp-customer:' + customer + ':' + password);
+    var digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), function (b) {
+      return b.toString(16).padStart(2, '0');
+    }).join('');
+  }
+
+  function cookieFor(customer, hash) {
+    return 'rp_c_' + customer + '=' + hash + '; Path=/' + customer + '/; Max-Age=2592000; Secure; SameSite=Lax';
+  }
+
+  function init() {
+    var customer = customerFromPath(location.pathname);
+    var tried = 'rp_gate_tried_' + customer;
+    var form = document.getElementById('gate-form');
+    var input = document.getElementById('password');
+    var error = document.getElementById('error');
+
+    // A wrong password reloads into this page again; the flag says the last try failed.
+    var failed = false;
+    try {
+      failed = sessionStorage.getItem(tried) !== null;
+      sessionStorage.removeItem(tried);
+    } catch (e) {}
+    error.textContent = failed ? '비밀번호가 맞지 않습니다' : '';
+    error.hidden = !failed;
+
+    form.addEventListener('submit', async function (event) {
+      event.preventDefault();
+      var password = input.value;
+      if (!password) return;
+      document.cookie = cookieFor(customer, await customerHash(customer, password));
+      try {
+        sessionStorage.setItem(tried, '1');
+      } catch (e) {}
+      location.reload();
+    });
+    input.focus();
+  }
+
+  if (typeof document !== 'undefined') init();
+</script>
+</body>
+</html>

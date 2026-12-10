@@ -47,6 +47,11 @@ const onlyOne = (type: string) => {
   expect(found).toHaveLength(1);
   return found[0];
 };
+const deploymentTo = (prefix: string) => {
+  const found = ofType('Custom::CDKBucketDeployment').filter(([, r]) => r.Properties.DestinationBucketKeyPrefix === prefix);
+  expect(found).toHaveLength(1);
+  return found[0][1];
+};
 
 describe('PlatformStack', () => {
   it('fails with a clear error when userPoolId context is missing', () => {
@@ -315,12 +320,25 @@ describe('PlatformStack', () => {
     const outputs = template.toJSON().Outputs;
     expect(Object.keys(outputs)).toEqual(expect.arrayContaining(['BucketName', 'DistributionId']));
 
-    const [, deploy] = onlyOne('Custom::CDKBucketDeployment');
+    const deploy = deploymentTo('meta');
     expect(deploy.Properties.Prune).toBe(false);
     expect(deploy.Properties.DestinationBucketKeyPrefix).toBe('meta');
     expect(deploy.Properties.SystemMetadata).toEqual(
       expect.objectContaining({ 'cache-control': 'public, max-age=300', 'content-type': 'application/json' }),
     );
+  });
+
+  it('deploys the customer pages to hub/ uncached, without pruning the imported hub', () => {
+    const deploys = ofType('Custom::CDKBucketDeployment');
+    expect(deploys.map(([, r]) => r.Properties.DestinationBucketKeyPrefix).sort()).toEqual(['hub', 'meta']);
+    // One shared provider: no new Lambda for the second deployment.
+    expect(new Set(deploys.map(([, r]) => JSON.stringify(r.Properties.ServiceToken))).size).toBe(1);
+    const deploy = deploymentTo('hub');
+    expect(deploy.Properties.Prune).toBe(false);
+    expect(deploy.Properties.SystemMetadata).toEqual({
+      'cache-control': 'no-store',
+      'content-type': 'text/html; charset=utf-8',
+    });
   });
 
   it('bundles the AWS SDK and the pure-JS SigV4A signer into the API asset', () => {

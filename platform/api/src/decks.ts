@@ -3,12 +3,11 @@ import { ListUsersCommand } from '@aws-sdk/client-cognito-identity-provider';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { canPublishAtAll } from './auth.js';
 import { cognito, s3 } from './aws-clients.js';
-import { publishCatalog } from './catalog.js';
 import { reconcileRoute } from './deck-route.js';
-import { publishSitemap } from './sitemap.js';
 import { canEdit, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound } from './deck-access.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
+import { publishListings } from './listings.js';
 import { readManifest } from './manifest.js';
 import { badRequest, isStringArray, objectBody, type RouteContext, type RouteResult } from './route.js';
 import { validateSlug } from './slug.js';
@@ -123,7 +122,7 @@ const PATCH_FIELDS: Record<string, (v: unknown) => boolean> = {
   entry: (v) => typeof v === 'string' && isDeckRelativePath(v),
 };
 
-export async function patchDeck({ caller, params, body }: RouteContext): Promise<RouteResult> {
+export async function patchDeck({ caller, params, body, deps }: RouteContext): Promise<RouteResult> {
   const b = objectBody(body);
   const deck = await loadDeck(params.slug);
   if (!canEdit(deck, caller)) throw forbidden();
@@ -137,8 +136,7 @@ export async function patchDeck({ caller, params, body }: RouteContext): Promise
   // SAFETY: every key was checked against PATCH_FIELDS, whose validators match DeckItem's field types.
   const patch = b as DeckPatch;
   const updated = await updateDeck(deck.slug, { ...patch, updatedAt: new Date().toISOString() }, DECK_NOT_DELETED);
-  await publishSitemap();
-  await publishCatalog();
+  await publishListings(deps.edgeMap);
   return { status: 200, body: deckView(updated, true) };
 }
 
@@ -198,8 +196,7 @@ export async function deleteDeck({ caller, params, deps }: RouteContext): Promis
   if (!isOwner(deck, caller) && !caller.isAdmin) throw deck.deleted ? notFound() : forbidden();
   if (!deck.deleted) await updateDeck(deck.slug, { deleted: true, updatedAt: new Date().toISOString() });
   await reconcileRoute(deck.slug, deps);
-  await publishSitemap();
-  await publishCatalog();
+  await publishListings(deps.edgeMap);
   return { status: 204 };
 }
 
@@ -214,7 +211,6 @@ export async function takedownDeck({ caller, params, body, deps }: RouteContext)
     await updateDeck(deck.slug, { takenDown: b.hidden, updatedAt: new Date().toISOString() }, DECK_NOT_DELETED);
   }
   await reconcileRoute(deck.slug, deps);
-  await publishSitemap();
-  await publishCatalog();
+  await publishListings(deps.edgeMap);
   return { status: 200, body: { slug: deck.slug, takenDown: b.hidden } };
 }

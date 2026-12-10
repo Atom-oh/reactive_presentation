@@ -4,6 +4,7 @@ import {
   CloudFrontKeyValueStoreClient,
   ConflictException,
   DescribeKeyValueStoreCommand,
+  ListKeysCommand,
   PutKeyCommand,
 } from '@aws-sdk/client-cloudfront-keyvaluestore';
 import { TransactionCanceledException } from '@aws-sdk/client-dynamodb';
@@ -366,6 +367,19 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     expect(catalog.map((e: { slug: string }) => e.slug)).toEqual(['deck-a', 'other']);
   });
 
+  it('routes a customer deck as p:<customer>:<vid> and lists it only in its customer catalog', async () => {
+    vi.mocked(edgeMap.list).mockResolvedValue([{ key: 'acme', value: 'c:hash-a' }]);
+    seedDeck({ slug: 'deck-a', customer: 'acme' });
+    const r = await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() });
+    expect(r.statusCode).toBe(201);
+    expect(kvs.get('deck-a')).toBe(`p:acme:${r.json.vid}`);
+    expect(JSON.parse(String(puts('meta/catalog.json')[0].args[0].input.Body))).toEqual([]);
+    expect(String(puts('meta/sitemap.xml')[0].args[0].input.Body)).not.toContain('deck-a');
+    const [acme] = puts('meta/customers/acme/catalog.json');
+    expect(acme.args[0].input.CacheControl).toBe('private, max-age=60');
+    expect(JSON.parse(String(acme.args[0].input.Body)).map((e: { slug: string }) => e.slug)).toEqual(['deck-a']);
+  });
+
   it('uses BASE_URL for the sitemap', async () => {
     vi.stubEnv('BASE_URL', 'https://example.test/');
     seedDeck({ slug: 'deck-a' });
@@ -572,6 +586,7 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     kvsClient.on(DescribeKeyValueStoreCommand).callsFake(async () => ({ ETag: `e${++etag}` }));
     const conflict = () => new ConflictException({ message: 'etag mismatch', $metadata: {} });
     kvsClient.on(PutKeyCommand).rejectsOnce(conflict()).rejectsOnce(conflict()).resolves({ ETag: 'next' });
+    kvsClient.on(ListKeysCommand).resolves({ Items: [] });
     handle = createHandler({
       verifier,
       edgeMap: createEdgeMap({

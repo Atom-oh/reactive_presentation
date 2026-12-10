@@ -3,18 +3,17 @@ import { CopyObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectComman
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { canPublishAtAll, type Caller } from './auth.js';
 import { s3 } from './aws-clients.js';
-import { publishCatalog } from './catalog.js';
 import { contentTypeFor } from './content-type.js';
 import { canEdit, forbidden, loadVisibleDeck } from './deck-access.js';
 import { reconcileRoute } from './deck-route.js';
 import { isDeckRelativePath } from './decks.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
+import { publishListings } from './listings.js';
 import { manifestKey, readManifest, readManifestText, type ManifestEntry } from './manifest.js';
 import { mapLimit } from './map-limit.js';
 import { parsePresentationMd } from './metadata.js';
 import { badRequest, objectBody, type Deps, type RouteContext, type RouteResult } from './route.js';
-import { publishSitemap } from './sitemap.js';
 import { STATIC_PREFIXES } from './slug.js';
 import {
   allOf,
@@ -227,8 +226,7 @@ async function finishCommit(slug: string, vid: string, manifest: ManifestEntry[]
   const md = manifest.find((e) => e.path === '_presentation.md');
   if (md) await applyPresentationMeta(slug, vid, md.sha256);
   await reconcileRoute(slug, deps);
-  await publishSitemap();
-  await publishCatalog();
+  await publishListings(deps.edgeMap);
 }
 
 async function repeatCommit(version: VersionItem, deps: Deps): Promise<RouteResult> {

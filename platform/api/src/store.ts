@@ -24,6 +24,8 @@ export type DeckItem = {
   event?: string;
   date?: string;
   lang?: string;
+  /** Set for a customer deck: served under `/<customer>/<slug>/`, never listed publicly. */
+  customer?: string;
   headRev: number;
   headVid?: string;
   createdAt: string;

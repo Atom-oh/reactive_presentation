@@ -761,6 +761,44 @@ describe('catalog', () => {
   });
 });
 
+describe('customer listings', () => {
+  const customerCatalog = (customer: string): Record<string, unknown>[] => {
+    const key = `meta/customers/${customer}/catalog.json`;
+    const puts = s3.commandCalls(PutObjectCommand).filter((c) => c.args[0].input.Key === key);
+    expect(puts.length).toBeGreaterThan(0);
+    expect(puts.at(-1)!.args[0].input.CacheControl).toBe('private, max-age=60');
+    return JSON.parse(String(puts.at(-1)!.args[0].input.Body));
+  };
+
+  beforeEach(() => {
+    edgeMap.list.mockResolvedValue([{ key: 'acme', value: 'c:hash-a' }]);
+    seedDeck({ slug: 'pub-a', headRev: 1, headVid: 'v1-aaaaaaaa' });
+    seedDeck({ slug: 'cust-a', headRev: 1, headVid: 'v1-bbbbbbbb', customer: 'acme' });
+  });
+
+  it('a metadata change rewrites the customer catalog and keeps the deck out of the public one', async () => {
+    const r = await call('PATCH', '/api/v1/decks/cust-a', { token: 'owner', body: { title: 'Renamed' } });
+    expect(r.statusCode).toBe(200);
+    expect(customerCatalog('acme')).toMatchObject([{ slug: 'cust-a', title: 'Renamed' }]);
+    expect(lastCatalog().map((d) => d.slug)).toEqual(['pub-a']);
+    expect(lastSitemapLocs()).not.toContain('https://presentation.atomai.click/cust-a/');
+  });
+
+  it("deleting a customer's last deck clears its edge key and leaves its catalog []", async () => {
+    expect((await call('DELETE', '/api/v1/decks/cust-a', { token: 'owner' })).statusCode).toBe(204);
+    expect(edgeMap.remove).toHaveBeenCalledWith('cust-a');
+    expect(customerCatalog('acme')).toEqual([]);
+  });
+
+  it('restoring a taken-down customer deck puts p:<customer>:<vid> and lists it again', async () => {
+    await call('POST', '/api/v1/decks/cust-a/takedown', { token: 'admin', body: { hidden: true } });
+    expect(customerCatalog('acme')).toEqual([]);
+    await call('POST', '/api/v1/decks/cust-a/takedown', { token: 'admin', body: { hidden: false } });
+    expect(edgeMap.put).toHaveBeenCalledWith('cust-a', 'p:acme:v1-bbbbbbbb');
+    expect(customerCatalog('acme').map((d) => d.slug)).toEqual(['cust-a']);
+  });
+});
+
 describe('GET /api/v1/me', () => {
   it('lists owned and editing decks that are not deleted, taken-down ones included', async () => {
     seedDeck({ slug: 'mine-b' });

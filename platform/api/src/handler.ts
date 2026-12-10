@@ -1,5 +1,6 @@
 import type { LambdaFunctionURLEvent, LambdaFunctionURLResult } from 'aws-lambda';
 import { requireCaller } from './auth.js';
+import { deleteCustomer, getCustomerCatalog, getCustomers, putCustomer } from './customers.js';
 import {
   createDeck,
   deleteDeck,
@@ -41,6 +42,10 @@ export const routes: Route[] = [
   { method: 'POST', path: '/api/v1/decks/{slug}/versions', run: commitVersion },
   { method: 'POST', path: '/api/v1/admin/uploads', run: requestAdminUploads },
   { method: 'POST', path: '/api/v1/admin/static', run: publishStatic },
+  { method: 'PUT', path: '/api/v1/admin/customers/{customer}', run: putCustomer },
+  { method: 'DELETE', path: '/api/v1/admin/customers/{customer}', run: deleteCustomer },
+  { method: 'GET', path: '/api/v1/customers', run: getCustomers },
+  { method: 'GET', path: '/api/v1/customers/{customer}/catalog', run: getCustomerCatalog },
 ];
 
 const HEADERS = { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' };

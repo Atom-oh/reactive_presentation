@@ -316,6 +316,53 @@ describe('POST /api/v1/decks', () => {
     expect((await call('POST', '/api/v1/decks', { token: 'owner', body: [1] })).json.code).toBe('bad_request');
     expect((await call('POST', '/api/v1/decks', { token: 'owner' })).json.code).toBe('bad_request');
   });
+
+  describe('customer decks', () => {
+    const ACME = 'c:32bfded024c81120d4569ec5f00b530a8b958e303680832d0309607c3d820b25';
+    beforeEach(() => {
+      kvs.set('acme', ACME);
+      edgeMap.get.mockImplementation(async (k: string) => kvs.get(k));
+    });
+
+    it('stores the customer of a new deck and shows it to any signed-in user', async () => {
+      const r = await call('POST', '/api/v1/decks', { token: 'owner', body: { slug: 'deck-x', customer: 'acme' } });
+      expect(r.statusCode).toBe(201);
+      expect(r.json.customer).toBe('acme');
+      expect(decks.get('deck-x')?.customer).toBe('acme');
+      const g = await call('GET', '/api/v1/decks/deck-x', { token: 'stranger' });
+      expect(g.statusCode).toBe(200);
+      expect(g.json.customer).toBe('acme');
+    });
+
+    it('stores no customer key on a public deck', async () => {
+      await call('POST', '/api/v1/decks', { token: 'owner', body: { slug: 'deck-x' } });
+      expect(decks.get('deck-x')).not.toHaveProperty('customer');
+    });
+
+    it.each([['nobody'], [''], [null], [7], ['Bad_Name'], ['api']])(
+      'rejects the customer %j with 400 unknown_customer',
+      async (customer) => {
+        kvs.set('api', ACME);
+        const r = await call('POST', '/api/v1/decks', { token: 'owner', body: { slug: 'deck-x', customer } });
+        expect(r.statusCode).toBe(400);
+        expect(r.json.code).toBe('unknown_customer');
+        expect(decks.has('deck-x')).toBe(false);
+      },
+    );
+
+    it('rejects a customer whose KVS key is not a customer value', async () => {
+      kvs.set('beta', 'd:v1-aa');
+      const r = await call('POST', '/api/v1/decks', { token: 'owner', body: { slug: 'deck-x', customer: 'beta' } });
+      expect(r.json.code).toBe('unknown_customer');
+    });
+
+    it('rejects a slug that names a customer with 400 reserved', async () => {
+      const r = await call('POST', '/api/v1/decks', { token: 'owner', body: { slug: 'acme' } });
+      expect(r.statusCode).toBe(400);
+      expect(r.json.code).toBe('reserved');
+      expect(decks.has('acme')).toBe(false);
+    });
+  });
 });
 
 describe('GET /api/v1/decks/{slug}', () => {

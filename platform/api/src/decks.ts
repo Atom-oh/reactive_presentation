@@ -3,8 +3,10 @@ import { ListUsersCommand } from '@aws-sdk/client-cognito-identity-provider';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { canPublishAtAll } from './auth.js';
 import { cognito, s3 } from './aws-clients.js';
+import { isCustomerValue } from './customer.js';
 import { reconcileRoute } from './deck-route.js';
 import { canEdit, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound } from './deck-access.js';
+import type { EdgeMap } from './edge-map.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
 import { publishListings } from './listings.js';
@@ -47,13 +49,24 @@ export async function getMe({ caller }: RouteContext): Promise<RouteResult> {
   };
 }
 
-export async function createDeck({ caller, body }: RouteContext): Promise<RouteResult> {
+/** A customer name that is a well-formed slug and a customer in the KVS, else 400 unknown_customer. */
+async function knownCustomer(v: unknown, edgeMap: EdgeMap): Promise<string> {
+  if (typeof v !== 'string' || !validateSlug(v).ok || !isCustomerValue(await edgeMap.get(v))) {
+    throw new HttpError(400, 'unknown_customer');
+  }
+  return v;
+}
+
+export async function createDeck({ caller, body, deps }: RouteContext): Promise<RouteResult> {
   if (!canPublishAtAll(caller, process.env.PUBLISHER_GROUP)) throw forbidden();
   const b = objectBody(body);
   if (typeof b.slug !== 'string') throw badRequest('slug is required');
   if (b.title !== undefined && typeof b.title !== 'string') throw badRequest('title must be a string');
   const check = validateSlug(b.slug);
   if (!check.ok) throw new HttpError(400, check.reason === 'reserved' ? 'reserved' : 'invalid_slug');
+  if (isCustomerValue(await deps.edgeMap.get(b.slug))) throw new HttpError(400, 'reserved');
+  // `!== undefined`, not truthiness: `''` or `null` must fail, never fall back to a public deck.
+  const customer = b.customer === undefined ? undefined : await knownCustomer(b.customer, deps.edgeMap);
   const now = new Date().toISOString();
   const item: DeckItem = {
     slug: b.slug,
@@ -65,6 +78,7 @@ export async function createDeck({ caller, body }: RouteContext): Promise<RouteR
     headRev: 0,
     createdAt: now,
     updatedAt: now,
+    ...(customer === undefined ? {} : { customer }),
   };
   await putNewDeck(item);
   return { status: 201, body: deckView(item, true) };

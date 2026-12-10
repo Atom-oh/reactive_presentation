@@ -284,6 +284,8 @@ describe('PlatformStack', () => {
     expect(actionsOf(kvs!).sort()).toEqual([
       'cloudfront-keyvaluestore:DeleteKey',
       'cloudfront-keyvaluestore:DescribeKeyValueStore',
+      'cloudfront-keyvaluestore:GetKey',
+      'cloudfront-keyvaluestore:ListKeys',
       'cloudfront-keyvaluestore:PutKey',
     ]);
     const [kvsId] = onlyOne('AWS::CloudFront::KeyValueStore');

@@ -39,7 +39,12 @@ const verifier: IdTokenVerifier = {
 let decks: Map<string, DeckItem>;
 let versions: VersionItem[];
 let manifests: Map<string, string>;
-let edgeMap: { put: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> };
+let edgeMap: {
+  get: ReturnType<typeof vi.fn>;
+  list: ReturnType<typeof vi.fn>;
+  put: ReturnType<typeof vi.fn>;
+  remove: ReturnType<typeof vi.fn>;
+};
 // Runs inside the next UpdateCommand, before its condition: simulates a write that raced the route's read.
 let raceBeforeUpdate: (() => void) | undefined;
 // Runs after the next UpdateCommand is applied: simulates a whole request landing between a write and its KVS step.
@@ -186,6 +191,8 @@ beforeEach(() => {
   kvs = new Map();
   kvsCalls = [];
   edgeMap = {
+    get: vi.fn(async () => undefined),
+    list: vi.fn(async () => []),
     put: vi.fn(async (k: string, v: string) => {
       kvsCalls.push({ op: `put ${v}`, deck: structuredClone(decks.get(k)) });
       kvs.set(k, v);

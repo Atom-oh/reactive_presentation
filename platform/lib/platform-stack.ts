@@ -116,6 +116,8 @@ export class PlatformStack extends Stack {
       new iam.PolicyStatement({
         actions: [
           'cloudfront-keyvaluestore:DescribeKeyValueStore',
+          'cloudfront-keyvaluestore:GetKey',
+          'cloudfront-keyvaluestore:ListKeys',
           'cloudfront-keyvaluestore:PutKey',
           'cloudfront-keyvaluestore:DeleteKey',
         ],

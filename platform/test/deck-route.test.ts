@@ -23,6 +23,8 @@ function harness(reads: (DeckItem | null)[], onApply?: (n: number) => void) {
   let i = 0;
   let applies = 0;
   const edgeMap = {
+    get: vi.fn(async () => undefined),
+    list: vi.fn(async () => []),
     put: vi.fn(async (k: string, v: string) => {
       kvs.set(k, v);
       ops.push(`put ${v}`);

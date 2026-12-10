@@ -222,6 +222,8 @@ beforeEach(() => {
   kvs = new Map();
   beforeTransact = undefined;
   edgeMap = {
+    get: vi.fn(async () => undefined),
+    list: vi.fn(async () => []),
     put: vi.fn(async (k: string, v: string) => void kvs.set(k, v)),
     remove: vi.fn(async (k: string) => void kvs.delete(k)),
   };

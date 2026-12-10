@@ -1,0 +1,135 @@
+"""Deck folder manifests: POSIX relative NFC paths with SHA-256 and size."""
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+import unicodedata
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
+
+from .session import CliError
+
+SKIP_DIRS = frozenset({'.git', '__pycache__'})
+SKIP_FILES = frozenset({'.git', '.DS_Store', '.remarp-manifest.json'})
+_CHUNK = 1 << 20
+_warned_env: set = set()  # disk paths already reported; import scans each folder more than once
+
+
+def is_env_file(name: str) -> bool:
+    """`.env` and `.env.<anything>` hold secrets; they are never published as deck sources."""
+    return name == '.env' or name.startswith('.env.')
+
+
+class ScannedFile:
+    """One manifest entry plus where its bytes come from (a file on disk or inline data)."""
+
+    def __init__(self, path: str, sha256: str, size: int, source: Optional[Path] = None,
+                 data: Optional[bytes] = None):
+        self.path, self.sha256, self.size, self.source, self.data = path, sha256, size, source, data
+
+    @classmethod
+    def from_bytes(cls, path: str, data: bytes) -> 'ScannedFile':
+        return cls(path, hashlib.sha256(data).hexdigest(), len(data), data=data)
+
+    def entry(self) -> dict:
+        return {'path': self.path, 'sha256': self.sha256, 'size': self.size}
+
+    def read(self) -> bytes:
+        """The bytes that were hashed; refuses a file that changed since the scan."""
+        if self.data is not None:
+            return self.data
+        if self.source is None:
+            raise CliError('%s has no source' % self.path)
+        try:
+            data = self.source.read_bytes()
+        except OSError as e:
+            raise CliError('cannot read %s: %s' % (self.source, e.strerror or e)) from e
+        if len(data) != self.size or hashlib.sha256(data).hexdigest() != self.sha256:
+            raise CliError('%s changed while publishing; run the command again' % self.source)
+        return data
+
+
+def _hash_file(path: Path) -> tuple:
+    h = hashlib.sha256()
+    size = 0
+    try:
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(_CHUNK), b''):
+                h.update(chunk)
+                size += len(chunk)
+    except OSError as e:
+        raise CliError('cannot read %s: %s' % (path, e.strerror or e)) from e
+    return h.hexdigest(), size
+
+
+def _folded(segment: str) -> str:
+    return unicodedata.normalize('NFC', unicodedata.normalize('NFC', segment).casefold())
+
+
+def find_collision(paths: Iterable[str]) -> Optional[Tuple[str, str]]:
+    """Two paths that would be one file or folder on a normalisation- or case-insensitive filesystem."""
+    spelled: Dict[str, str] = {}
+    files: Dict[str, str] = {}
+    for path in paths:
+        full = '/'.join(_folded(p) for p in path.split('/'))
+        if full in files:
+            return files[full], path
+        files[full] = path
+        parts = path.split('/')
+        for i in range(1, len(parts) + 1):
+            prefix = '/'.join(parts[:i])
+            key = '/'.join(_folded(p) for p in parts[:i])
+            other = spelled.setdefault(key, prefix)
+            if other != prefix:
+                return other, prefix
+    return None
+
+
+def _inside(root: str, path: str) -> bool:
+    return os.path.commonpath([root, path]) == root
+
+
+def scan_files(folder: Path) -> List[ScannedFile]:
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise CliError('%s is not a folder' % folder)
+    root = os.path.realpath(str(folder))
+    found: List[Tuple[str, str]] = []  # (raw relative path, disk path)
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        for d in list(dirnames):
+            if d in SKIP_DIRS:
+                dirnames.remove(d)
+            elif os.path.islink(os.path.join(dirpath, d)):
+                raise CliError('%s is a directory symlink, which remarp does not follow'
+                               % os.path.join(rel_dir, d))
+        dirnames.sort()
+        for name in sorted(filenames):
+            if name in SKIP_FILES or name.endswith('.pyc'):
+                continue
+            disk = os.path.join(dirpath, name)
+            rel = os.path.normpath(os.path.join(rel_dir, name)).replace(os.sep, '/')
+            if is_env_file(name):
+                if disk not in _warned_env:
+                    _warned_env.add(disk)
+                    print('remarp: warning: skipped %s (environment files are never uploaded)' % rel,
+                          file=sys.stderr)
+                continue
+            if os.path.islink(disk) and not _inside(root, os.path.realpath(disk)):
+                raise CliError('%s is a symlink to outside the folder' % rel)
+            if not os.path.isfile(disk):
+                continue  # sockets, FIFOs, broken links
+            found.append((rel, disk))
+    clash = find_collision(rel for rel, _ in found)
+    if clash:
+        raise CliError('%s and %s would be the same file on macOS or Windows; rename one' % clash)
+    out = []
+    for rel, disk in found:
+        sha256, size = _hash_file(Path(disk))
+        out.append(ScannedFile(unicodedata.normalize('NFC', rel), sha256, size, source=Path(disk)))
+    return sorted(out, key=lambda f: f.path)
+
+
+def scan(folder: Path) -> List[dict]:
+    return [f.entry() for f in scan_files(folder)]

@@ -16,3 +16,6 @@ Thumbs.db
 
 # Python bytecode
 __pycache__/
+
+# remarp publish/pull state (per deck folder)
+.remarp-manifest.json

@@ -20,6 +20,8 @@ EKS Auto Mode·Karpenter [버전 검토 및 공식 출처](eks-observability-ops
 
 ---
 
+> 발표 호스팅 플랫폼(배포, `remarp` CLI, 이전 검증)은 [platform/README.md](platform/README.md)를 참고합니다.
+
 ## Project Structure
 
 ```

@@ -1,0 +1,28 @@
+import type { Caller } from './auth.js';
+import { HttpError } from './http-error.js';
+import { validateSlug } from './slug.js';
+import { getDeck, type DeckItem } from './store.js';
+
+export const notFound = () => new HttpError(404, 'not_found');
+export const forbidden = () => new HttpError(403, 'forbidden');
+
+export const isOwner = (d: DeckItem, c: Caller) => d.ownerSub === c.sub;
+export const isEditor = (d: DeckItem, c: Caller) => d.editors.includes(c.sub);
+export const canEdit = (d: DeckItem, c: Caller) => isOwner(d, c) || isEditor(d, c);
+/** Owner, editors and admins see a deck's private fields and its taken-down state. */
+export const isPrivileged = (d: DeckItem, c: Caller) => canEdit(d, c) || c.isAdmin;
+
+/** A deck that exists and is not deleted, else 404. */
+export async function loadDeck(slug: string): Promise<DeckItem> {
+  if (!validateSlug(slug).ok) throw notFound();
+  const deck = await getDeck(slug);
+  if (!deck || deck.deleted) throw notFound();
+  return deck;
+}
+
+/** As loadDeck, but a taken-down deck is 404 for anyone without privileges. */
+export async function loadVisibleDeck(slug: string, caller: Caller): Promise<DeckItem> {
+  const deck = await loadDeck(slug);
+  if (deck.takenDown && !isPrivileged(deck, caller)) throw notFound();
+  return deck;
+}

@@ -1,0 +1,220 @@
+import { GetObjectCommand } from '@aws-sdk/client-s3';
+import { ListUsersCommand } from '@aws-sdk/client-cognito-identity-provider';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { canPublishAtAll } from './auth.js';
+import { cognito, s3 } from './aws-clients.js';
+import { publishCatalog } from './catalog.js';
+import { reconcileRoute } from './deck-route.js';
+import { publishSitemap } from './sitemap.js';
+import { canEdit, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound } from './deck-access.js';
+import { requiredEnv } from './env.js';
+import { HttpError } from './http-error.js';
+import { readManifest } from './manifest.js';
+import { badRequest, isStringArray, objectBody, type RouteContext, type RouteResult } from './route.js';
+import { validateSlug } from './slug.js';
+import {
+  allOf,
+  DECK_NOT_DELETED,
+  editorsUnchanged,
+  getDeck,
+  getVersion,
+  listUndeletedDecks,
+  listVersions,
+  putNewDeck,
+  updateDeck,
+  type DeckItem,
+  type DeckPatch,
+} from './store.js';
+
+const PRESIGN_SECONDS = 15 * 60;
+
+function deckView(d: DeckItem, privileged: boolean) {
+  const { ownerSub, editors, deleted: _deleted, ...pub } = d;
+  return privileged ? { ...pub, ownerSub, editors } : pub;
+}
+
+export async function getMe({ caller }: RouteContext): Promise<RouteResult> {
+  const all = await listUndeletedDecks();
+  const slugs = (pick: (d: DeckItem) => boolean) => all.filter(pick).map((d) => d.slug).sort();
+  return {
+    status: 200,
+    body: {
+      sub: caller.sub,
+      name: caller.name,
+      isAdmin: caller.isAdmin,
+      owned: slugs((d) => isOwner(d, caller)),
+      editing: slugs((d) => !isOwner(d, caller) && d.editors.includes(caller.sub)),
+    },
+  };
+}
+
+export async function createDeck({ caller, body }: RouteContext): Promise<RouteResult> {
+  if (!canPublishAtAll(caller, process.env.PUBLISHER_GROUP)) throw forbidden();
+  const b = objectBody(body);
+  if (typeof b.slug !== 'string') throw badRequest('slug is required');
+  if (b.title !== undefined && typeof b.title !== 'string') throw badRequest('title must be a string');
+  const check = validateSlug(b.slug);
+  if (!check.ok) throw new HttpError(400, check.reason === 'reserved' ? 'reserved' : 'invalid_slug');
+  const now = new Date().toISOString();
+  const item: DeckItem = {
+    slug: b.slug,
+    ownerSub: caller.sub,
+    editors: [],
+    title: b.title || b.slug,
+    tags: [],
+    entry: 'index.html',
+    headRev: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await putNewDeck(item);
+  return { status: 201, body: deckView(item, true) };
+}
+
+export async function getDeckDetail({ caller, params }: RouteContext): Promise<RouteResult> {
+  const deck = await loadVisibleDeck(params.slug, caller);
+  const versions = await listVersions(deck.slug);
+  return {
+    status: 200,
+    body: { ...deckView(deck, isPrivileged(deck, caller)), versions: versions.map(({ rev, createdAt }) => ({ rev, createdAt })) },
+  };
+}
+
+export async function getDeckFiles({ caller, params, query }: RouteContext): Promise<RouteResult> {
+  const deck = await loadVisibleDeck(params.slug, caller);
+  let rev = deck.headRev;
+  if (query.rev !== undefined) {
+    if (!/^\d+$/.test(query.rev)) throw badRequest('rev must be a positive integer');
+    rev = Number(query.rev);
+  } else if (rev === 0) {
+    throw new HttpError(404, 'no_versions');
+  }
+  const version = await getVersion(deck.slug, rev);
+  if (!version) throw notFound();
+
+  const bucket = requiredEnv('BUCKET');
+  const manifest = await readManifest(deck.slug, version.vid);
+
+  const files = await Promise.all(
+    manifest.map(async ({ path, sha256, size }) => ({
+      path,
+      sha256,
+      size,
+      url: await getSignedUrl(s3(), new GetObjectCommand({ Bucket: bucket, Key: `decks/${deck.slug}/${version.vid}/${path}` }), {
+        expiresIn: PRESIGN_SECONDS,
+      }),
+    })),
+  );
+  return { status: 200, body: { rev, vid: version.vid, files } };
+}
+
+/** Relative path inside the deck folder: no leading `/`, no `\`, no empty or `..` segments. */
+export function isDeckRelativePath(p: string): boolean {
+  if (p === '' || p.startsWith('/') || p.includes('\\')) return false;
+  return p.split('/').every((seg) => seg !== '' && seg !== '..' && seg !== '.');
+}
+
+const PATCH_FIELDS: Record<string, (v: unknown) => boolean> = {
+  title: (v) => typeof v === 'string' && v.trim() !== '',
+  description: (v) => typeof v === 'string',
+  tags: isStringArray,
+  icon: (v) => typeof v === 'string',
+  duration: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0,
+  entry: (v) => typeof v === 'string' && isDeckRelativePath(v),
+};
+
+export async function patchDeck({ caller, params, body }: RouteContext): Promise<RouteResult> {
+  const b = objectBody(body);
+  const deck = await loadDeck(params.slug);
+  if (!canEdit(deck, caller)) throw forbidden();
+  const keys = Object.keys(b);
+  if (keys.length === 0) throw badRequest('nothing to update');
+  for (const k of keys) {
+    // hasOwn: keys like `constructor` or `__proto__` must not resolve to Object.prototype.
+    if (!Object.hasOwn(PATCH_FIELDS, k)) throw badRequest(`unknown field: ${k}`);
+    if (!PATCH_FIELDS[k](b[k])) throw badRequest(`invalid ${k}`);
+  }
+  // SAFETY: every key was checked against PATCH_FIELDS, whose validators match DeckItem's field types.
+  const patch = b as DeckPatch;
+  const updated = await updateDeck(deck.slug, { ...patch, updatedAt: new Date().toISOString() }, DECK_NOT_DELETED);
+  await publishSitemap();
+  await publishCatalog();
+  return { status: 200, body: deckView(updated, true) };
+}
+
+/** Only a verified e-mail identifies a user: anyone can sign up or change to an unverified copy of it. */
+async function subForEmail(email: string): Promise<string> {
+  const subs: string[] = [];
+  let token: string | undefined;
+  do {
+    // ListUsers cannot filter on email_verified, so page through every e-mail match.
+    const r = await cognito().send(
+      new ListUsersCommand({
+        UserPoolId: requiredEnv('USER_POOL_ID'),
+        Filter: `email = "${email}"`,
+        Limit: 60,
+        PaginationToken: token,
+      }),
+    );
+    for (const u of r.Users ?? []) {
+      const attr = (name: string) => u.Attributes?.find((a) => a.Name === name)?.Value;
+      const sub = attr('sub');
+      if (sub && attr('email_verified') === 'true') subs.push(sub);
+    }
+    token = r.PaginationToken;
+  } while (token && subs.length < 2);
+  if (subs.length !== 1) throw new HttpError(400, 'unknown_user', `unknown user: ${email}`);
+  return subs[0];
+}
+
+export async function putEditors({ caller, params, body }: RouteContext): Promise<RouteResult> {
+  const b = objectBody(body);
+  const add = b.add ?? [];
+  const remove = b.remove ?? [];
+  if (!isStringArray(add) || !isStringArray(remove)) throw badRequest('add and remove must be string arrays');
+  // These characters would escape the ListUsers filter string.
+  if (add.some((e) => e.includes('"') || e.includes('\\'))) throw badRequest('invalid e-mail');
+  const deck = await loadDeck(params.slug);
+  if (!isOwner(deck, caller)) throw forbidden();
+
+  const added: string[] = [];
+  for (const email of add) added.push(await subForEmail(email));
+  const drop = new Set(remove);
+  const editors = [...new Set([...deck.editors, ...added])].filter((s) => !drop.has(s) && s !== deck.ownerSub);
+  // Conditional on the list we read, so a concurrent edit (e.g. a removal) is never silently overwritten.
+  const updated = await updateDeck(
+    deck.slug,
+    { editors, updatedAt: new Date().toISOString() },
+    allOf(DECK_NOT_DELETED, editorsUnchanged(deck.editors)),
+  );
+  return { status: 200, body: { editors: updated.editors } };
+}
+
+/** Idempotent (R15): the owner or an admin may repeat it, so a retry clears a key a failed reconcile left. */
+export async function deleteDeck({ caller, params, deps }: RouteContext): Promise<RouteResult> {
+  if (!validateSlug(params.slug).ok) throw notFound();
+  const deck = await getDeck(params.slug);
+  if (!deck) throw notFound();
+  if (!isOwner(deck, caller) && !caller.isAdmin) throw deck.deleted ? notFound() : forbidden();
+  if (!deck.deleted) await updateDeck(deck.slug, { deleted: true, updatedAt: new Date().toISOString() });
+  await reconcileRoute(deck.slug, deps);
+  await publishSitemap();
+  await publishCatalog();
+  return { status: 204 };
+}
+
+export async function takedownDeck({ caller, params, body, deps }: RouteContext): Promise<RouteResult> {
+  if (!caller.isAdmin) throw forbidden();
+  const b = objectBody(body);
+  if (typeof b.hidden !== 'boolean') throw badRequest('hidden must be a boolean');
+  const deck = await loadDeck(params.slug);
+  // State first, then the edge follows DynamoDB (a deck deleted since the read fails here with 409).
+  // Repeating the current state skips the write but still reconciles (R16), so a retry clears a failed KVS step.
+  if ((deck.takenDown ?? false) !== b.hidden) {
+    await updateDeck(deck.slug, { takenDown: b.hidden, updatedAt: new Date().toISOString() }, DECK_NOT_DELETED);
+  }
+  await reconcileRoute(deck.slug, deps);
+  await publishSitemap();
+  await publishCatalog();
+  return { status: 200, body: { slug: deck.slug, takenDown: b.hidden } };
+}

@@ -1,0 +1,115 @@
+import type { LambdaFunctionURLEvent, LambdaFunctionURLResult } from 'aws-lambda';
+import { requireCaller } from './auth.js';
+import {
+  createDeck,
+  deleteDeck,
+  getDeckDetail,
+  getDeckFiles,
+  getMe,
+  patchDeck,
+  putEditors,
+  takedownDeck,
+} from './decks.js';
+import { edgeMap } from './edge-map.js';
+import { HttpError } from './http-error.js';
+import type { Deps, Route } from './route.js';
+import { commitVersion, publishStatic, requestAdminUploads, requestUploads } from './versions.js';
+
+/** The Function URL (payload v2) fields the API reads. */
+export type FunctionUrlRequest = {
+  rawPath: string;
+  headers?: Record<string, string | undefined>;
+  queryStringParameters?: Record<string, string | undefined>;
+  body?: string;
+  isBase64Encoded?: boolean;
+  requestContext: { http: { method: string } };
+};
+
+export type FunctionUrlResponse = { statusCode: number; headers: Record<string, string>; body?: string };
+
+// Register new routes here.
+export const routes: Route[] = [
+  { method: 'GET', path: '/api/v1/me', run: getMe },
+  { method: 'POST', path: '/api/v1/decks', run: createDeck },
+  { method: 'GET', path: '/api/v1/decks/{slug}', run: getDeckDetail },
+  { method: 'PATCH', path: '/api/v1/decks/{slug}', run: patchDeck },
+  { method: 'DELETE', path: '/api/v1/decks/{slug}', run: deleteDeck },
+  { method: 'GET', path: '/api/v1/decks/{slug}/files', run: getDeckFiles },
+  { method: 'PUT', path: '/api/v1/decks/{slug}/editors', run: putEditors },
+  { method: 'POST', path: '/api/v1/decks/{slug}/takedown', run: takedownDeck },
+  { method: 'POST', path: '/api/v1/decks/{slug}/uploads', run: requestUploads },
+  { method: 'POST', path: '/api/v1/decks/{slug}/versions', run: commitVersion },
+  { method: 'POST', path: '/api/v1/admin/uploads', run: requestAdminUploads },
+  { method: 'POST', path: '/api/v1/admin/static', run: publishStatic },
+];
+
+const HEADERS = { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' };
+
+const respond = (status: number, body?: unknown): FunctionUrlResponse =>
+  status === 204 || body === undefined
+    ? { statusCode: status, headers: { ...HEADERS } }
+    : { statusCode: status, headers: { ...HEADERS }, body: JSON.stringify(body) };
+
+/** Splits `/a/{b}` into segments; `{name}` captures one non-empty segment. */
+function matchPath(pattern: string, path: string): Record<string, string> | null {
+  const want = pattern.split('/');
+  const got = path.split('/');
+  if (want.length !== got.length) return null;
+  const params: Record<string, string> = {};
+  for (let i = 0; i < want.length; i++) {
+    const w = want[i];
+    if (w.startsWith('{') && w.endsWith('}')) {
+      if (got[i] === '') return null;
+      try {
+        params[w.slice(1, -1)] = decodeURIComponent(got[i]);
+      } catch {
+        return null;
+      }
+    } else if (w !== got[i]) {
+      return null;
+    }
+  }
+  return params;
+}
+
+function parseBody(req: FunctionUrlRequest): unknown {
+  if (!req.body) return undefined;
+  const text = req.isBase64Encoded ? Buffer.from(req.body, 'base64').toString('utf8') : req.body;
+  if (text.trim() === '') return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, 'bad_request', 'body is not valid JSON');
+  }
+}
+
+export function createHandler(overrides: Partial<Deps> = {}) {
+  const deps: Deps = { edgeMap, ...overrides };
+  return async (req: FunctionUrlRequest): Promise<FunctionUrlResponse> => {
+    try {
+      // Every route, known or not, needs a valid token first.
+      const caller = await requireCaller(req.headers ?? {}, deps.verifier);
+      const method = req.requestContext.http.method.toUpperCase();
+      for (const route of routes) {
+        if (route.method !== method) continue;
+        const params = matchPath(route.path, req.rawPath);
+        if (!params) continue;
+        const result = await route.run({
+          caller,
+          params,
+          query: req.queryStringParameters ?? {},
+          body: parseBody(req),
+          deps,
+        });
+        return respond(result.status, result.body);
+      }
+      throw new HttpError(404, 'not_found');
+    } catch (e) {
+      if (e instanceof HttpError) return respond(e.status, { ...e.details, error: e.message, code: e.code });
+      console.error(e);
+      return respond(500, { error: 'internal error', code: 'internal' });
+    }
+  };
+}
+
+export const handler: (event: LambdaFunctionURLEvent) => Promise<LambdaFunctionURLResult> = createHandler();

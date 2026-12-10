@@ -99,6 +99,32 @@ jobs:
           echo "lines=$total" >> "$GITHUB_OUTPUT"
           if [ "$total" -gt "$max" ]; then echo "truncated=true"; else echo "truncated=false"; fi >> "$GITHUB_OUTPUT"
 
+      # claude-code-action validates Bedrock auth from env vars only (static keys or a
+      # bearer token), so resolve the Pod Identity credentials into masked env vars.
+      # python3 reads the agent token itself: it never appears in a process argv.
+      - name: Export Pod Identity credentials
+        if: steps.diff.outputs.lines != '0'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.request
+          with open(os.environ["AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"]) as f:
+              token = f.read().strip()
+          req = urllib.request.Request(os.environ["AWS_CONTAINER_CREDENTIALS_FULL_URI"],
+                                       headers={"Authorization": token})
+          with urllib.request.urlopen(req, timeout=10) as r:
+              c = json.load(r)
+          pairs = {"AWS_ACCESS_KEY_ID": c["AccessKeyId"],
+                   "AWS_SECRET_ACCESS_KEY": c["SecretAccessKey"],
+                   "AWS_SESSION_TOKEN": c["Token"]}
+          for v in pairs.values():
+              print(f"::add-mask::{v}", flush=True)
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              for k, v in pairs.items():
+                  f.write(f"{k}={v}\n")
+          print("credentials expire at", c.get("Expiration", "?"))
+          PY
+
       - id: claude
         if: steps.diff.outputs.lines != '0'
         # A tooling failure (throttle, max turns) must still produce a visible comment.
@@ -185,10 +211,12 @@ jobs:
           fi
           # Defense in depth behind the read deny-list: an injected prompt could make
           # Claude quote a credential, so never post a body that contains one, either
-          # verbatim (job token, pod identity token) or by well-known shape.
+          # verbatim (job token, AWS session credentials, pod identity token) or by
+          # well-known shape.
           leaked=false
           flat=$(printf '%s' "$body" | tr -d '[:space:]')
-          for secret in "${JOB_TOKEN:-}" "$(cat "${AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE:-/nonexistent}" 2>/dev/null || true)"; do
+          for secret in "${JOB_TOKEN:-}" "${AWS_SECRET_ACCESS_KEY:-}" "${AWS_SESSION_TOKEN:-}" \
+              "$(cat "${AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE:-/nonexistent}" 2>/dev/null || true)"; do
             if [ -n "$secret" ] && { printf '%s' "$flat" | grep -qF -- "$secret" \
                 || printf '%s' "$flat" | grep -qF -- "$(printf '%s' "$secret" | base64 -w0)"; }; then
               leaked=true

@@ -78,6 +78,8 @@
   </form>
 </main>
 <script>
+  var HTTPS_NOTICE = '이 페이지는 HTTPS 주소로 열어야 비밀번호를 확인할 수 있습니다';
+
   function customerFromPath(pathname) {
     return pathname.split('/')[1] || '';
   }
@@ -95,29 +97,52 @@
     return 'rp_c_' + customer + '=' + hash + '; Path=/' + customer + '/; Max-Age=2592000; Secure; SameSite=Lax';
   }
 
+  // The flag holds the submit time, so a try left over from an earlier visit shows nothing.
+  function wasRecentAttempt(flagValue, now) {
+    if (typeof flagValue !== 'string' || !/^[0-9]+$/.test(flagValue)) return false;
+    var age = now - Number(flagValue);
+    return age >= 0 && age < 30000;
+  }
+
+  // SubtleCrypto exists only in secure contexts (HTTPS or localhost).
+  function canHash() {
+    return typeof crypto !== 'undefined' && !!crypto && !!crypto.subtle;
+  }
+
   function init() {
     var customer = customerFromPath(location.pathname);
     var tried = 'rp_gate_tried_' + customer;
     var form = document.getElementById('gate-form');
     var input = document.getElementById('password');
     var error = document.getElementById('error');
+    var show = function (message) {
+      error.textContent = message;
+      error.hidden = message === '';
+    };
 
-    // A wrong password reloads into this page again; the flag says the last try failed.
+    // A wrong password reloads into this page again; a recent flag says the last try failed.
     var failed = false;
     try {
-      failed = sessionStorage.getItem(tried) !== null;
+      failed = wasRecentAttempt(sessionStorage.getItem(tried), Date.now());
       sessionStorage.removeItem(tried);
     } catch (e) {}
-    error.textContent = failed ? '비밀번호가 맞지 않습니다' : '';
-    error.hidden = !failed;
+    show(failed ? '비밀번호가 맞지 않습니다' : '');
+    if (!canHash()) show(HTTPS_NOTICE);
 
     form.addEventListener('submit', async function (event) {
       event.preventDefault();
       var password = input.value;
       if (!password) return;
-      document.cookie = cookieFor(customer, await customerHash(customer, password));
+      var hash;
       try {
-        sessionStorage.setItem(tried, '1');
+        hash = await customerHash(customer, password);
+      } catch (e) {
+        show(HTTPS_NOTICE);
+        return;
+      }
+      document.cookie = cookieFor(customer, hash);
+      try {
+        sessionStorage.setItem(tried, String(Date.now()));
       } catch (e) {}
       location.reload();
     });

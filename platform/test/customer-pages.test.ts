@@ -21,6 +21,7 @@ type Gate = {
   customerFromPath(pathname: string): string;
   customerHash(customer: string, password: string): Promise<string>;
   cookieFor(customer: string, hash: string): string;
+  wasRecentAttempt(flagValue: string | null, now: number): boolean;
   init(): void;
 };
 type List = {
@@ -29,7 +30,7 @@ type List = {
   init(): Promise<void>;
 };
 
-const gate = load<Gate>(gateHtml, ['customerFromPath', 'customerHash', 'cookieFor', 'init']);
+const gate = load<Gate>(gateHtml, ['customerFromPath', 'customerHash', 'cookieFor', 'wasRecentAttempt', 'init']);
 const list = load<List>(listHtml, ['deckHref', 'parseCatalog', 'init']);
 
 /** Just enough DOM for init(): elements by id, created elements and their children. */
@@ -82,6 +83,8 @@ function fakePage(pathname: string, ids: string[], storage: Map<string, string> 
 
 afterEach(() => vi.unstubAllGlobals());
 
+const HTTPS_NOTICE = '이 페이지는 HTTPS 주소로 열어야 비밀번호를 확인할 수 있습니다';
+
 describe('customer-gate.html', () => {
   it('hashes like the API, over UTF-8 and without trimming', async () => {
     expect(await gate.customerHash('acme', '비밀번호한글1')).toBe(customerHash('acme', '비밀번호한글1'));
@@ -101,8 +104,20 @@ describe('customer-gate.html', () => {
     expect(gate.cookieFor('acme', 'ab')).toBe('rp_c_acme=ab; Path=/acme/; Max-Age=2592000; Secure; SameSite=Lax');
   });
 
+  it('counts a try as recent for 30 seconds', () => {
+    const now = 1_800_000_000_000;
+    expect(gate.wasRecentAttempt(String(now), now)).toBe(true);
+    expect(gate.wasRecentAttempt(String(now - 29_000), now)).toBe(true);
+    expect(gate.wasRecentAttempt(String(now - 31_000), now)).toBe(false);
+    expect(gate.wasRecentAttempt(String(now + 5_000), now)).toBe(false);
+    for (const garbage of [null, '', '1', 'abc', 'NaN', 'Infinity', ' ']) {
+      expect(gate.wasRecentAttempt(garbage, now)).toBe(false);
+    }
+  });
+
   it('writes the cookie, remembers the try and reloads; the password goes nowhere else', async () => {
     const storage = new Map<string, string>();
+    const before = Date.now();
     const { byId, document, location } = fakePage('/acme/cust-a/01.html', ['gate-form', 'password', 'error'], storage);
     gate.init();
     expect(byId.error.hidden).toBe(true);
@@ -111,18 +126,46 @@ describe('customer-gate.html', () => {
     await byId['gate-form'].listeners.submit({ preventDefault });
     expect(preventDefault).toHaveBeenCalled();
     expect(document.cookie).toBe(gate.cookieFor('acme', customerHash('acme', 'correct-horse-9')));
-    expect(storage.get('rp_gate_tried_acme')).toBeTruthy();
+    const at = Number(storage.get('rp_gate_tried_acme'));
+    expect(at).toBeGreaterThanOrEqual(before);
+    expect(at).toBeLessThanOrEqual(Date.now());
     expect(location.reload).toHaveBeenCalledTimes(1);
     expect([...storage.values()].join()).not.toContain('correct-horse-9');
   });
 
   it('shows the wrong-password message once after a failed try', () => {
-    const storage = new Map([['rp_gate_tried_acme', '1']]);
+    const storage = new Map([['rp_gate_tried_acme', String(Date.now() - 2_000)]]);
     const { byId } = fakePage('/acme/', ['gate-form', 'password', 'error'], storage);
     gate.init();
     expect(byId.error.hidden).toBe(false);
     expect(byId.error.textContent).toBe('비밀번호가 맞지 않습니다');
     expect(storage.has('rp_gate_tried_acme')).toBe(false);
+  });
+
+  it('ignores and clears a stale or garbage try flag', () => {
+    for (const flag of [String(Date.now() - 31_000), '1', 'abc']) {
+      const storage = new Map([['rp_gate_tried_acme', flag]]);
+      const { byId } = fakePage('/acme/', ['gate-form', 'password', 'error'], storage);
+      gate.init();
+      expect(byId.error.hidden).toBe(true);
+      expect(byId.error.textContent).toBe('');
+      expect(storage.has('rp_gate_tried_acme')).toBe(false);
+    }
+  });
+
+  it('says the page needs HTTPS when crypto.subtle is missing, without throwing', async () => {
+    vi.stubGlobal('crypto', {});
+    const storage = new Map<string, string>();
+    const { byId, document, location } = fakePage('/acme/', ['gate-form', 'password', 'error'], storage);
+    expect(() => gate.init()).not.toThrow();
+    expect(byId.error.hidden).toBe(false);
+    expect(byId.error.textContent).toBe(HTTPS_NOTICE);
+    byId.password.value = 'correct-horse-9';
+    await expect(byId['gate-form'].listeners.submit({ preventDefault: vi.fn() })).resolves.toBeUndefined();
+    expect(byId.error.textContent).toBe(HTTPS_NOTICE);
+    expect(document.cookie).toBe('');
+    expect(storage.size).toBe(0);
+    expect(location.reload).not.toHaveBeenCalled();
   });
 
   it('keeps the password out of a native form submit', () => {

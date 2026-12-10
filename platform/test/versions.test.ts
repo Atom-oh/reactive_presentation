@@ -139,11 +139,12 @@ function installFakes() {
 
 function applySet(cur: DeckItem, input: Record<string, any>): DeckItem {
   const next: Record<string, unknown> = { ...cur };
-  const set = String(input.UpdateExpression).replace(/^SET /, '');
+  const [set, remove = ''] = String(input.UpdateExpression).replace(/^SET /, '').split(' REMOVE ');
   for (const [, n, v] of set.matchAll(/(#\w+) = (:\w+)/g)) {
     next[input.ExpressionAttributeNames[n]] = input.ExpressionAttributeValues[v];
   }
-  // SAFETY: the fake only applies SETs that store.ts builds from DeckItem fields.
+  for (const [n] of remove.matchAll(/#\w+/g)) delete next[input.ExpressionAttributeNames[n]];
+  // SAFETY: the fake only applies SETs and REMOVEs that store.ts builds from DeckItem fields.
   return next as DeckItem;
 }
 
@@ -390,6 +391,25 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
       headRev: 1,
     });
     expect(decks.get('deck-a')!.tags.length).toBeGreaterThan(1);
+  });
+
+  it('removes metadata fields that a newer _presentation.md no longer sets', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const md = (extra: string) => putBlob(`---\nremarp: true\ntitle: Deck\n${extra}---\n`);
+    const full = md('description: Old\nevent: Summit\ndate: 2026-10-19\nduration: 90\n');
+    await commit({ baseRev: 0, requestId: RID_A, files: [{ path: '_presentation.md', sha256: full }] });
+    expect(decks.get('deck-a')).toMatchObject({ description: 'Old', event: 'Summit', date: '2026-10-19', duration: 90 });
+    await commit({ baseRev: 1, requestId: RID_B, files: [{ path: '_presentation.md', sha256: md('duration: 60\n') }] });
+    const deck = decks.get('deck-a')!;
+    expect(deck).toMatchObject({ title: 'Deck', duration: 60, headRev: 2 });
+    for (const k of ['description', 'event', 'date', 'level', 'lang']) expect(deck).not.toHaveProperty(k);
+  });
+
+  it('keeps the stored title when _presentation.md has none', async () => {
+    seedDeck({ slug: 'deck-a', title: 'Kept' });
+    const files = [{ path: '_presentation.md', sha256: putBlob('---\nremarp: true\n---\n') }];
+    expect((await commit({ baseRev: 0, requestId: RID_A, files })).statusCode).toBe(201);
+    expect(decks.get('deck-a')!.title).toBe('Kept');
   });
 
   it('leaves metadata alone when _presentation.md has no remarp front matter', async () => {

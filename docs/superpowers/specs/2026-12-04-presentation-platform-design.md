@@ -130,7 +130,8 @@ Mac app / CLI ── presigned PUT ──► S3 blobs/
   - `/`, `/index.html`, 허브 경로 → `hub/…`.
   - KeyValueStore에 있는 `<slug>`의 `/<slug>/…` → `decks/<slug>/<vid>/…`. `.md`로 끝나는 경로 → 404.
   - 마지막 세그먼트에 `.`이 없고 끝에 슬래시가 없는 경로(`/<slug>`, `/<slug>/docs`) → Pages처럼 같은
-    경로에 `/`를 붙여 301. 끝이 슬래시면 `index.html`을 붙입니다.
+    경로에 `/`를 붙여 301. 끝이 슬래시면 `index.html`을 붙입니다. 그래서 확장자 없는 파일
+    (`LICENSE`, `CNAME` 등)은 업로드는 되지만 URL로 받을 수 없습니다(Pages와 다른 점).
   - 기존 정적 prefix → `static/…`. `/sitemap.xml`, `/robots.txt`, `/catalog.json`,
     `/config.json` → `meta/…`.
 - 버전을 게시하면 KeyValueStore에 `slug → vid`를 씁니다. 게시 중단과 삭제는 키를 지우고(방문자는
@@ -221,13 +222,17 @@ JavaScript가 들어간 공개 페이지를 게시할 수 있습니다. 완화�
   `_presentation.md`가 없는 덱용.
 - `PUT /api/v1/decks/{slug}/editors` `{add: [email], remove: [sub]}` → 소유자만. 이메일은 Cognito
   `ListUsers`로 sub로 바꾸며 풀에 있어야 합니다.
-- `DELETE /api/v1/decks/{slug}` → 소유자나 관리자. KVS 항목을 지우고 덱을 삭제로 표시합니다. 객체는
-  lifecycle 규칙으로 30일간 보관합니다.
+- `DELETE /api/v1/decks/{slug}` → 소유자나 관리자. KVS 항목을 지우고 덱을 삭제로 표시합니다. S3
+  객체는 지우지 않고 남깁니다(자동 만료 없음). 살아 있는 덱과 prefix를 공유하므로 lifecycle로
+  가려낼 수 없고, 삭제된 덱, 경쟁에서 진 커밋의 prefix, 참조되지 않는 `blobs/` 정리는 후속
+  작업입니다.
 - `POST /api/v1/decks/{slug}/takedown` `{hidden: true|false}` → 관리자만.
 - `POST /api/v1/admin/static` `{target: static|meta|hub, files: [{path, sha256}]}` → 관리자만.
   `remarp import`와 허브 배포에 사용합니다.
 
-오류는 `{error, code}`이며 400, 401, 403, 404, 409, 413을 씁니다.
+오류는 `{error, code}`이며 400, 401, 403, 404, 409, 413을 씁니다. 404 custom error response가
+배포 전체에 적용되므로 `/api/*`의 404 body는 JSON 대신 허브의 404 HTML로 바뀝니다. 클라이언트는
+404를 status로만 판단합니다(`no_versions`와 `not_found`를 구분하지 않음).
 
 ### 허브 (`hub/`, Astryx)
 

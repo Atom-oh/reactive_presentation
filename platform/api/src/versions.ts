@@ -200,17 +200,22 @@ function copyBlobs(entries: ManifestEntry[], keyPrefix: string, cacheControl: st
   );
 }
 
+const OPTIONAL_META = ['description', 'duration', 'level', 'event', 'date', 'lang'] as const;
+
 async function applyPresentationMeta(slug: string, vid: string, sha256: string): Promise<void> {
   const obj = await s3().send(new GetObjectCommand({ Bucket: requiredEnv('BUCKET'), Key: blobKey(sha256) }));
   const meta = parsePresentationMd((await obj.Body?.transformToString()) ?? '');
   if (!meta) return;
   const { title, ...rest } = meta;
+  // A field dropped from the front matter must not stay published from an older rev.
+  const cleared = OPTIONAL_META.filter((k) => rest[k] === undefined);
   try {
     // Only the commit that is still head writes metadata, so a late older commit cannot overwrite a newer one.
     await updateDeck(
       slug,
       { ...rest, title: title || undefined, updatedAt: new Date().toISOString() },
       allOf(DECK_NOT_DELETED, headVidIs(vid)),
+      cleared,
     );
   } catch (e) {
     if (!(e instanceof HttpError && e.status === 409)) throw e;

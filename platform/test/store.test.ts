@@ -30,7 +30,7 @@ beforeEach(() => ddb.reset());
 // Every attribute in an expression must go through #name; DynamoDB rejects reserved words used bare.
 function expectOnlyAliases(expr: string, names: Record<string, string>) {
   const bare = expr
-    .replace(/attribute_(not_)?exists|\bAND\b|\bOR\b|\bSET\b/g, '')
+    .replace(/attribute_(not_)?exists|\bAND\b|\bOR\b|\bSET\b|\bREMOVE\b/g, '')
     .match(/(?<![#:\w])[A-Za-z_]\w*/g);
   expect(bare).toBeNull();
   for (const alias of expr.match(/#\w+/g) ?? []) expect(names).toHaveProperty(alias);
@@ -79,6 +79,21 @@ describe('updateDeck', () => {
     expectOnlyAliases(input.UpdateExpression!, input.ExpressionAttributeNames!);
     expectOnlyAliases(input.ConditionExpression!, input.ExpressionAttributeNames!);
     expect(Object.values(input.ExpressionAttributeValues!)).toEqual([30, '2026-01-01']);
+  });
+
+  it('REMOVEs the listed fields with aliases, alongside the SETs', async () => {
+    ddb.on(UpdateCommand).resolves({ Attributes: { slug: 'a', duration: 30 } });
+    await updateDeck('a', { duration: 30 }, undefined, ['description', 'event']);
+    const input = ddb.commandCalls(UpdateCommand)[0].args[0].input;
+    expect(input.UpdateExpression).toMatch(/^SET #f0 = :f0 REMOVE #r0, #r1$/);
+    expect(input.ExpressionAttributeNames).toMatchObject({ '#f0': 'duration', '#r0': 'description', '#r1': 'event' });
+    expectOnlyAliases(input.UpdateExpression!, input.ExpressionAttributeNames!);
+  });
+
+  it('never REMOVEs a field the same patch sets', async () => {
+    ddb.on(UpdateCommand).resolves({ Attributes: { slug: 'a' } });
+    await updateDeck('a', { description: 'd' }, undefined, ['description']);
+    expect(ddb.commandCalls(UpdateCommand)[0].args[0].input.UpdateExpression).toBe('SET #f0 = :f0');
   });
 
   it('maps a failed condition to 404 not_found', async () => {

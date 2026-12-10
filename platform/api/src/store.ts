@@ -107,10 +107,16 @@ export function allOf(...conds: DeckCondition[]): DeckCondition {
 }
 
 /**
- * Sets the given fields on an existing deck; undefined values are skipped.
+ * Sets the given fields on an existing deck (undefined values are skipped) and removes
+ * `remove` fields the patch does not set.
  * Missing deck → 404; deck present but `condition` false → 409 `conflict`.
  */
-export async function updateDeck(slug: string, patch: DeckPatch, condition?: DeckCondition): Promise<DeckItem> {
+export async function updateDeck(
+  slug: string,
+  patch: DeckPatch,
+  condition?: DeckCondition,
+  remove: readonly (keyof DeckPatch)[] = [],
+): Promise<DeckItem> {
   const names: Record<string, string> = { '#slug': 'slug', ...condition?.names };
   const values: Record<string, unknown> = { ...condition?.values };
   const sets: string[] = [];
@@ -121,12 +127,18 @@ export async function updateDeck(slug: string, patch: DeckPatch, condition?: Dec
     sets.push(`#f${i} = :f${i}`);
   });
   if (sets.length === 0) throw new Error('updateDeck needs at least one field');
+  const removes = remove
+    .filter((k) => patch[k] === undefined)
+    .map((k, i) => {
+      names[`#r${i}`] = k;
+      return `#r${i}`;
+    });
   try {
     const r = await dynamo().send(
       new UpdateCommand({
         TableName: decksTable(),
         Key: { slug },
-        UpdateExpression: `SET ${sets.join(', ')}`,
+        UpdateExpression: `SET ${sets.join(', ')}${removes.length ? ` REMOVE ${removes.join(', ')}` : ''}`,
         ConditionExpression: condition ? `attribute_exists(#slug) AND ${condition.expression}` : 'attribute_exists(#slug)',
         ExpressionAttributeNames: names,
         ExpressionAttributeValues: values,

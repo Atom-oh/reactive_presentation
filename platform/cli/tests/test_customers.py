@@ -78,6 +78,23 @@ class CustomerCommandTest(unittest.TestCase):
         self.assertIn('a deck is named deck-a', err)
         self.assertNotIn(PASSWORD, out + err)
 
+    def test_set_explains_a_name_the_slug_rules_refuse(self):
+        for code_name in ('reserved', 'invalid_slug'):
+            self.api.customer_errors = [ApiError(400, code_name, {'code': code_name})]
+            code, out, err = self.run_cli('customer', 'set', 'api', passwords=[PASSWORD, PASSWORD])
+            self.assertEqual(code, 1, err)
+            self.assertIn('api cannot be a customer name', err)
+            self.assertNotIn('%s: %s' % (code_name, code_name), err)
+            self.assertNotIn(PASSWORD, out + err)
+
+    def test_set_without_a_password_on_stdin_is_an_error(self):
+        for passwords in ([EOFError()], [PASSWORD, EOFError()]):
+            code, out, err = self.run_cli('customer', 'set', 'acme', passwords=passwords)
+            self.assertEqual(code, 1, err)
+            self.assertIn('remarp: error: no password entered', err)
+            self.assertNotIn('Traceback', err)
+        self.assertEqual(self.api.calls, [])
+
     def test_set_and_remove_by_a_non_admin_say_admins_only(self):
         self.api.customer_errors = [ApiError(403, 'forbidden', {'code': 'forbidden'})] * 2
         code, out, err = self.run_cli('customer', 'set', 'acme', passwords=[PASSWORD, PASSWORD])
@@ -104,6 +121,11 @@ class CustomerCommandTest(unittest.TestCase):
         self.assertEqual(out, 'acme  2 decks\nbeta  0 decks\n')
         self.assertEqual(self.api.calls, [('GET', '/api/v1/customers', None)])
 
+    def test_list_says_deck_for_one(self):
+        self.api.customers['acme'] = {}
+        self.api.seed('deck-a', {'index.html': b'a'}, customer='acme')
+        self.assertEqual(self.run_cli('customer', 'list')[1], 'acme  1 deck\n')
+
     def test_list_with_no_customers(self):
         code, out, err = self.run_cli('customer', 'list')
         self.assertEqual(code, 0, err)
@@ -128,9 +150,11 @@ class CustomerCommandTest(unittest.TestCase):
         self.assertIn('no customer named gamma', err)
 
     def test_customer_needs_a_subcommand(self):
-        with contextlib.redirect_stderr(io.StringIO()):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
             with self.assertRaises(SystemExit):
                 remarp_cli.main(['customer'])
+        self.assertIn('the following arguments are required: action', err.getvalue())
 
 
 if __name__ == '__main__':

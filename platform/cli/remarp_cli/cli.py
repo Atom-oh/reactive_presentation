@@ -95,12 +95,19 @@ def _admin_call(call: Callable[[], Any]) -> Any:
         raise
 
 
+def _read_password(prompt: str) -> str:
+    try:
+        return getpass.getpass(prompt)
+    except EOFError as e:
+        raise CliError('no password entered') from e
+
+
 def _prompt_customer_password(name: str) -> str:
-    first = getpass.getpass('Password for %s: ' % name)
+    first = _read_password('Password for %s: ' % name)
     # The API counts JavaScript string length, which is UTF-16 code units.
     if len(first.encode('utf-16-le')) // 2 < MIN_CUSTOMER_PASSWORD:
         raise CliError('the password must be at least %d characters' % MIN_CUSTOMER_PASSWORD)
-    if getpass.getpass('Repeat password: ') != first:
+    if _read_password('Repeat password: ') != first:
         raise CliError('the passwords do not match')
     return first
 
@@ -108,7 +115,13 @@ def _prompt_customer_password(name: str) -> str:
 def _customer_set(session: Session, args: argparse.Namespace) -> int:
     password = _prompt_customer_password(args.name)
     api = Api(session)
-    resp = _admin_call(lambda: api.put(_customer_path(args.name), {'password': password})) or {}
+    try:
+        resp = _admin_call(lambda: api.put(_customer_path(args.name), {'password': password})) or {}
+    except ApiError as e:
+        if e.status == 400 and e.code in ('reserved', 'invalid_slug'):
+            raise CliError('%s cannot be a customer name: it is reserved or not a valid slug '
+                           '(lowercase letters, digits and hyphens)' % args.name) from e
+        raise
     print('%s customer %s' % ('Created' if resp.get('created') else 'Changed the password of', args.name))
     return 0
 
@@ -130,7 +143,8 @@ def _customer_list(session: Session, args: argparse.Namespace) -> int:
     if not customers:
         print('(no customers)')
     for c in customers:
-        print('%s  %d decks' % (c.get('name'), int(c.get('decks') or 0)))
+        n = int(c.get('decks') or 0)
+        print('%s  %d %s' % (c.get('name'), n, 'deck' if n == 1 else 'decks'))
     return 0
 
 

@@ -195,7 +195,10 @@ Unit tests (no network): `python3 -B -m unittest discover -s platform/scripts -p
 A commit with identical content copies nothing, so a change to `contentTypeFor` (`api/src/content-type.ts`) or to a `Cache-Control` value reaches only files published afterwards. Existing objects keep their old headers until they are re-stamped in place (done by hand after the content-type change, and needed again after the deck cache change; no script is checked in):
 
 - For each object whose header changed, copy it onto itself with the new value: `aws s3api copy-object --bucket <bucket> --key <key> --copy-source '<bucket>/<url-encoded key>' --metadata-directive REPLACE --content-type '<type>' --cache-control '<value>'`. `REPLACE` drops the old metadata, so always pass both headers.
-- Which objects: everything under `decks/` gets `public, max-age=600, s-maxage=31536000`; `static/`, `hub/` and `meta/robots.txt` get `public, max-age=300`. The type is `contentTypeFor` of the key's file name. Leave `meta/sitemap.xml`, `meta/catalog.json` and `meta/customers/*/catalog.json` (rewritten by every publish) and `meta/config.json` (written by the deploy) alone.
+- Which objects: everything under `decks/` gets `public, max-age=600, s-maxage=31536000`; `static/`, `hub/` and `meta/robots.txt` get `public, max-age=300`. The type is `contentTypeFor` of the key's file name. Leave these alone:
+  - `meta/sitemap.xml`, `meta/catalog.json` and `meta/customers/*/catalog.json`, rewritten by every publish;
+  - `meta/config.json`, written by the deploy;
+  - `hub/customer-gate.html` and `hub/customer.html`, written by the deploy with `no-store`, because they are served at customer URLs and a cached copy would outlive a password change.
 - Then invalidate the edge copies: `aws cloudfront create-invalidation --distribution-id <DistributionId output> --paths '/*'`.
 
 `<bucket>` and `<DistributionId output>` are the stack outputs `BucketName` and `DistributionId`. List the keys first (`aws s3api list-objects-v2 --bucket <bucket> --prefix decks/`) and run the copies on a dry list before the real one.

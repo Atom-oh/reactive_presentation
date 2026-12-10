@@ -29,7 +29,7 @@ export async function putCustomer({ caller, params, body, deps }: RouteContext):
   // A deleted deck item still owns its name (customers share the slug namespace).
   if (await getDeck(name)) throw new HttpError(409, 'deck_route', `a deck is named ${name}`);
   const current = await deps.edgeMap.get(name);
-  if (current !== undefined && !isCustomerValue(current)) throw new HttpError(409, 'route_taken');
+  if (current !== undefined && !isCustomerValue(current)) throw new HttpError(409, 'route_taken', `${name} is already a site path`);
   await deps.edgeMap.put(name, customerValue(customerHash(name, password)));
   await publishListings(deps.edgeMap);
   return { status: 200, body: { customer: name, created: current === undefined } };
@@ -40,7 +40,7 @@ export async function deleteCustomer(ctx: RouteContext): Promise<RouteResult> {
   const name = await requireCustomer(ctx);
   // Taken-down decks count: restoring one must not route to a customer that is gone.
   if ((await listUndeletedDecks()).some((d) => d.customer === name)) {
-    throw new HttpError(409, 'customer_has_decks', `${name} still has decks`);
+    throw new HttpError(409, 'customer_has_decks', `${name} still has decks (taken-down ones included)`);
   }
   await ctx.deps.edgeMap.remove(name);
   return { status: 204 };

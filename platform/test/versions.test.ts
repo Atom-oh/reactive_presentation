@@ -330,6 +330,7 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     });
     expect(byPath[`decks/deck-a/${vid}/index.html`].ContentType).toBe('text/html; charset=utf-8');
     expect(copies()).toHaveLength(3);
+    expect(copies().every((c) => c.CacheControl === 'public, max-age=600, s-maxage=31536000')).toBe(true);
 
     const [manifestPut] = puts(`manifests/deck-a/${vid}.json`);
     expect(manifestPut.args[0].input.ContentType).toBe('application/json');
@@ -373,6 +374,8 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     const r = await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() });
     expect(r.statusCode).toBe(201);
     expect(kvs.get('deck-a')).toBe(`p:acme:${r.json.vid}`);
+    expect(copies()).toHaveLength(3);
+    expect(copies().every((c) => c.CacheControl === 'private, max-age=600')).toBe(true);
     expect(JSON.parse(String(puts('meta/catalog.json')[0].args[0].input.Body))).toEqual([]);
     expect(String(puts('meta/sitemap.xml')[0].args[0].input.Body)).not.toContain('deck-a');
     const [acme] = puts('meta/customers/acme/catalog.json');

@@ -57,7 +57,7 @@ export function createEdgeMap(opts: { client: CloudFrontKeyValueStoreClient; kvs
       const items: { key: string; value: string }[] = [];
       let token: string | undefined;
       do {
-        const out = await client.send(new ListKeysCommand({ KvsARN: kvsArn, NextToken: token }));
+        const out = await client.send(new ListKeysCommand({ KvsARN: kvsArn, MaxResults: 50, NextToken: token }));
         for (const i of out.Items ?? []) items.push({ key: i.Key ?? '', value: i.Value ?? '' });
         token = out.NextToken;
       } while (token);

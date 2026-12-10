@@ -191,6 +191,7 @@ describe('PUT /api/v1/admin/customers/{customer}', () => {
     const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
     expect(r.statusCode).toBe(409);
     expect(r.json.code).toBe('route_taken');
+    expect(r.json.error).toBe('acme is already a site path');
     expect(kvs.get('acme')).toBe('s');
   });
 });
@@ -216,6 +217,7 @@ describe('DELETE /api/v1/admin/customers/{customer}', () => {
     const r = await call('DELETE', '/api/v1/admin/customers/acme', 'admin');
     expect(r.statusCode).toBe(409);
     expect(r.json.code).toBe('customer_has_decks');
+    expect(r.json.error).toBe('acme still has decks (taken-down ones included)');
     expect(kvs.get('acme')).toBe(ACME);
   });
 

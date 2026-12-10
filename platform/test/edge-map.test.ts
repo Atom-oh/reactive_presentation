@@ -109,8 +109,8 @@ describe('edgeMap.list', () => {
       { key: 'acme', value: 'c:abc' },
     ]);
     expect(kvs.commandCalls(ListKeysCommand).map((c) => c.args[0].input)).toEqual([
-      { KvsARN: ARN },
-      { KvsARN: ARN, NextToken: 't1' },
+      { KvsARN: ARN, MaxResults: 50 },
+      { KvsARN: ARN, MaxResults: 50, NextToken: 't1' },
     ]);
   });
 

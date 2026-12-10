@@ -148,7 +148,7 @@ class FakePlatform:
                 raise ApiError(404, 'not_found', {'code': 'not_found'})
             if any(d.get('customer') == name for d in self.decks.values()):
                 raise ApiError(409, 'customer_has_decks',
-                               {'code': 'customer_has_decks', 'error': '%s still has decks' % name})
+                               {'code': 'customer_has_decks', 'error': '%s still has decks (taken-down ones included)' % name})
             del self.customers[name]
             return None
         raise AssertionError('unexpected %s customer %s' % (method, name))

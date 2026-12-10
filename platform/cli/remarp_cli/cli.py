@@ -5,14 +5,16 @@ import argparse
 import getpass
 import os
 import sys
+import urllib.parse
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Callable, List, Optional
 
 from . import importer, publish
-from .api import Api
+from .api import Api, ApiError
 from .session import CliError, Session, Transport, normalize_base_url
 
 DEFAULT_BASE_URL = 'https://presentation.atomai.click'
+MIN_CUSTOMER_PASSWORD = 8
 
 
 def resolve_base_url(flag: Optional[str]) -> str:
@@ -76,7 +78,59 @@ def _publish(session: Session, args: argparse.Namespace) -> int:
     state = publish.read_state(folder)
     slug = args.slug or (state['slug'] if state else folder.resolve().name)
     publish.publish(Api(session), folder, slug, allow_common_changes=args.allow_common_changes,
-                    overwrite=args.overwrite)
+                    overwrite=args.overwrite, customer=args.customer)
+    return 0
+
+
+def _customer_path(name: str) -> str:
+    return '/api/v1/admin/customers/%s' % urllib.parse.quote(name, safe='')
+
+
+def _admin_call(call: Callable[[], Any]) -> Any:
+    try:
+        return call()
+    except ApiError as e:
+        if e.status == 403:
+            raise CliError('only admins can create, change or remove customers') from e
+        raise
+
+
+def _prompt_customer_password(name: str) -> str:
+    first = getpass.getpass('Password for %s: ' % name)
+    # The API counts JavaScript string length, which is UTF-16 code units.
+    if len(first.encode('utf-16-le')) // 2 < MIN_CUSTOMER_PASSWORD:
+        raise CliError('the password must be at least %d characters' % MIN_CUSTOMER_PASSWORD)
+    if getpass.getpass('Repeat password: ') != first:
+        raise CliError('the passwords do not match')
+    return first
+
+
+def _customer_set(session: Session, args: argparse.Namespace) -> int:
+    password = _prompt_customer_password(args.name)
+    api = Api(session)
+    resp = _admin_call(lambda: api.put(_customer_path(args.name), {'password': password})) or {}
+    print('%s customer %s' % ('Created' if resp.get('created') else 'Changed the password of', args.name))
+    return 0
+
+
+def _customer_remove(session: Session, args: argparse.Namespace) -> int:
+    api = Api(session)
+    try:
+        _admin_call(lambda: api.delete(_customer_path(args.name)))
+    except ApiError as e:
+        if e.status != 404:
+            raise
+        raise CliError('there is no customer named %s' % args.name) from e
+    print('Removed customer %s' % args.name)
+    return 0
+
+
+def _customer_list(session: Session, args: argparse.Namespace) -> int:
+    customers = (Api(session).get('/api/v1/customers') or {}).get('customers') or []
+    if not customers:
+        print('(no customers)')
+    for c in customers:
+        print('%s  %d decks' % (c.get('name'), int(c.get('decks') or 0)))
     return 0
 
 
@@ -117,6 +171,8 @@ def _parser() -> argparse.ArgumentParser:
                      help='publish even when common/ files differ from the head version')
     pub.add_argument('--overwrite', action='store_true',
                      help='replace the platform head even though this folder was not pulled from it')
+    pub.add_argument('--customer', metavar='NAME',
+                     help="make a new deck a customer deck (an existing deck keeps its own customer)")
     pub.set_defaults(run=_publish)
 
     pull = sub.add_parser('pull', parents=[common], help='download a deck version into a new folder')
@@ -131,6 +187,18 @@ def _parser() -> argparse.ArgumentParser:
     action.add_argument('--add', action='append', metavar='EMAIL', help='verified e-mail of a user to add')
     action.add_argument('--remove', action='append', metavar='SUB', help='user id (sub) of an editor to remove')
     ed.set_defaults(run=_editors)
+
+    cust = sub.add_parser('customer', parents=[common], help='list customers; (admin) create or remove one')
+    cust_sub = cust.add_subparsers(dest='customer_command', metavar='action')
+    cust_sub.required = True
+    cs = cust_sub.add_parser('set', parents=[common], help='(admin) create a customer or change its password')
+    cs.add_argument('name')
+    cs.set_defaults(run=_customer_set)
+    cr = cust_sub.add_parser('remove', parents=[common], help='(admin) remove a customer that has no decks')
+    cr.add_argument('name')
+    cr.set_defaults(run=_customer_remove)
+    cust_sub.add_parser('list', parents=[common], help='customers and their deck counts').set_defaults(
+        run=_customer_list)
 
     imp = sub.add_parser('import', parents=[common], help='(admin) import the presentations repository')
     imp.add_argument('repo_root', help='repository root holding the hub index.html')

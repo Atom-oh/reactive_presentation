@@ -30,6 +30,8 @@ class FakePlatform:
         self.s3_calls = []    # (method, url, headers, body)
         self.commit_errors = []  # ApiErrors raised by the next commits, in order
         self.editors = []
+        self.customers = {}   # name -> {} (the API keeps only a hash, in the KVS)
+        self.customer_errors = []  # ApiErrors raised by the next admin customer calls, in order
         self.session = SimpleNamespace(transport=self.transport, base_url='https://fake.test')
 
     # --- helpers for tests
@@ -94,6 +96,13 @@ class FakePlatform:
                 self.editors = sorted(set(self.editors + ['sub-of-' + e for e in body.get('add', [])])
                                       - set(body.get('remove', [])))
                 return {'editors': self.editors}
+        if segs[:2] == ['admin', 'customers'] and len(segs) == 3:
+            return self._admin_customer(method, urllib.parse.unquote(segs[2]), body)
+        if segs == ['customers'] and method == 'GET':
+            return {'customers': [
+                {'name': n, 'decks': len([d for d in self.decks.values()
+                                          if d.get('customer') == n and d.get('headRev')])}
+                for n in sorted(self.customers)]}
         if segs[0] == 'admin' and method == 'POST':
             if segs[1] == 'uploads':
                 return self._uploads(body)
@@ -108,11 +117,41 @@ class FakePlatform:
 
     def _create(self, body):
         slug = body['slug']
+        if slug in self.customers:
+            raise ApiError(400, 'reserved', {'code': 'reserved'})
+        if 'customer' in body and body['customer'] not in self.customers:
+            raise ApiError(400, 'unknown_customer', {'code': 'unknown_customer'})
         if slug in self.decks:
             raise ApiError(409, 'slug_taken', {'code': 'slug_taken'})
         self.decks[slug] = {'slug': slug, 'title': body.get('title') or slug, 'tags': [],
                             'entry': 'index.html', 'headRev': 0}
+        if 'customer' in body:
+            self.decks[slug]['customer'] = body['customer']
         return dict(self.decks[slug])
+
+    def _admin_customer(self, method, name, body):
+        if self.customer_errors:
+            raise self.customer_errors.pop(0)
+        if method == 'PUT':
+            password = body.get('password')
+            # JavaScript string length: UTF-16 code units.
+            if not isinstance(password, str) or len(password.encode('utf-16-le')) // 2 < 8:
+                raise ApiError(400, 'weak_password', {'code': 'weak_password',
+                                                      'error': 'password must be at least 8 characters'})
+            if name in self.decks:
+                raise ApiError(409, 'deck_route', {'code': 'deck_route', 'error': 'a deck is named %s' % name})
+            created = name not in self.customers
+            self.customers[name] = {}
+            return {'customer': name, 'created': created}
+        if method == 'DELETE':
+            if name not in self.customers:
+                raise ApiError(404, 'not_found', {'code': 'not_found'})
+            if any(d.get('customer') == name for d in self.decks.values()):
+                raise ApiError(409, 'customer_has_decks',
+                               {'code': 'customer_has_decks', 'error': '%s still has decks' % name})
+            del self.customers[name]
+            return None
+        raise AssertionError('unexpected %s customer %s' % (method, name))
 
     def _files(self, slug, rev):
         manifest = self.heads.get((slug, rev))

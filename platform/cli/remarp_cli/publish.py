@@ -141,13 +141,34 @@ def _commit(api: Any, slug: str, base_rev: int, files: Sequence[manifest.Scanned
             transport_retries += 1
 
 
+def _create_deck(api: Any, slug: str, title: str, customer: Optional[str]) -> dict:
+    body = {'slug': slug, 'title': title}
+    if customer is not None:
+        body['customer'] = customer
+    try:
+        return api.post('/api/v1/decks', body) or {}
+    except ApiError as e:
+        if e.status == 400 and e.code == 'unknown_customer':
+            raise CliError('there is no customer named %s; an admin creates it with remarp customer set %s'
+                           % (customer, customer)) from e
+        if e.status == 400 and e.code == 'reserved':
+            raise CliError('%s cannot be a deck slug: it is a reserved word or a customer name' % slug) from e
+        raise
+
+
+def deck_url(api: Any, slug: str, customer: Optional[str]) -> str:
+    prefix = '/%s' % customer if customer else ''
+    return '%s%s/%s/' % (api.session.base_url, prefix, slug)
+
+
 def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = False,
             request_id: Optional[str] = None, base_rev: Optional[int] = None, write_state: bool = True,
-            overwrite: bool = False) -> int:
+            overwrite: bool = False, customer: Optional[str] = None) -> int:
     """Publishes the folder byte for byte as the deck's next version; returns the head rev afterwards.
 
     The base is `base_rev`, else the folder's pulled rev, else the head only when the deck has none yet
     or `overwrite` is set; any other base than the head is refused, so no one's version is lost unseen.
+    `customer` makes a new deck a customer deck; an existing deck keeps its own and must not differ.
     """
     folder = Path(folder)
     files = manifest.scan_files(folder)
@@ -159,8 +180,14 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
         if e.status != 404:
             raise
         title = presentation_title(folder) or folder.resolve().name
-        deck = api.post('/api/v1/decks', {'slug': slug, 'title': title}) or {}
+        deck = _create_deck(api, slug, title, customer)
         print('Created deck %s' % slug)
+    else:
+        if customer is not None and deck.get('customer') != customer:
+            owner = 'belongs to customer %s' % deck['customer'] if deck.get('customer') else 'is a public deck'
+            raise CliError('%s %s, so it cannot be published for customer %s; nothing was published. '
+                           'Publish under another slug instead.' % (slug, owner, customer))
+    url = deck_url(api, slug, deck.get('customer'))
     head_rev = int(deck.get('headRev') or 0)
 
     if base_rev is None:
@@ -184,6 +211,7 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
         local = local_files(files)
         if local == head:
             print('%s: no changes (rev %d)' % (slug, head_rev))
+            print('URL: %s' % url)
             if write_state:
                 _write_state(folder, slug, head_rev, head_vid)
             return head_rev
@@ -199,6 +227,7 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
     result = _commit(api, slug, head_rev, files, request_id)
     rev = int(result.get('rev') or 0)
     print('Published %s rev %d (%d files, %d uploaded)' % (slug, rev, len(files), sent))
+    print('URL: %s' % url)
     if write_state:
         _write_state(folder, slug, rev, result.get('vid'))
     return rev

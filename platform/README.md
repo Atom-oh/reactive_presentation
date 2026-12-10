@@ -145,6 +145,31 @@ Import records the rev it left each deck at in `import-state.json`, next to the 
 
 `<base>` is the CloudFront host while testing. `sitemap.xml` (generated from the `baseUrl` context) and `robots.txt` (copied from the repository as is) still carry the production URLs, which is intended. Point the CLI at production only after the cutover, when `presentation.atomai.click` serves the platform.
 
+## Customer decks
+
+A customer deck is served only under its customer's path and only to a browser that has entered the customer's password. Customer names follow the deck slug rules and share their namespace: a customer cannot take a deck's slug (deleted decks included), and a new deck cannot take a customer's name.
+
+An admin creates a customer, or changes its password, with `customer set`. It asks for the password twice without showing it; the password must be at least 8 characters. The platform keeps only a hash of it, so a forgotten password cannot be recovered, only set again. Setting a new password locks out every browser that entered the old one. `customer remove` refuses while the customer still has decks, taken-down ones included. Anyone signed in may list customers and their deck counts:
+
+```bash
+platform/cli/remarp --base-url <base> customer set acme
+platform/cli/remarp --base-url <base> customer list       # acme  2 decks
+platform/cli/remarp --base-url <base> customer remove acme
+```
+
+Any publisher may publish a deck for an existing customer. `--customer` only decides what a new deck becomes; a later `publish` without it keeps the deck's customer. `publish` refuses, before uploading anything, a `--customer` that differs from the deck's customer or that names a customer for a public deck: a deck never moves between customers or between public and customer, so publish it under another slug instead.
+
+```bash
+platform/cli/remarp --base-url <base> publish ./deck-a --customer acme
+# URL: <base>/acme/deck-a/
+```
+
+URLs:
+
+- `<base>/acme/` lists the customer's decks; `<base>/acme/<slug>/` is a deck. The same deck is not served at `<base>/<slug>/` or under another customer's path.
+- The password is entered in the browser, on the page shown in place of any `<base>/acme/...` URL until it is entered, even by users signed in to the CLI or the platform: a Cognito sign-in does not open customer pages. The page sets the cookie `rp_c_acme` for `/acme/` for 30 days. It needs HTTPS, which the CloudFront host and the production URL both provide.
+- The public catalog, `sitemap.xml`, the hub and `robots.txt` never name a customer or a customer deck. The customer's list comes from `meta/customers/acme/catalog.json`, rewritten whenever the decks listed change.
+
 ## Parity check
 
 Compares the live GitHub Pages site with the platform host on the migrated set (status, `Content-Type`, `Location`, SHA-256 of the body; `sitemap.xml` by its `<loc>` set; every `../` link in migrated HTML). Where Pages answers 200 it also checks `Cache-Control`: the platform fails if it sends `immutable` or a browser `max-age` longer than Pages' (or none when Pages sends one):
@@ -170,7 +195,7 @@ Unit tests (no network): `python3 -B -m unittest discover -s platform/scripts -p
 A commit with identical content copies nothing, so a change to `contentTypeFor` (`api/src/content-type.ts`) or to a `Cache-Control` value reaches only files published afterwards. Existing objects keep their old headers until they are re-stamped in place (done by hand after the content-type change, and needed again after the deck cache change; no script is checked in):
 
 - For each object whose header changed, copy it onto itself with the new value: `aws s3api copy-object --bucket <bucket> --key <key> --copy-source '<bucket>/<url-encoded key>' --metadata-directive REPLACE --content-type '<type>' --cache-control '<value>'`. `REPLACE` drops the old metadata, so always pass both headers.
-- Which objects: everything under `decks/` gets `public, max-age=600, s-maxage=31536000`; `static/`, `hub/` and `meta/robots.txt` get `public, max-age=300`. The type is `contentTypeFor` of the key's file name. Leave `meta/sitemap.xml` and `meta/catalog.json` (rewritten by every publish) and `meta/config.json` (written by the deploy) alone.
+- Which objects: everything under `decks/` gets `public, max-age=600, s-maxage=31536000`; `static/`, `hub/` and `meta/robots.txt` get `public, max-age=300`. The type is `contentTypeFor` of the key's file name. Leave `meta/sitemap.xml`, `meta/catalog.json` and `meta/customers/*/catalog.json` (rewritten by every publish) and `meta/config.json` (written by the deploy) alone.
 - Then invalidate the edge copies: `aws cloudfront create-invalidation --distribution-id <DistributionId output> --paths '/*'`.
 
 `<bucket>` and `<DistributionId output>` are the stack outputs `BucketName` and `DistributionId`. List the keys first (`aws s3api list-objects-v2 --bucket <bucket> --prefix decks/`) and run the copies on a dry list before the real one.

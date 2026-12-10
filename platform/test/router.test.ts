@@ -32,7 +32,7 @@ const stub = {
 const body = source.replace(/import cf from 'cloudfront';?/, '');
 const handler = new Function('cf', `${body}\nreturn handler;`)(stub) as (e: unknown) => Promise<any>;
 
-type Cookies = Record<string, { value: string }>;
+type Cookies = Record<string, { value: string; multiValue?: { value: string }[] }>;
 // Without cookies the request has no cookies key at all.
 const run = (uri: string, querystring: Record<string, unknown> = {}, cookies?: Cookies) =>
   handler({ request: cookies ? { uri, querystring, headers: {}, cookies } : { uri, querystring, headers: {} } });
@@ -223,15 +223,42 @@ describe('router: customer paths', () => {
   it('never reaches meta/customers from a public path', async () => {
     expect(await uri('/catalog.json')).toBe('/meta/catalog.json');
     expect(await uriWith('/catalog.json', OK)).toBe('/meta/catalog.json');
-    for (const u of [
-      '/meta/customers/acme/catalog.json',
-      '/customers/acme/catalog.json',
-      '/catalog.json/customers/acme/catalog.json',
-      '/sitemap.xml/customers/acme/catalog.json',
-      '/catalog.json/..%2Fcustomers%2Facme%2Fcatalog.json',
-    ]) {
-      const r = await run(u, {}, OK);
-      expect(String(r.uri)).not.toMatch(/^\/meta\/customers\//);
-    }
+    expect(await uriWith('/meta/customers/acme/catalog.json', OK)).toBe('/hub/meta/customers/acme/catalog.json');
+    expect(await uriWith('/customers/acme/catalog.json', OK)).toBe('/hub/customers/acme/catalog.json');
+    expect(await uriWith('/catalog.json/customers/acme/catalog.json', OK)).toBe('/meta/catalog.json/customers/acme/catalog.json');
+    expect(await uriWith('/sitemap.xml/customers/acme/catalog.json', OK)).toBe('/meta/sitemap.xml/customers/acme/catalog.json');
+    expect(await statusWith('/catalog.json/..%2Fcustomers%2Facme%2Fcatalog.json', OK)).toBe(404);
+  });
+  it('matches the customer key raw, so encoded or case variants fall to the hub', async () => {
+    expect(await uriWith('/%61cme/catalog.json', OK)).toBe('/hub/%61cme/catalog.json');
+    expect(await uriWith('/ACME/catalog.json', OK)).toBe('/hub/ACME/catalog.json');
+    expect(await uriWith('/acme%2Fcatalog.json', OK)).toBe('/hub/acme%2Fcatalog.json');
+    expect(await uri('/acme/%63ust-a/x.html')).toBe('/hub/customer-gate.html');
+    expect(await statusWith('/acme/%63ust-a/x.html', OK)).toBe(404);
+  });
+  it('falls to the hub when the customer key lookup fails', async () => {
+    const h = new Function('cf', `${body}\nreturn handler;`)({
+      kvs: () => ({
+        get: async (k: string) => {
+          if (k === 'acme') throw new Error('KVS unavailable');
+          return KVS.get(k);
+        },
+      }),
+    });
+    const call = async (u: string) => (await h({ request: { uri: u, querystring: {}, headers: {}, cookies: OK } })).uri;
+    expect(await call('/acme/catalog.json')).toBe('/hub/acme/catalog.json');
+    expect(await call('/acme/cust-a/index.html')).toBe('/hub/acme/cust-a/index.html');
+  });
+  it('answers 404 for an undecodable path under a customer', async () => {
+    expect(await statusWith('/acme/cust-a/x.html%FF', OK)).toBe(404);
+    expect(await statusWith('/acme/common/x.css%FF', OK)).toBe(404);
+    expect(await statusWith('/acme/catalog.json%FF', OK)).toBe(404);
+    expect(await uri('/acme/cust-a/x.html%FF')).toBe('/hub/customer-gate.html');
+  });
+  it('compares only the first cookie value, exactly', async () => {
+    const hash = OK.rp_c_acme.value;
+    const dup = { rp_c_acme: { value: 'wrong', multiValue: [{ value: 'wrong' }, { value: hash }] } };
+    expect(await uriWith('/acme/', dup)).toBe('/hub/customer-gate.html');
+    expect(await uriWith('/acme/', { rp_c_acme: { value: hash.toUpperCase() } })).toBe('/hub/customer-gate.html');
   });
 });

@@ -116,6 +116,8 @@ export class PlatformStack extends Stack {
       new iam.PolicyStatement({
         actions: [
           'cloudfront-keyvaluestore:DescribeKeyValueStore',
+          'cloudfront-keyvaluestore:GetKey',
+          'cloudfront-keyvaluestore:ListKeys',
           'cloudfront-keyvaluestore:PutKey',
           'cloudfront-keyvaluestore:DeleteKey',
         ],
@@ -202,6 +204,16 @@ export class PlatformStack extends Stack {
       ],
       cacheControl: [s3deploy.CacheControl.fromString('public, max-age=300')],
       contentType: 'application/json',
+    });
+
+    // Served at customer URLs, so a cached copy would outlive a cookie change. No prune: hub/ holds the imported hub.
+    new s3deploy.BucketDeployment(this, 'CustomerPages', {
+      destinationBucket: bucket,
+      destinationKeyPrefix: 'hub',
+      prune: false,
+      sources: [s3deploy.Source.asset(file('./customer-pages'))],
+      cacheControl: [s3deploy.CacheControl.fromString('no-store')],
+      contentType: 'text/html; charset=utf-8',
     });
 
     const param = (id: string, parameterName: string, stringValue: string) =>

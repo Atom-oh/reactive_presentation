@@ -39,7 +39,12 @@ const verifier: IdTokenVerifier = {
 let decks: Map<string, DeckItem>;
 let versions: VersionItem[];
 let manifests: Map<string, string>;
-let edgeMap: { put: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> };
+let edgeMap: {
+  get: ReturnType<typeof vi.fn>;
+  list: ReturnType<typeof vi.fn>;
+  put: ReturnType<typeof vi.fn>;
+  remove: ReturnType<typeof vi.fn>;
+};
 // Runs inside the next UpdateCommand, before its condition: simulates a write that raced the route's read.
 let raceBeforeUpdate: (() => void) | undefined;
 // Runs after the next UpdateCommand is applied: simulates a whole request landing between a write and its KVS step.
@@ -186,6 +191,8 @@ beforeEach(() => {
   kvs = new Map();
   kvsCalls = [];
   edgeMap = {
+    get: vi.fn(async () => undefined),
+    list: vi.fn(async () => []),
     put: vi.fn(async (k: string, v: string) => {
       kvsCalls.push({ op: `put ${v}`, deck: structuredClone(decks.get(k)) });
       kvs.set(k, v);
@@ -308,6 +315,53 @@ describe('POST /api/v1/decks', () => {
   it('rejects a non-object body', async () => {
     expect((await call('POST', '/api/v1/decks', { token: 'owner', body: [1] })).json.code).toBe('bad_request');
     expect((await call('POST', '/api/v1/decks', { token: 'owner' })).json.code).toBe('bad_request');
+  });
+
+  describe('customer decks', () => {
+    const ACME = 'c:32bfded024c81120d4569ec5f00b530a8b958e303680832d0309607c3d820b25';
+    beforeEach(() => {
+      kvs.set('acme', ACME);
+      edgeMap.get.mockImplementation(async (k: string) => kvs.get(k));
+    });
+
+    it('stores the customer of a new deck and shows it to any signed-in user', async () => {
+      const r = await call('POST', '/api/v1/decks', { token: 'owner', body: { slug: 'deck-x', customer: 'acme' } });
+      expect(r.statusCode).toBe(201);
+      expect(r.json.customer).toBe('acme');
+      expect(decks.get('deck-x')?.customer).toBe('acme');
+      const g = await call('GET', '/api/v1/decks/deck-x', { token: 'stranger' });
+      expect(g.statusCode).toBe(200);
+      expect(g.json.customer).toBe('acme');
+    });
+
+    it('stores no customer key on a public deck', async () => {
+      await call('POST', '/api/v1/decks', { token: 'owner', body: { slug: 'deck-x' } });
+      expect(decks.get('deck-x')).not.toHaveProperty('customer');
+    });
+
+    it.each([['nobody'], [''], [null], [7], ['Bad_Name'], ['api']])(
+      'rejects the customer %j with 400 unknown_customer',
+      async (customer) => {
+        kvs.set('api', ACME);
+        const r = await call('POST', '/api/v1/decks', { token: 'owner', body: { slug: 'deck-x', customer } });
+        expect(r.statusCode).toBe(400);
+        expect(r.json.code).toBe('unknown_customer');
+        expect(decks.has('deck-x')).toBe(false);
+      },
+    );
+
+    it('rejects a customer whose KVS key is not a customer value', async () => {
+      kvs.set('beta', 'd:v1-aa');
+      const r = await call('POST', '/api/v1/decks', { token: 'owner', body: { slug: 'deck-x', customer: 'beta' } });
+      expect(r.json.code).toBe('unknown_customer');
+    });
+
+    it('rejects a slug that names a customer with 400 reserved', async () => {
+      const r = await call('POST', '/api/v1/decks', { token: 'owner', body: { slug: 'acme' } });
+      expect(r.statusCode).toBe(400);
+      expect(r.json.code).toBe('reserved');
+      expect(decks.has('acme')).toBe(false);
+    });
   });
 });
 
@@ -751,6 +805,44 @@ describe('catalog', () => {
     }
     expect(cat[1]).toMatchObject({ duration: 30, level: 300 });
     expect(JSON.stringify(cat)).not.toMatch(/ownerSub|event|audience|editors|headVid/);
+  });
+});
+
+describe('customer listings', () => {
+  const customerCatalog = (customer: string): Record<string, unknown>[] => {
+    const key = `meta/customers/${customer}/catalog.json`;
+    const puts = s3.commandCalls(PutObjectCommand).filter((c) => c.args[0].input.Key === key);
+    expect(puts.length).toBeGreaterThan(0);
+    expect(puts.at(-1)!.args[0].input.CacheControl).toBe('private, max-age=60');
+    return JSON.parse(String(puts.at(-1)!.args[0].input.Body));
+  };
+
+  beforeEach(() => {
+    edgeMap.list.mockResolvedValue([{ key: 'acme', value: 'c:hash-a' }]);
+    seedDeck({ slug: 'pub-a', headRev: 1, headVid: 'v1-aaaaaaaa' });
+    seedDeck({ slug: 'cust-a', headRev: 1, headVid: 'v1-bbbbbbbb', customer: 'acme' });
+  });
+
+  it('a metadata change rewrites the customer catalog and keeps the deck out of the public one', async () => {
+    const r = await call('PATCH', '/api/v1/decks/cust-a', { token: 'owner', body: { title: 'Renamed' } });
+    expect(r.statusCode).toBe(200);
+    expect(customerCatalog('acme')).toMatchObject([{ slug: 'cust-a', title: 'Renamed' }]);
+    expect(lastCatalog().map((d) => d.slug)).toEqual(['pub-a']);
+    expect(lastSitemapLocs()).not.toContain('https://presentation.atomai.click/cust-a/');
+  });
+
+  it("deleting a customer's last deck clears its edge key and leaves its catalog []", async () => {
+    expect((await call('DELETE', '/api/v1/decks/cust-a', { token: 'owner' })).statusCode).toBe(204);
+    expect(edgeMap.remove).toHaveBeenCalledWith('cust-a');
+    expect(customerCatalog('acme')).toEqual([]);
+  });
+
+  it('restoring a taken-down customer deck puts p:<customer>:<vid> and lists it again', async () => {
+    await call('POST', '/api/v1/decks/cust-a/takedown', { token: 'admin', body: { hidden: true } });
+    expect(customerCatalog('acme')).toEqual([]);
+    await call('POST', '/api/v1/decks/cust-a/takedown', { token: 'admin', body: { hidden: false } });
+    expect(edgeMap.put).toHaveBeenCalledWith('cust-a', 'p:acme:v1-bbbbbbbb');
+    expect(customerCatalog('acme').map((d) => d.slug)).toEqual(['cust-a']);
   });
 });
 

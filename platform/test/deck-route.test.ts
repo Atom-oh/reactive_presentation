@@ -23,6 +23,8 @@ function harness(reads: (DeckItem | null)[], onApply?: (n: number) => void) {
   let i = 0;
   let applies = 0;
   const edgeMap = {
+    get: vi.fn(async () => undefined),
+    list: vi.fn(async () => []),
     put: vi.fn(async (k: string, v: string) => {
       kvs.set(k, v);
       ops.push(`put ${v}`);
@@ -47,6 +49,21 @@ describe('desiredRoute', () => {
     expect(desiredRoute(deck({ takenDown: true }))).toBeUndefined();
     expect(desiredRoute(deck({ headVid: undefined }))).toBeUndefined();
     expect(desiredRoute(null)).toBeUndefined();
+  });
+
+  it('is p:<customer>:<headVid> for a live customer deck, else no key', () => {
+    expect(desiredRoute(deck({ customer: 'acme', headVid: 'v2-bbbbbbbb' }))).toBe('p:acme:v2-bbbbbbbb');
+    expect(desiredRoute(deck({ customer: 'acme', takenDown: true }))).toBeUndefined();
+    expect(desiredRoute(deck({ customer: 'acme', deleted: true }))).toBeUndefined();
+    expect(desiredRoute(deck({ customer: 'acme', headVid: undefined }))).toBeUndefined();
+  });
+});
+
+describe('reconcileRoute for a customer deck', () => {
+  it('puts p:<customer>:<headVid>', async () => {
+    const h = harness([deck({ customer: 'acme' })]);
+    await reconcileRoute('deck-a', h);
+    expect(h.kvs.get('deck-a')).toBe('p:acme:v1-aaaaaaaa');
   });
 });
 

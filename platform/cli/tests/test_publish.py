@@ -478,5 +478,99 @@ class CliTest(Base):
                 remarp_cli.main(['editors', 'deck-a', '--add', 'a@b.c', '--remove', 'sub'])
 
 
+class CustomerDeckTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.api.customers.update({'acme': {}, 'beta': {}})
+
+    def uploads_or_commits(self):
+        return [c for c in self.api.calls if c[0] == 'POST' and c[1].endswith(('/uploads', '/versions'))]
+
+    def test_publish_with_customer_creates_a_customer_deck(self):
+        self.assertEqual(publish.publish(self.api, self.folder(), 'deck-a', customer='acme'), 1)
+        create = [c for c in self.api.calls if c[:2] == ('POST', '/api/v1/decks')]
+        self.assertEqual(create[0][2], {'slug': 'deck-a', 'title': 'deck-a', 'customer': 'acme'})
+        self.assertEqual(self.api.decks['deck-a']['customer'], 'acme')
+        self.assertIn('URL: https://fake.test/acme/deck-a/\n', self.out.getvalue())
+
+    def test_public_publish_sends_no_customer(self):
+        publish.publish(self.api, self.folder(), 'deck-a')
+        create = [c for c in self.api.calls if c[:2] == ('POST', '/api/v1/decks')]
+        self.assertNotIn('customer', create[0][2])
+
+    def test_republish_without_customer_keeps_the_customer(self):
+        self.api.seed('deck-a', DECK, customer='acme')
+        folder = track(self.folder(dict(DECK, **{'01-intro.html': b'v2'})))
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a'), 2)
+        self.assertEqual(len(self.api.commits()), 1)
+        self.assertEqual(self.api.decks['deck-a']['customer'], 'acme')
+        self.assertIn('URL: https://fake.test/acme/deck-a/\n', self.out.getvalue())
+
+    def test_republish_with_the_same_customer_publishes(self):
+        self.api.seed('deck-a', DECK, customer='acme')
+        folder = track(self.folder(dict(DECK, **{'01-intro.html': b'v2'})))
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a', customer='acme'), 2)
+
+    def test_other_customer_is_refused_before_upload(self):
+        self.api.seed('deck-a', DECK, customer='acme')
+        # Untracked on purpose: the customer refusal comes before the not-pulled one.
+        folder = self.folder(dict(DECK, **{'01-intro.html': b'v2'}))
+        with self.assertRaises(CliError) as cm:
+            publish.publish(self.api, folder, 'deck-a', customer='beta')
+        self.assertNotIsInstance(cm.exception, publish.CommandExit)
+        self.assertIn('acme', str(cm.exception))
+        self.assertEqual(self.uploads_or_commits(), [])
+        self.assertEqual(self.api.writes(), [])
+        self.assertNotIn('URL:', self.out.getvalue())
+
+    def test_customer_on_a_public_deck_is_refused(self):
+        self.api.seed('deck-a', DECK)
+        with self.assertRaises(CliError) as cm:
+            publish.publish(self.api, track(self.folder(dict(DECK, **{'01-intro.html': b'v2'}))), 'deck-a',
+                            customer='acme')
+        self.assertIn('public', str(cm.exception))
+        self.assertEqual(self.uploads_or_commits(), [])
+        self.assertEqual(self.api.s3_calls, [])
+
+    def test_public_publish_prints_the_public_url(self):
+        publish.publish(self.api, self.folder(), 'deck-a')
+        self.assertIn('URL: https://fake.test/deck-a/\n', self.out.getvalue())
+
+    def test_no_changes_prints_the_url(self):
+        self.api.seed('deck-a', DECK, customer='acme')
+        self.assertEqual(publish.publish(self.api, track(self.folder()), 'deck-a'), 1)
+        self.assertIn('no changes', self.out.getvalue())
+        self.assertIn('URL: https://fake.test/acme/deck-a/\n', self.out.getvalue())
+
+    def test_unknown_customer_is_a_clear_error(self):
+        with self.assertRaises(CliError) as cm:
+            publish.publish(self.api, self.folder(), 'deck-a', customer='gamma')
+        self.assertIn('no customer named gamma', str(cm.exception))
+        self.assertIn('remarp customer set gamma', str(cm.exception))
+        self.assertNotIn('deck-a', self.api.decks)
+        self.assertEqual(self.uploads_or_commits(), [])
+
+    def test_a_slug_that_is_a_customer_name_is_a_clear_error(self):
+        with self.assertRaises(CliError) as cm:
+            publish.publish(self.api, self.folder(name='acme'), 'acme')
+        self.assertIn('acme cannot be a deck slug', str(cm.exception))
+        self.assertIn('customer name', str(cm.exception))
+        self.assertEqual(self.uploads_or_commits(), [])
+
+    def test_cli_customer_flag(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.object(cli, 'Api', lambda session: self.api):
+            code = remarp_cli.main(['--base-url', 'https://fake.test', 'publish', str(self.folder()),
+                                    '--customer', 'acme'])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(self.api.decks['deck-a']['customer'], 'acme')
+        with contextlib.redirect_stderr(err), mock.patch.object(cli, 'Api', lambda session: self.api):
+            code = remarp_cli.main(['--base-url', 'https://fake.test', 'publish', str(self.folder()),
+                                    '--customer', 'beta'])
+        self.assertEqual(code, 1)
+        self.assertIn('remarp: error:', err.getvalue())
+        self.assertIn('acme', err.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()

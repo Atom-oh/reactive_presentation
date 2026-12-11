@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>장표 목록</title>
+<style>
+  :root {
+    --bg-primary: #0f1117;
+    --bg-secondary: #1a1d2e;
+    --border: #2d3250;
+    --border-focus: #5b6abf;
+    --text-primary: #e8eaf0;
+    --text-secondary: #9ba1b8;
+    --accent-light: #a29bfe;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", "Segoe UI", sans-serif;
+    word-break: keep-all;
+  }
+  main { max-width: 1100px; margin: 0 auto; padding: 48px 24px; }
+  h1 { margin: 0 0 32px; font-size: 1.8rem; }
+  #status { color: var(--text-secondary); }
+  #decks {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 20px;
+  }
+  .card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 24px;
+    color: inherit;
+    text-decoration: none;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    transition: border-color .15s;
+  }
+  .card:hover, .card:focus-visible { border-color: var(--border-focus); outline: none; }
+  .card h2 { margin: 0; font-size: 1.15rem; color: var(--accent-light); }
+  .card .description { margin: 0; color: var(--text-secondary); line-height: 1.5; }
+  .card .meta { display: flex; gap: 12px; margin-top: auto; font-size: .85rem; color: var(--text-secondary); }
+</style>
+</head>
+<body>
+<main>
+  <h1>장표 목록</h1>
+  <p id="status">불러오는 중입니다</p>
+  <div id="decks"></div>
+</main>
+<script>
+  function customerFromPath(pathname) {
+    return pathname.split('/')[1] || '';
+  }
+
+  function deckHref(customer, slug, entry) {
+    var base = '/' + customer + '/' + slug + '/';
+    return !entry || entry === 'index.html' ? base : base + entry;
+  }
+
+  // The gate page or the hub 404 arrive here as HTML: anything but a JSON array is null.
+  function parseCatalog(text) {
+    var data;
+    try {
+      data = JSON.parse(text);
+    } catch (e) {
+      return null;
+    }
+    if (!Array.isArray(data)) return null;
+    return data.filter(function (d) {
+      return d !== null && typeof d === 'object' && typeof d.slug === 'string';
+    });
+  }
+
+  // True at most once per session; false whenever storage cannot prove the flag was kept.
+  function firstReload(flag) {
+    try {
+      if (sessionStorage.getItem(flag) !== null) return false;
+      sessionStorage.setItem(flag, '1');
+      return sessionStorage.getItem(flag) !== null;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function textElement(tag, className, text) {
+    var el = document.createElement(tag);
+    el.className = className;
+    el.textContent = text;
+    return el;
+  }
+
+  function card(customer, entry) {
+    var a = document.createElement('a');
+    a.className = 'card';
+    a.href = deckHref(customer, entry.slug, entry.entry);
+    a.appendChild(textElement('h2', 'title', entry.title || entry.slug));
+    if (entry.description) a.appendChild(textElement('p', 'description', entry.description));
+    var meta = document.createElement('div');
+    meta.className = 'meta';
+    if (entry.date) meta.appendChild(textElement('span', 'date', entry.date));
+    if (typeof entry.duration === 'number') meta.appendChild(textElement('span', 'duration', entry.duration + '분'));
+    a.appendChild(meta);
+    return a;
+  }
+
+  async function init() {
+    var customer = customerFromPath(location.pathname);
+    var reloadFlag = 'rp_list_reload_' + customer;
+    var status = document.getElementById('status');
+    var decks = document.getElementById('decks');
+
+    var entries = null;
+    try {
+      var res = await fetch('catalog.json', { cache: 'no-store' });
+      if (res.ok) entries = parseCatalog(await res.text());
+    } catch (e) {}
+
+    if (entries === null) {
+      // An expired cookie turns this fetch into the gate page; one reload shows the gate itself.
+      if (firstReload(reloadFlag)) {
+        location.reload();
+        return;
+      }
+      status.textContent = '목록을 불러오지 못했습니다';
+      status.hidden = false;
+      return;
+    }
+
+    try {
+      sessionStorage.removeItem(reloadFlag);
+      sessionStorage.removeItem('rp_gate_tried_' + customer);
+    } catch (e) {}
+
+    entries.forEach(function (entry) {
+      decks.appendChild(card(customer, entry));
+    });
+    status.textContent = entries.length ? '' : '아직 장표가 없습니다';
+    status.hidden = entries.length > 0;
+  }
+
+  if (typeof document !== 'undefined') init();
+</script>
+</body>
+</html>

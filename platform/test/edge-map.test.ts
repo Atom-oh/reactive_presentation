@@ -3,6 +3,8 @@ import {
   ConflictException,
   DeleteKeyCommand,
   DescribeKeyValueStoreCommand,
+  GetKeyCommand,
+  ListKeysCommand,
   PutKeyCommand,
   ResourceNotFoundException,
   ValidationException,
@@ -76,6 +78,45 @@ describe('edgeMap.remove', () => {
   it('still fails when the store itself is missing', async () => {
     kvs.on(DescribeKeyValueStoreCommand).rejects(new ResourceNotFoundException({ message: 'no kvs', $metadata: {} }));
     await expect(edge().remove('deck-a')).rejects.toBeInstanceOf(ResourceNotFoundException);
+  });
+});
+
+describe('edgeMap.get', () => {
+  it('returns the value, or undefined for a missing key', async () => {
+    kvs.on(GetKeyCommand, { Key: 'acme' }).resolves({ Key: 'acme', Value: 'c:abc' });
+    kvs.on(GetKeyCommand, { Key: 'nope' }).rejects(Object.assign(new Error('x'), { name: 'ResourceNotFoundException' }));
+    const map = edge();
+    expect(await map.get('acme')).toBe('c:abc');
+    expect(await map.get('nope')).toBeUndefined();
+    expect(kvs.commandCalls(GetKeyCommand)[0].args[0].input).toEqual({ KvsARN: ARN, Key: 'acme' });
+    expect(kvs.commandCalls(DescribeKeyValueStoreCommand)).toHaveLength(0);
+  });
+
+  it('propagates any other error', async () => {
+    kvs.on(GetKeyCommand).rejects(new ValidationException({ message: 'bad', $metadata: {} }));
+    await expect(edge().get('acme')).rejects.toBeInstanceOf(ValidationException);
+  });
+});
+
+describe('edgeMap.list', () => {
+  it('follows NextToken until absent', async () => {
+    kvs
+      .on(ListKeysCommand)
+      .resolvesOnce({ Items: [{ Key: 'a', Value: 's' }], NextToken: 't1' })
+      .resolvesOnce({ Items: [{ Key: 'acme', Value: 'c:abc' }] });
+    expect(await edge().list()).toEqual([
+      { key: 'a', value: 's' },
+      { key: 'acme', value: 'c:abc' },
+    ]);
+    expect(kvs.commandCalls(ListKeysCommand).map((c) => c.args[0].input)).toEqual([
+      { KvsARN: ARN, MaxResults: 50 },
+      { KvsARN: ARN, MaxResults: 50, NextToken: 't1' },
+    ]);
+  });
+
+  it('returns [] for an empty store', async () => {
+    kvs.on(ListKeysCommand).resolves({});
+    expect(await edge().list()).toEqual([]);
   });
 });
 

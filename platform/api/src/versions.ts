@@ -3,18 +3,17 @@ import { CopyObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectComman
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { canPublishAtAll, type Caller } from './auth.js';
 import { s3 } from './aws-clients.js';
-import { publishCatalog } from './catalog.js';
 import { contentTypeFor } from './content-type.js';
 import { canEdit, forbidden, loadVisibleDeck } from './deck-access.js';
 import { reconcileRoute } from './deck-route.js';
 import { isDeckRelativePath } from './decks.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
+import { publishListings } from './listings.js';
 import { manifestKey, readManifest, readManifestText, type ManifestEntry } from './manifest.js';
 import { mapLimit } from './map-limit.js';
 import { parsePresentationMd } from './metadata.js';
 import { badRequest, objectBody, type Deps, type RouteContext, type RouteResult } from './route.js';
-import { publishSitemap } from './sitemap.js';
 import { STATIC_PREFIXES } from './slug.js';
 import {
   allOf,
@@ -32,6 +31,8 @@ const S3_CONCURRENCY = 32;
 const PRESIGN_SECONDS = 15 * 60;
 // Only the edge key carries the vid; browsers see the stable /<slug>/ URL, so they must revalidate.
 const DECK_OBJECT_CACHE = 'public, max-age=600, s-maxage=31536000';
+// No shared-cache storage: a proxy must not serve a customer deck without the cookie.
+const CUSTOMER_DECK_OBJECT_CACHE = 'private, max-age=600';
 const SHORT_CACHE = 'public, max-age=300';
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 // v4 only: its leading 8 hex are random, which the vid relies on (v7 starts with a timestamp).
@@ -227,8 +228,7 @@ async function finishCommit(slug: string, vid: string, manifest: ManifestEntry[]
   const md = manifest.find((e) => e.path === '_presentation.md');
   if (md) await applyPresentationMeta(slug, vid, md.sha256);
   await reconcileRoute(slug, deps);
-  await publishSitemap();
-  await publishCatalog();
+  await publishListings(deps.edgeMap);
 }
 
 async function repeatCommit(version: VersionItem, deps: Deps): Promise<RouteResult> {
@@ -284,7 +284,7 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
   const manifestJson = JSON.stringify(manifest);
   await claimVid(slug, vid, manifestJson);
   // A losing commit leaves this prefix orphaned; it is never routed.
-  await copyBlobs(manifest, `decks/${slug}/${vid}/`, DECK_OBJECT_CACHE);
+  await copyBlobs(manifest, `decks/${slug}/${vid}/`, deck.customer ? CUSTOMER_DECK_OBJECT_CACHE : DECK_OBJECT_CACHE);
 
   const version: VersionItem = {
     slug,

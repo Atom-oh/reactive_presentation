@@ -1,14 +1,11 @@
-import { PutObjectCommand } from '@aws-sdk/client-s3';
-import { s3 } from './aws-clients.js';
-import { requiredEnv } from './env.js';
-import { listDecks, type DeckItem } from './store.js';
+import type { DeckItem } from './store.js';
 
 export type CatalogEntry = Pick<
   DeckItem,
   'slug' | 'title' | 'description' | 'tags' | 'icon' | 'entry' | 'duration' | 'level' | 'date' | 'updatedAt'
 >;
 
-// Explicit pick: owner, editors, event and audience must never reach the public catalog.
+// Explicit pick: owner, editors, event, audience and customer must never reach a catalog.
 const toEntry = (d: DeckItem): CatalogEntry => ({
   slug: d.slug,
   title: d.title,
@@ -30,20 +27,10 @@ function compareEntries(a: CatalogEntry, b: CatalogEntry): number {
   return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
 }
 
-export async function buildCatalog(): Promise<CatalogEntry[]> {
-  const live = await listDecks();
-  return live.filter((d) => d.headVid).map(toEntry).sort(compareEntries);
-}
-
-export async function publishCatalog(): Promise<void> {
-  const body = JSON.stringify(await buildCatalog());
-  await s3().send(
-    new PutObjectCommand({
-      Bucket: requiredEnv('BUCKET'),
-      Key: 'meta/catalog.json',
-      Body: body,
-      ContentType: 'application/json',
-      CacheControl: 'public, max-age=60',
-    }),
-  );
+/** Decks with a head version in one listing (`undefined` is the public one), newest first. */
+export function catalogEntries(decks: DeckItem[], customer: string | undefined): CatalogEntry[] {
+  return decks
+    .filter((d) => d.headVid && d.customer === customer)
+    .map(toEntry)
+    .sort(compareEntries);
 }

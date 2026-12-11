@@ -1,10 +1,3 @@
-import { PutObjectCommand } from '@aws-sdk/client-s3';
-import { s3 } from './aws-clients.js';
-import { requiredEnv } from './env.js';
-import { listDecks } from './store.js';
-
-const DEFAULT_BASE_URL = 'https://presentation.atomai.click';
-
 const byCodeUnit = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 const xmlEscape = (s: string) =>
@@ -29,18 +22,4 @@ export function buildSitemap(decks: { slug: string; entry: string }[], baseUrl: 
     '</urlset>',
     '',
   ].join('\n');
-}
-
-/** Rewrites `meta/sitemap.xml` from the live decks (a head version, not deleted or taken down). */
-export async function publishSitemap(): Promise<void> {
-  const decks = (await listDecks()).filter((d) => d.headVid);
-  await s3().send(
-    new PutObjectCommand({
-      Bucket: requiredEnv('BUCKET'),
-      Key: 'meta/sitemap.xml',
-      Body: buildSitemap(decks, process.env.BASE_URL || DEFAULT_BASE_URL),
-      ContentType: 'application/xml',
-      CacheControl: 'public, max-age=300',
-    }),
-  );
 }

@@ -40,6 +40,52 @@ function hasDotDotSegment(uri) {
 
 const NOT_FOUND = { statusCode: 404, statusDescription: 'Not Found' };
 
+async function kvsValue(key) {
+  if (key === '') return null;
+  try {
+    return await kvs.get(key);
+  } catch (e) {
+    return null;
+  }
+}
+
+function withIndex(path) {
+  return path.endsWith('/') ? path + 'index.html' : path;
+}
+
+// Value `c:<hash>`: the cookie `rp_c_<customer>` must hold <hash>; only the customer's own decks and static keys are reachable.
+async function customerRequest(request, customer, hash, rest) {
+  const cookie = request.cookies ? request.cookies['rp_c_' + customer] : undefined;
+  if (!cookie || cookie.value !== hash) {
+    request.uri = '/hub/customer-gate.html';
+    return request;
+  }
+  if (rest === '/' || rest === '/index.html') {
+    request.uri = '/hub/customer.html';
+    return request;
+  }
+  if (rest === '/catalog.json') {
+    request.uri = '/meta/customers/' + customer + '/catalog.json';
+    return request;
+  }
+
+  const slash = rest.indexOf('/', 1);
+  const second = rest.slice(1, slash === -1 ? rest.length : slash);
+  const value = await kvsValue(second);
+  if (value === 's') {
+    if (hasHiddenSegment(request.uri)) return NOT_FOUND;
+    request.uri = '/static' + withIndex(rest);
+    return request;
+  }
+  const own = 'p:' + customer + ':';
+  if (typeof value === 'string' && value.indexOf(own) === 0 && value.length > own.length) {
+    if (isMarkdown(request.uri) || hasHiddenSegment(request.uri)) return NOT_FOUND;
+    request.uri = '/decks/' + second + '/' + value.slice(own.length) + withIndex(slash === -1 ? '/' : rest.slice(slash));
+    return request;
+  }
+  return NOT_FOUND;
+}
+
 async function handler(event) {
   const request = event.request;
   const uri = request.uri;
@@ -58,13 +104,9 @@ async function handler(event) {
   const first = uri.slice(1, slash === -1 ? uri.length : slash);
   const rest = slash === -1 ? '/' : uri.slice(slash);
 
-  let value = null;
-  if (first !== '') {
-    try {
-      value = await kvs.get(first);
-    } catch (e) {
-      value = null;
-    }
+  const value = await kvsValue(first);
+  if (typeof value === 'string' && value.indexOf('c:') === 0 && value.length > 2) {
+    return customerRequest(request, first, value.slice(2), rest);
   }
 
   let prefix = '/hub';

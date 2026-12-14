@@ -54,6 +54,25 @@ const deploymentTo = (prefix: string) => {
 };
 
 describe('PlatformStack', () => {
+  it('only attaches the production alias with an explicit CloudFront certificate', () => {
+    const arn = 'arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789abc';
+    template.hasResourceProperties('AWS::CloudFront::Distribution', {
+      DistributionConfig: { Aliases: Match.absent() },
+    });
+    expect(() => synth({ ...CONTEXT, productionCertificateArn: arn.replace('us-east-1', 'ap-northeast-2') }))
+      .toThrow(/us-east-1/);
+    expect(() => synth({ ...CONTEXT, productionCertificateArn: arn, baseUrl: 'https://staging.example.com' }))
+      .toThrow(/baseUrl/);
+    const production = synth({ ...CONTEXT, productionCertificateArn: arn }).template;
+    production.hasResourceProperties('AWS::CloudFront::Distribution', {
+      DistributionConfig: {
+        Aliases: ['presentation.atomai.click'],
+        ViewerCertificate: { AcmCertificateArn: arn, SslSupportMethod: 'sni-only' },
+      },
+    });
+    production.resourceCountIs('AWS::Route53::RecordSet', 0);
+  }, 180_000);
+
   it('fails with a clear error when userPoolId context is missing', () => {
     expect(() => synth({ authDomain: 'example-auth' })).toThrow(/userPoolId/);
   });

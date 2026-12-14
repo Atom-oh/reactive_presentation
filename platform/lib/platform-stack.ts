@@ -29,6 +29,9 @@ export class PlatformStack extends Stack {
     const baseUrl = this.optionalContext('baseUrl') ?? DEFAULT_BASE_URL;
     const publisherGroup = this.optionalContext('publisherGroup');
     const certificateArn = this.optionalContext('productionCertificateArn');
+    if (certificateArn && baseUrl !== DEFAULT_BASE_URL) {
+      throw new Error(`productionCertificateArn requires baseUrl ${DEFAULT_BASE_URL}`);
+    }
     if (certificateArn && !/^arn:aws:acm:us-east-1:\d{12}:certificate\/[a-f0-9-]+$/.test(certificateArn)) {
       throw new Error('productionCertificateArn must be a us-east-1 ACM certificate ARN');
     }

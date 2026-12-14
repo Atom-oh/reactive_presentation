@@ -61,6 +61,8 @@ describe('PlatformStack', () => {
     });
     expect(() => synth({ ...CONTEXT, productionCertificateArn: arn.replace('us-east-1', 'ap-northeast-2') }))
       .toThrow(/us-east-1/);
+    expect(() => synth({ ...CONTEXT, productionCertificateArn: arn, baseUrl: 'https://staging.example.com' }))
+      .toThrow(/baseUrl/);
     const production = synth({ ...CONTEXT, productionCertificateArn: arn }).template;
     production.hasResourceProperties('AWS::CloudFront::Distribution', {
       DistributionConfig: {

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unicodedata
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -39,6 +40,19 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(entries[1], {'path': 'b/01.html', 'sha256': hashlib.sha256(b'one').hexdigest(), 'size': 3})
         self.assertEqual(entries[0]['size'], 0)
         self.assertEqual(manifest.scan(self.root), entries)  # stable
+
+    def test_unreadable_asset_folder_aborts_the_scan(self):
+        write(self.root, 'index.html')
+        write(self.root, 'images/logo.png')
+        scandir = os.scandir
+
+        def deny_images(path):
+            if Path(path).name == 'images':
+                raise PermissionError(13, 'Permission denied', path)
+            return scandir(path)
+
+        with patch('os.scandir', side_effect=deny_images), self.assertRaisesRegex(CliError, 'images'):
+            manifest.scan(self.root)
 
     def test_skips_a_git_file_from_a_worktree(self):
         write(self.root, '.git', b'gitdir: /elsewhere')

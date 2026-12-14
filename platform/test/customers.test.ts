@@ -89,6 +89,7 @@ afterAll(() => {
   s3.restore();
 });
 beforeEach(() => {
+  vi.stubEnv('PUBLISHER_GROUP', '');
   ddb.reset();
   s3.reset();
   decks = new Map();
@@ -111,6 +112,15 @@ beforeEach(() => {
   }));
   s3.on(PutObjectCommand).resolves({});
   handle = createHandler({ verifier, edgeMap: edgeMap satisfies EdgeMap });
+});
+
+it('restricts password-free customer discovery to publishers and admins when configured', async () => {
+  vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+  kvs.set('acme', ACME);
+  for (const path of ['/api/v1/customers', '/api/v1/customers/acme/catalog']) {
+    expect((await call('GET', path, 'user')).statusCode).toBe(403);
+    expect((await call('GET', path, 'admin')).statusCode).toBe(200);
+  }
 });
 
 describe('authentication', () => {
@@ -139,7 +149,7 @@ describe('PUT /api/v1/admin/customers/{customer}', () => {
     const catalog = s3Put('meta/customers/acme/catalog.json');
     expect(catalog).toHaveLength(1);
     expect(JSON.parse(String(catalog[0].Body))).toEqual([]);
-    expect(catalog[0].CacheControl).toBe('private, max-age=60');
+    expect(catalog[0].CacheControl).toBe('private, no-store');
 
     expect(r.body).not.toContain(PASSWORD);
     expect(logged).not.toContain(PASSWORD);

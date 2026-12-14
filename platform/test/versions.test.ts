@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import {
   CloudFrontKeyValueStoreClient,
   ConflictException,
@@ -12,6 +12,7 @@ import { CopyObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectComman
 import {
   DynamoDBDocumentClient,
   GetCommand,
+  PutCommand,
   QueryCommand,
   ScanCommand,
   TransactWriteCommand,
@@ -23,6 +24,7 @@ import type { IdTokenVerifier } from '../api/src/auth.js';
 import { createEdgeMap, type EdgeMap } from '../api/src/edge-map.js';
 import { createHandler, type FunctionUrlRequest } from '../api/src/handler.js';
 import type { DeckItem, VersionItem } from '../api/src/store.js';
+import { cliLoopback } from './cli-loopback.js';
 import { conditionHolds } from './fake-condition.js';
 
 const ddb = mockClient(DynamoDBDocumentClient);
@@ -326,11 +328,11 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
       CopySource: `${BUCKET}/blobs/${files[1].sha256}`,
       MetadataDirective: 'REPLACE',
       ContentType: 'text/css; charset=utf-8',
-      CacheControl: 'public, max-age=600, s-maxage=31536000',
+      CacheControl: 'public, max-age=0, must-revalidate, s-maxage=31536000',
     });
     expect(byPath[`decks/deck-a/${vid}/index.html`].ContentType).toBe('text/html; charset=utf-8');
     expect(copies()).toHaveLength(3);
-    expect(copies().every((c) => c.CacheControl === 'public, max-age=600, s-maxage=31536000')).toBe(true);
+    expect(copies().every((c) => c.CacheControl === 'public, max-age=0, must-revalidate, s-maxage=31536000')).toBe(true);
 
     const [manifestPut] = puts(`manifests/deck-a/${vid}.json`);
     expect(manifestPut.args[0].input.ContentType).toBe('application/json');
@@ -375,11 +377,11 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     expect(r.statusCode).toBe(201);
     expect(kvs.get('deck-a')).toBe(`p:acme:${r.json.vid}`);
     expect(copies()).toHaveLength(3);
-    expect(copies().every((c) => c.CacheControl === 'private, max-age=600')).toBe(true);
+    expect(copies().every((c) => c.CacheControl === 'private, no-store')).toBe(true);
     expect(JSON.parse(String(puts('meta/catalog.json')[0].args[0].input.Body))).toEqual([]);
     expect(String(puts('meta/sitemap.xml')[0].args[0].input.Body)).not.toContain('deck-a');
     const [acme] = puts('meta/customers/acme/catalog.json');
-    expect(acme.args[0].input.CacheControl).toBe('private, max-age=60');
+    expect(acme.args[0].input.CacheControl).toBe('private, no-store');
     expect(JSON.parse(String(acme.args[0].input.Body)).map((e: { slug: string }) => e.slug)).toEqual(['deck-a']);
   });
 
@@ -864,3 +866,88 @@ describe('POST /api/v1/admin/static', () => {
     expect(r.json.code).toBe('bad_request');
   });
 });
+
+it('publishes and replaces legacy and HTML v1 decks through the CLI, API and viewer router', async () => {
+  vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+  ddb.on(PutCommand).callsFake(async ({ Item }) => {
+    decks.set(Item.slug, structuredClone(Item));
+    return {};
+  });
+  vi.mocked(edgeMap.get).mockImplementation(async (key) => kvs.get(key));
+  vi.mocked(edgeMap.list).mockImplementation(async () => Array.from(kvs, ([key, value]) => ({ key, value })));
+  for (const customer of ['acme', 'beta']) {
+    const response = await handle(req('PUT', '/api/v1/admin/customers/' + customer, 'admin', { password: customer + '-sample' }));
+    expect(response.statusCode).toBe(200);
+  }
+  const source = readFileSync(new URL('../lib/edge/router.js', import.meta.url), 'utf8');
+  const router = new Function('cf', source.replace("import cf from 'cloudfront';", '') + '\nreturn handler;')({
+    kvs: () => edgeMap,
+  });
+  async function read(uri: string, customer?: string, password = customer + '-sample') {
+    const cookies = customer ? { ['rp_c_' + customer]: { value: sha('remarp-customer:' + customer + ':' + password) } } : {};
+    const route = await router({ request: { uri, querystring: {}, cookies } });
+    if (route.uri === '/hub/customer-gate.html') return 'gate';
+    return objects.get(route.uri?.slice(1))?.body;
+  }
+
+  const cli = await cliLoopback(handle, putBlob);
+  try {
+    const framework = cli.root + '/framework';
+    mkdirSync(framework + '/4.0', { recursive: true });
+    writeFileSync(framework + '/4.0/remarp.js', '// sample runtime');
+    writeFileSync(framework + '/4.0/theme.css', 'body{}');
+    for (const customer of [undefined, 'acme', 'beta']) {
+      for (const format of ['legacy', 'v1']) {
+        const slug = (customer ?? 'public') + '-' + format;
+        const folder = cli.root + '/' + slug;
+        const url = (customer ? '/' + customer : '') + '/' + slug + '/';
+        const args = [folder, ...(customer ? ['--customer', customer] : [])];
+        const script = format === 'v1' ? '_fw/4.0/remarp.js' : 'common/slide-framework.js';
+        const html = format === 'v1'
+          ? '<html data-rp-format="1" data-rp-fw="4.0"><head><link rel="stylesheet" href="_fw/4.0/theme.css">' +
+            '<meta name="rp:logo" content="images/logo.svg"><script src="_fw/4.0/remarp.js" defer></script></head></html>'
+          : '<html><img src="./images/logo.svg"><script src="./common/slide-framework.js"></script></html>';
+        mkdirSync(folder + '/images', { recursive: true });
+        writeFileSync(folder + '/index.html', html);
+        if (format === 'v1') args.push('--framework-root', framework);
+        else {
+          mkdirSync(folder + '/common');
+          writeFileSync(folder + '/' + script, '// sample runtime');
+        }
+        expect(await read(url, customer)).toBeUndefined();
+        for (const rev of [1, 2]) {
+          const logo = '<svg xmlns="http://www.w3.org/2000/svg"><title>' + slug + rev + '</title></svg>';
+          writeFileSync(folder + '/images/logo.svg', logo);
+          const result = await cli.publish(...args);
+          expect(result.stdout).toContain('URL: ' + cli.base + url);
+          expect(decks.get(slug)?.headRev).toBe(rev);
+          expect(await read(url, customer)).toBe(html);
+          expect(await read(url + script, customer)).toBe('// sample runtime');
+          expect(await read(url + 'images/logo.svg', customer)).toBe(logo);
+          if (customer) {
+            const other = customer === 'acme' ? 'beta' : 'acme';
+            for (const path of ['', script, 'images/logo.svg']) {
+              expect(await read(url + path)).toBe('gate');
+              expect(await read(url + path, customer, 'wrong')).toBe('gate');
+              expect(await read(url + path, other)).toBe('gate');
+              expect(await read('/' + other + '/' + slug + '/' + path, other)).toBeUndefined();
+              expect(await read('/' + slug + '/' + path)).toBeUndefined();
+            }
+            expect(objects.get('meta/catalog.json')?.body).not.toContain(slug);
+            expect(objects.get('meta/sitemap.xml')?.body).not.toContain(slug);
+            expect(await read('/' + customer + '/catalog.json', customer)).toContain(slug);
+          }
+        }
+        const previous = await read(url + 'images/logo.svg', customer);
+        const failure = await commit({ baseRev: 2, requestId: RID_A, files: [
+          { path: 'index.html', sha256: sha(html) }, { path: 'images/logo.svg', sha256: sha('missing') },
+        ] }, 'publisher', slug);
+        expect(failure.json.code).toBe('missing_blob');
+        expect(await read(url + 'images/logo.svg', customer)).toBe(previous);
+        expect(decks.get(slug)?.headRev).toBe(2);
+      }
+    }
+  } finally {
+    cli.close();
+  }
+}, 30000);

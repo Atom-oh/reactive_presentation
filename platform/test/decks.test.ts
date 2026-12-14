@@ -411,6 +411,16 @@ describe('GET /api/v1/decks/{slug}/files', () => {
     seedVersion('deck-a', 2, 'v2-bbbbbbbb', files);
   });
 
+  it('checks the publisher group before revealing customer metadata or signing downloads', async () => {
+    vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+    decks.get('deck-a')!.customer = 'acme';
+    for (const suffix of ['', '/files']) {
+      const path = '/api/v1/decks/deck-a' + suffix;
+      expect((await call('GET', path, { token: 'stranger' })).statusCode).toBe(403);
+      expect((await call('GET', path, { token: 'admin' })).statusCode).toBe(200);
+    }
+  });
+
   it('returns one presigned GET per manifest entry of the head version, .md included', async () => {
     const r = await call('GET', '/api/v1/decks/deck-a/files', { token: 'stranger' });
     expect(r.statusCode).toBe(200);
@@ -813,7 +823,7 @@ describe('customer listings', () => {
     const key = `meta/customers/${customer}/catalog.json`;
     const puts = s3.commandCalls(PutObjectCommand).filter((c) => c.args[0].input.Key === key);
     expect(puts.length).toBeGreaterThan(0);
-    expect(puts.at(-1)!.args[0].input.CacheControl).toBe('private, max-age=60');
+    expect(puts.at(-1)!.args[0].input.CacheControl).toBe('private, no-store');
     return JSON.parse(String(puts.at(-1)!.args[0].input.Body));
   };
 

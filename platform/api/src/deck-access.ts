@@ -1,10 +1,15 @@
-import type { Caller } from './auth.js';
+import { canPublishAtAll, type Caller } from './auth.js';
 import { HttpError } from './http-error.js';
 import { validateSlug } from './slug.js';
 import { getDeck, type DeckItem } from './store.js';
 
 export const notFound = () => new HttpError(404, 'not_found');
 export const forbidden = () => new HttpError(403, 'forbidden');
+
+// The API bypasses the viewer password and can issue direct S3 download URLs.
+export function requireCustomerReader(caller: Caller): void {
+  if (!caller.isAdmin && !canPublishAtAll(caller, process.env.PUBLISHER_GROUP)) throw forbidden();
+}
 
 export const isOwner = (d: DeckItem, c: Caller) => d.ownerSub === c.sub;
 export const isEditor = (d: DeckItem, c: Caller) => d.editors.includes(c.sub);
@@ -24,5 +29,6 @@ export async function loadDeck(slug: string): Promise<DeckItem> {
 export async function loadVisibleDeck(slug: string, caller: Caller): Promise<DeckItem> {
   const deck = await loadDeck(slug);
   if (deck.takenDown && !isPrivileged(deck, caller)) throw notFound();
+  if (deck.customer) requireCustomerReader(caller);
   return deck;
 }

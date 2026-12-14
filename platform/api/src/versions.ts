@@ -30,9 +30,9 @@ import {
 const S3_CONCURRENCY = 32;
 const PRESIGN_SECONDS = 15 * 60;
 // Only the edge key carries the vid; browsers see the stable /<slug>/ URL, so they must revalidate.
-const DECK_OBJECT_CACHE = 'public, max-age=600, s-maxage=31536000';
-// No shared-cache storage: a proxy must not serve a customer deck without the cookie.
-const CUSTOMER_DECK_OBJECT_CACHE = 'private, max-age=600';
+const DECK_OBJECT_CACHE = 'public, max-age=0, must-revalidate, s-maxage=31536000';
+// Even a private browser cache must go through the password gate on the next visit.
+const CUSTOMER_DECK_OBJECT_CACHE = 'private, no-store';
 const SHORT_CACHE = 'public, max-age=300';
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 // v4 only: its leading 8 hex are random, which the vid relies on (v7 starts with a timestamp).

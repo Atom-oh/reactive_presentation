@@ -210,6 +210,20 @@ describe('router: customer paths', () => {
     expect(await uri('/cust-a/')).toBe('/hub/cust-a/index.html');
     expect(await uriWith('/cust-a/01-intro.html', OK)).toBe('/hub/cust-a/01-intro.html');
   });
+  it('allows only pinned framework files at the deck root, after customer authentication', async () => {
+    for (const file of ['theme.css', 'remarp.js', 'parts.html', 'contract.json', 'slide-renderer.js', 'export-utils.js']) {
+      const path = '/_fw/4.0/' + file;
+      expect(await uri('/vllm-on-eks' + path)).toBe('/decks/vllm-on-eks/v2-22222222' + path);
+      expect(await uriWith('/acme/cust-a' + path, OK)).toBe('/decks/cust-a/v1-aaaaaaaa' + path);
+      expect(await uriWith('/acme/cust-a' + path, BETA)).toBe('/hub/customer-gate.html');
+      expect(await statusWith('/beta/cust-a' + path, BETA)).toBe(404);
+    }
+    for (const path of ['_fw/4.0/notes.md', '_fw/4.0/private.js', '_fw/4.0/.env', '_fw/4.0/%2e%2e/remarp.js',
+      '_fw/4.1/theme.css', 'other/_fw/4.0/remarp.js', '%5ffw/4.0/remarp.js']) {
+      expect(await status('/vllm-on-eks/' + path)).toBe(404);
+      expect(await statusWith('/acme/cust-a/' + path, OK)).toBe(404);
+    }
+  });
   it('redirects an extensionless customer path first', async () => {
     expect(await redirect('/acme')).toEqual({ statusCode: 301, location: '/acme/' });
     expect(await redirect('/acme/cust-a')).toEqual({ statusCode: 301, location: '/acme/cust-a/' });

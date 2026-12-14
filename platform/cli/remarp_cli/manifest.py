@@ -5,6 +5,7 @@ import hashlib
 import os
 import sys
 import unicodedata
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -96,7 +97,12 @@ def scan_files(folder: Path) -> List[ScannedFile]:
         raise CliError('%s is not a folder' % folder)
     root = os.path.realpath(str(folder))
     found: List[Tuple[str, str]] = []  # (raw relative path, disk path)
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def scan_error(error: OSError) -> None:
+        # os.walk otherwise silently drops unreadable asset folders from a new revision.
+        raise CliError('cannot scan %s: %s' % (error.filename or root, error.strerror or error)) from error
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=scan_error):
         rel_dir = os.path.relpath(dirpath, root)
         for d in list(dirnames):
             if d in SKIP_DIRS:
@@ -129,6 +135,58 @@ def scan_files(folder: Path) -> List[ScannedFile]:
         sha256, size = _hash_file(Path(disk))
         out.append(ScannedFile(unicodedata.normalize('NFC', rel), sha256, size, source=Path(disk)))
     return sorted(out, key=lambda f: f.path)
+
+
+class _DeckHeader(HTMLParser):
+    version: Optional[str] = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'html':
+            attributes = dict(attrs)
+            if attributes.get('data-rp-format') == '1':
+                self.version = attributes.get('data-rp-fw') or ''
+
+
+def include_framework(files: List[ScannedFile], root: Optional[Path]) -> None:
+    """Bundle the shared HTML v1 runtime without changing the local deck."""
+    entries = {f.path: f for f in files}
+    if 'index.html' not in entries:
+        return
+    header = _DeckHeader()
+    html = entries['index.html'].read()
+    if b'data-rp-format' not in html.lower():
+        return
+    header.feed(html.decode('utf-8', errors='replace'))
+    if header.version is None:
+        return
+    if header.version != '4.0':
+        raise CliError('unsupported HTML v1 framework version: %r' % header.version)
+    prefix = '_fw/4.0/'
+    if root is not None:
+        base = (root / '4.0').resolve()
+        if base.parent != root.resolve() or not base.is_dir():
+            raise CliError('expected a framework directory at %s/4.0' % root)
+        for name in ('remarp.js', 'theme.css', 'contract.json', 'parts.html', 'slide-renderer.js', 'export-utils.js'):
+            source = base / name
+            if source.is_symlink():
+                raise CliError('refusing framework symlink: %s' % source)
+            if not source.is_file():
+                continue
+            try:
+                digest, size = _hash_file(source)
+            except OSError as error:
+                raise CliError('cannot read %s: %s' % (source, error)) from error
+            path = prefix + name
+            if path in entries and entries[path].sha256 != digest:
+                raise CliError('local %s differs from the shared framework' % path)
+            entries[path] = ScannedFile(path, digest, size, source=source)
+    for name in ('remarp.js', 'theme.css'):
+        if prefix + name not in entries or not entries[prefix + name].size:
+            raise CliError('missing %s%s for HTML v1; supply --framework-root <framework>' % (prefix, name))
+    clash = find_collision(entries)
+    if clash:
+        raise CliError('%s and %s would be the same file on macOS or Windows' % clash)
+    files[:] = sorted(entries.values(), key=lambda f: f.path)
 
 
 def scan(folder: Path) -> List[dict]:

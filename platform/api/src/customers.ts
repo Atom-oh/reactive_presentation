@@ -1,6 +1,6 @@
 import { catalogEntries } from './catalog.js';
 import { customerHash, customerValue, isCustomerValue, listCustomers } from './customer.js';
-import { forbidden, notFound } from './deck-access.js';
+import { forbidden, notFound, requireCustomerReader } from './deck-access.js';
 import { HttpError } from './http-error.js';
 import { publishListings } from './listings.js';
 import { objectBody, type RouteContext, type RouteResult } from './route.js';
@@ -46,7 +46,8 @@ export async function deleteCustomer(ctx: RouteContext): Promise<RouteResult> {
   return { status: 204 };
 }
 
-export async function getCustomers({ deps }: RouteContext): Promise<RouteResult> {
+export async function getCustomers({ caller, deps }: RouteContext): Promise<RouteResult> {
+  requireCustomerReader(caller);
   const decks = await listDecks();
   const names = await listCustomers(deps.edgeMap);
   const customers = names.map((name) => ({ name, decks: catalogEntries(decks, name).length }));
@@ -54,6 +55,7 @@ export async function getCustomers({ deps }: RouteContext): Promise<RouteResult>
 }
 
 export async function getCustomerCatalog(ctx: RouteContext): Promise<RouteResult> {
+  requireCustomerReader(ctx.caller);
   const name = await requireCustomer(ctx);
   return { status: 200, body: catalogEntries(await listDecks(), name) };
 }

@@ -102,7 +102,7 @@ describe('publishListings', () => {
     expect(acme).toMatchObject({
       Bucket: 'remarp-bucket',
       ContentType: 'application/json',
-      CacheControl: 'private, max-age=60',
+      CacheControl: 'private, no-store',
     });
     expect(slugs('meta/customers/acme/catalog.json')).toEqual(['cust-a']);
     expect(String(acme.Body)).not.toMatch(/customer|ownerSub|headVid/);
@@ -110,7 +110,7 @@ describe('publishListings', () => {
 
   it('writes [] for a customer whose only deck is taken down', async () => {
     await publishListings(edgeMap);
-    expect(put('meta/customers/beta/catalog.json')).toMatchObject({ Body: '[]', CacheControl: 'private, max-age=60' });
+    expect(put('meta/customers/beta/catalog.json')).toMatchObject({ Body: '[]', CacheControl: 'private, no-store' });
   });
 
   it('fails when the customer list cannot be read, so the caller retries', async () => {

@@ -48,6 +48,28 @@ class Base(unittest.TestCase):
 
 
 class PublishNewDeckTest(Base):
+    def test_html_v1_requires_runtime_before_any_requests_and_preserves_local_files(self):
+        folder = self.folder({'index.html': b'<html data-rp-format="1" data-rp-fw="4.0"></html>'})
+        root = self.folder({'4.0/remarp.js': b'// framework'}, 'framework')
+        with self.assertRaisesRegex(CliError, 'theme.css'):
+            publish.publish(self.api, folder, 'deck-a', framework_root=root)
+        self.assertEqual(self.api.calls, [])
+        (root / '4.0/theme.css').write_bytes(b'body{}')
+        (root / '4.0/unrelated.txt').write_bytes(b'private')
+        publish.publish(self.api, folder, 'deck-a', framework_root=root)
+        self.assertEqual(set(self.api.heads[('deck-a', 1)]),
+                         {'index.html', '_fw/4.0/remarp.js', '_fw/4.0/theme.css'})
+        self.assertFalse((folder / '_fw').exists())
+        with self.assertRaisesRegex(CliError, 'framework-root'):
+            publish.publish(self.api, folder, 'deck-a')
+        self.assertEqual(len(self.api.commits()), 1)
+        dest = self.tmp / 'pulled'
+        publish.pull(self.api, 'deck-a', dest)
+        self.assertEqual(publish.publish(self.api, dest, 'deck-a'), 1)
+        (dest / '_fw/4.0/remarp.js').write_bytes(b'changed')
+        with self.assertRaisesRegex(CliError, 'differs'):
+            publish.publish(self.api, dest, 'deck-a', framework_root=root)
+
     def test_creates_uploads_and_commits(self):
         folder = self.folder(dict(DECK, **{'_presentation.md': b'---\nremarp: true\ntitle: "Deck A: intro"\n---\n'}))
         rev = publish.publish(self.api, folder, 'deck-a')

@@ -109,6 +109,12 @@ platform/cli/remarp --base-url <base> logout
 
 `--base-url` may also come from `REMARP_BASE_URL`; the built-in default is the production URL. `publish` uploads the folder as it is (it does not build HTML) and refuses to overwrite hand fixes it cannot account for: changed `common/` files exit with code 3 unless you pass `--allow-common-changes`.
 
+For HTML v1 (`data-rp-format="1" data-rp-fw="4.0"`), include the runtime under `_fw/4.0/` in the deck or pass the shared framework parent directory. The CLI bundles the runtime in the version without modifying the local HTML or copying files into the source folder. Keep logos and other relative assets inside the deck. The edge allows only `remarp.js`, `theme.css`, `contract.json`, `parts.html`, `slide-renderer.js` and `export-utils.js` at that framework path, after any customer gate. A missing or empty core script or stylesheet stops CLI publication before upload.
+
+```sh
+platform/cli/remarp --base-url <base> publish ./deck-a --framework-root /path/to/framework --customer acme
+```
+
 Every `pull` and every successful `publish` leaves `.remarp-manifest.json` in the folder with the rev it holds (git ignores it, and `publish` never uploads it). `publish` only builds on that rev:
 
 - A folder pulled or published at rev N publishes as rev N+1 only while the head is still N. If someone published in between, it exits with code 4: pull the head into a new folder, reapply your changes there and publish that folder.
@@ -149,7 +155,7 @@ Import records the rev it left each deck at in `import-state.json`, next to the 
 
 A customer deck is served only under its customer's path and only to a browser that has entered the customer's password. Customer names follow the deck slug rules and share their namespace: a customer cannot take a deck's slug (deleted decks included), and a new deck cannot take a customer's name.
 
-An admin creates a customer, or changes its password, with `customer set`. It asks for the password twice without showing it; the password must be at least 8 characters. The platform keeps only a hash of it, so a forgotten password cannot be recovered, only set again. Setting a new password locks out every browser that entered the old one, except that pages a browser already opened can stay visible from its own cache for up to 10 minutes. `customer remove` refuses while the customer still has decks, taken-down ones included. Anyone signed in may list customers and their deck counts:
+An admin creates a customer, or changes its password, with `customer set`. It asks for the password twice without showing it; the password must be at least 8 characters. The platform keeps only a hash of it, so a forgotten password cannot be recovered, only set again. Once the new hash propagates, the next request must pass the new gate. Customer catalogs and deck files use `private, no-store`. `customer remove` refuses while the customer still has decks, taken-down ones included. The API lets signed-in publishers and admins list customers, read customer catalogs and download customer files without a viewer password. Set `publisherGroup` to restrict this access. By default every signed-in account is a publisher.
 
 ```bash
 platform/cli/remarp --base-url <base> customer set acme
@@ -195,7 +201,7 @@ Unit tests (no network): `python3 -B -m unittest discover -s platform/scripts -p
 A commit with identical content copies nothing, so a change to `contentTypeFor` (`api/src/content-type.ts`) or to a `Cache-Control` value reaches only files published afterwards. Existing objects keep their old headers until they are re-stamped in place (done by hand after the content-type change, and needed again after the deck cache change; no script is checked in):
 
 - For each object whose header changed, copy it onto itself with the new value: `aws s3api copy-object --bucket <bucket> --key <key> --copy-source '<bucket>/<url-encoded key>' --metadata-directive REPLACE --content-type '<type>' --cache-control '<value>'`. `REPLACE` drops the old metadata, so always pass both headers.
-- Which objects: everything under `decks/` gets `public, max-age=600, s-maxage=31536000`, except the decks of a customer, which get `private, max-age=600`; `static/`, `hub/` and `meta/robots.txt` get `public, max-age=300`. The type is `contentTypeFor` of the key's file name. Leave these alone:
+- Which objects: everything under `decks/` gets `public, max-age=0, must-revalidate, s-maxage=31536000`, except the decks of a customer, which get `private, no-store`; `static/`, `hub/` and `meta/robots.txt` get `public, max-age=300`. The type is `contentTypeFor` of the key's file name. Leave these alone:
   - `meta/sitemap.xml`, `meta/catalog.json` and `meta/customers/*/catalog.json`, rewritten by every publish;
   - `meta/config.json`, written by the deploy;
   - `hub/customer-gate.html` and `hub/customer.html`, written by the deploy with `no-store`, because they are served at customer URLs and a cached copy would outlive a password change.

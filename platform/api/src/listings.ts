@@ -41,7 +41,7 @@ export async function publishListings(edgeMap: EdgeMap): Promise<void> {
       `meta/customers/${customer}/catalog.json`,
       JSON.stringify(catalogEntries(decks, customer)),
       'application/json',
-      'private, max-age=60',
+      'private, no-store',
     );
   }
 }

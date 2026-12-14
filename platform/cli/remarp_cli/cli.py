@@ -78,7 +78,7 @@ def _publish(session: Session, args: argparse.Namespace) -> int:
     state = publish.read_state(folder)
     slug = args.slug or (state['slug'] if state else folder.resolve().name)
     publish.publish(Api(session), folder, slug, allow_common_changes=args.allow_common_changes,
-                    overwrite=args.overwrite, customer=args.customer)
+                    overwrite=args.overwrite, customer=args.customer, framework_root=args.framework_root)
     return 0
 
 
@@ -180,6 +180,7 @@ def _parser() -> argparse.ArgumentParser:
 
     pub = sub.add_parser('publish', parents=[common], help='upload a deck folder as its next version')
     pub.add_argument('dir', help='deck folder')
+    pub.add_argument('--framework-root', type=Path, help='shared framework directory containing 4.0/ for HTML v1')
     pub.add_argument('--slug', help='deck slug (default: the pulled slug, else the folder name)')
     pub.add_argument('--allow-common-changes', action='store_true',
                      help='publish even when common/ files differ from the head version')

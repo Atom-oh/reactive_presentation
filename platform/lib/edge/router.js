@@ -32,6 +32,14 @@ function hasHiddenSegment(uri) {
   return decoded === null || decoded.split('/').some((seg) => seg[0] === '.' || seg[0] === '_');
 }
 
+// HTML v1 pins a deck-local runtime. Keep the exception narrower than the _fw directory.
+function readableDeckPath(path) {
+  if (/^\/_fw\/4\.0\/(remarp\.js|theme\.css|contract\.json|parts\.html|slide-renderer\.js|export-utils\.js)$/.test(path)) {
+    return true;
+  }
+  return !isMarkdown(path) && !hasHiddenSegment(path);
+}
+
 // Defence in depth: never hand a `..` segment to any prefix (blobs/ holds private sources).
 function hasDotDotSegment(uri) {
   const decoded = decodedUri(uri);
@@ -79,8 +87,9 @@ async function customerRequest(request, customer, hash, rest) {
   }
   const own = 'p:' + customer + ':';
   if (typeof value === 'string' && value.indexOf(own) === 0 && value.length > own.length) {
-    if (isMarkdown(request.uri) || hasHiddenSegment(request.uri)) return NOT_FOUND;
-    request.uri = '/decks/' + second + '/' + value.slice(own.length) + withIndex(slash === -1 ? '/' : rest.slice(slash));
+    const path = slash === -1 ? '/' : rest.slice(slash);
+    if (!readableDeckPath(path)) return NOT_FOUND;
+    request.uri = '/decks/' + second + '/' + value.slice(own.length) + withIndex(path);
     return request;
   }
   return NOT_FOUND;
@@ -117,7 +126,7 @@ async function handler(event) {
   } else if (value === 'm') {
     prefix = '/meta';
   } else if (typeof value === 'string' && value.indexOf('d:') === 0 && value.length > 2) {
-    if (isMarkdown(uri) || hasHiddenSegment(uri)) return NOT_FOUND;
+    if (!readableDeckPath(rest)) return NOT_FOUND;
     prefix = '/decks/' + first + '/' + value.slice(2);
     path = rest;
   }

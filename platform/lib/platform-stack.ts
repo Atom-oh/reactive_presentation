@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Annotations, CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
+import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
@@ -27,6 +28,10 @@ export class PlatformStack extends Stack {
     const authPrefix = this.requiredContext('authDomain', "the user pool's managed login domain prefix");
     const baseUrl = this.optionalContext('baseUrl') ?? DEFAULT_BASE_URL;
     const publisherGroup = this.optionalContext('publisherGroup');
+    const certificateArn = this.optionalContext('productionCertificateArn');
+    if (certificateArn && !/^arn:aws:acm:us-east-1:\d{12}:certificate\/[a-f0-9-]+$/.test(certificateArn)) {
+      throw new Error('productionCertificateArn must be a us-east-1 ACM certificate ARN');
+    }
     const authDomain = `${authPrefix}.auth.${this.region}.amazoncognito.com`;
 
     const bucket = new s3.Bucket(this, 'Content', {
@@ -152,6 +157,8 @@ export class PlatformStack extends Stack {
     });
 
     const distribution = new cloudfront.Distribution(this, 'Cdn', {
+      domainNames: certificateArn ? [new URL(DEFAULT_BASE_URL).hostname] : undefined,
+      certificate: certificateArn ? acm.Certificate.fromCertificateArn(this, 'ProductionCertificate', certificateArn) : undefined,
       comment: 'Remarp presentation platform',
       httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
       // LIST access must never answer `/` with a bucket listing; the router maps it to /hub/index.html anyway.

@@ -45,6 +45,7 @@ Context values (`-c key=value`):
 | `authDomain` | yes | the pool's managed login domain prefix (the part before `.auth.<region>.amazoncognito.com`) |
 | `baseUrl` | no | public base URL used in the generated `sitemap.xml` (`robots.txt` is copied from the repository as is); defaults to `https://presentation.atomai.click` |
 | `publisherGroup` | no | when set, only members of this Cognito group may create or publish decks |
+| `productionCertificateArn` | production only | existing us-east-1 ACM certificate covering presentation.atomai.click. Include on every production synth, diff and deploy to retain the CloudFront alias. DNS is managed separately. |
 
 Check the template first (no AWS changes), then deploy with the output in a log and the exit code checked:
 
@@ -217,6 +218,6 @@ Deploying an older commit is different. Before deploying any commit from before 
 
 The S3 bucket and both DynamoDB tables (`RETAIN`) stay behind with the imported content. To remove them by hand: empty and delete the bucket, then delete the two tables. A later deploy does not reuse them: it creates a new, empty bucket and tables under new generated names, so delete the old ones by hand when you no longer need them.
 
-## Not in phase 1
+## Production cutover
 
-DNS cutover of `presentation.atomai.click` (Route 53 and the ACM certificate), the hub rebuild from the catalog, and the Mac app sign-in are separate plans.
+Check the current Route 53 CNAME and save its target and TTL. Deploy with `-c productionCertificateArn="${CERT_ARN:?}"` in addition to the existing context. Wait for CloudFront to reach Deployed. Verify TLS and the production host with curl --connect-to against the distribution, then check parity and authentication before changing the CNAME. Keep GitHub Pages available for rollback. If verification fails after switching, restore the previous CNAME and TTL and keep the alias during DNS propagation. The destroy command above is only for retiring an unused stack.

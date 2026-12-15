@@ -164,7 +164,7 @@ def deck_url(api: Any, slug: str, customer: Optional[str]) -> str:
 def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = False,
             request_id: Optional[str] = None, base_rev: Optional[int] = None, write_state: bool = True,
             overwrite: bool = False, customer: Optional[str] = None, framework_root: Optional[Path] = None) -> int:
-    """Publishes the folder byte for byte as the deck's next version; returns the head rev afterwards.
+    """Publishes the folder with its viewer runtime and returns the resulting head rev.
 
     The base is `base_rev`, else the folder's pulled rev, else the head only when the deck has none yet
     or `overwrite` is set; any other base than the head is refused, so no one's version is lost unseen.
@@ -173,6 +173,7 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
     folder = Path(folder)
     files = manifest.scan_files(folder)
     manifest.include_framework(files, framework_root)
+    manifest.include_mobile_viewer(files)
     if not files:
         raise CliError('%s has no files to publish' % folder)
     try:

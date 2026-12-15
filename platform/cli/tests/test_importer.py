@@ -294,6 +294,21 @@ class ImportStateTest(Base):
     def local(slug):
         return {p[len(slug) + 1:]: data for p, data in TREE.items() if p.startswith(slug + '/')}
 
+    def test_adopts_legacy_and_bundled_heads_without_bypassing_common_guard(self):
+        api = FakePlatform()
+        path = 'common/slide-framework.js'
+        source = b'class SlideFramework {}'
+        (self.root / 'deck-one' / path).write_bytes(source)
+        self.commit()
+        api.seed('deck-one', {**self.local('deck-one'), path: source})
+        self.assertEqual(self.run_import(api).exit_code, publish.EXIT_COMMON_CHANGED)
+        self.assertEqual(api.commits('deck-one'), [])
+        upgraded = self.run_import(api, allow_common_changes=True)
+        self.assertEqual(upgraded.published, {'deck-one': 2})
+        (self.xdg / 'remarp' / 'import-state.json').unlink()
+        self.assertIn('deck-one', self.run_import(api).unchanged)
+        self.assertEqual(len(api.commits('deck-one')), 1)
+
     def test_adopts_an_unrecorded_head_equal_to_the_local_folder(self):
         api = FakePlatform()
         api.seed('deck-one', self.local('deck-one'))

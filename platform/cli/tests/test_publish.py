@@ -48,6 +48,35 @@ class Base(unittest.TestCase):
 
 
 class PublishNewDeckTest(Base):
+    def test_viewer_is_bundled_once_and_protects_pulled_edits(self):
+        path = 'common/slide-framework.js'
+        source = b'class SlideFramework {}'
+        folder = self.folder({path: source, 'index.html': b'<html>deck</html>'})
+        publish.publish(self.api, folder, 'deck-a')
+        self.assertEqual((folder / path).read_bytes(), source)
+        dest = self.tmp / 'pull'
+        publish.pull(self.api, 'deck-a', dest)
+        runtime = (dest / path).read_bytes()
+        self.assertTrue(runtime.startswith(source))
+        self.assertEqual(runtime.count(b'remarp mobile viewer sha256:'), 1)
+        self.assertEqual(publish.publish(self.api, dest, 'deck-a'), 1)
+        (dest / path).write_bytes(runtime + b'// hand edit')
+        with self.assertRaisesRegex(CliError, 'modified mobile viewer'):
+            publish.publish(self.api, dest, 'deck-a', allow_common_changes=True)
+        self.assertEqual(len(self.api.commits()), 1)
+
+    def test_html_v1_pulled_viewer_accepts_the_same_shared_framework(self):
+        folder = self.folder({'index.html': b'<html data-rp-format="1" data-rp-fw="4.0"></html>'})
+        root = self.folder({'4.0/remarp.js': b'class SlideFramework {}', '4.0/theme.css': b'body{}'}, 'fw')
+        publish.publish(self.api, folder, 'deck-a', framework_root=root)
+        dest = self.tmp / 'pull'
+        publish.pull(self.api, 'deck-a', dest)
+        self.assertIn(b'remarp mobile viewer sha256:', (dest / '_fw/4.0/remarp.js').read_bytes())
+        self.assertEqual(publish.publish(self.api, dest, 'deck-a', framework_root=root), 1)
+        (root / '4.0/remarp.js').write_bytes(b'class SlideFramework { changed() {} }')
+        with self.assertRaisesRegex(CliError, 'differs'):
+            publish.publish(self.api, dest, 'deck-a', framework_root=root)
+
     def test_html_v1_requires_runtime_before_any_requests_and_preserves_local_files(self):
         folder = self.folder({'index.html': b'<html data-rp-format="1" data-rp-fw="4.0"></html>'})
         root = self.folder({'4.0/remarp.js': b'// framework'}, 'framework')

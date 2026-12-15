@@ -249,7 +249,10 @@ class ImportState:
 def _adopt(api: Any, folder: Path, slug: str, head_rev: int) -> int:
     """Accepts a head import never recorded (an earlier import) only when it holds exactly these files."""
     head, _ = publish.head_files(api, slug, head_rev)
-    if publish.local_files(manifest.scan_files(folder)) != head:
+    files = manifest.scan_files(folder)
+    if publish.local_files(files) != head:
+        manifest.include_mobile_viewer(files)
+    if publish.local_files(files) != head:
         raise publish.CommandExit(
             '%s: the platform head rev %d was not produced by import and differs from %s; nothing was '
             'published. Pull it (remarp pull %s <folder>) and reconcile it with the repository, or publish '
@@ -273,10 +276,9 @@ def _import_deck(api: Any, root: Path, card: HubCard, report: ImportReport, stat
     allow = allow_common_changes or head_rev == 0
     recorded = state.rev(card.slug)
     if recorded is None and head_rev > 0:
-        rev = _adopt(api, folder, card.slug, head_rev)
-    else:
-        rev = publish.publish(api, folder, card.slug, allow_common_changes=allow,
-                              base_rev=head_rev if recorded is None else recorded, write_state=False)
+        recorded = _adopt(api, folder, card.slug, head_rev)
+    rev = publish.publish(api, folder, card.slug, allow_common_changes=allow,
+                          base_rev=head_rev if recorded is None else recorded, write_state=False)
     state.record(card.slug, rev)
     if before and rev == head_rev:
         report.unchanged.append(card.slug)
@@ -347,6 +349,7 @@ def _scan_decks(root: Path, decks: List[HubCard], report: ImportReport) -> tuple
     for card in decks:
         try:
             scans[card.slug] = manifest.scan_files(root / card.slug)
+            manifest.include_mobile_viewer(scans[card.slug])
         except CliError as e:
             _fail(report, card.slug, str(e))
             continue

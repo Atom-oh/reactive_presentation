@@ -108,7 +108,13 @@ platform/cli/remarp --base-url <base> editors my-deck --remove <sub>
 platform/cli/remarp --base-url <base> logout
 ```
 
-`--base-url` may also come from `REMARP_BASE_URL`; the built-in default is the production URL. `publish` uploads the folder as it is (it does not build HTML) and refuses to overwrite hand fixes it cannot account for: changed `common/` files exit with code 3 unless you pass `--allow-common-changes`.
+`--base-url` may also come from `REMARP_BASE_URL`; the built-in default is the production URL. `publish` preserves local HTML and refuses to overwrite hand fixes it cannot account for. Changed `common/` files exit with code 3 unless you pass `--allow-common-changes`.
+
+### Mobile slide viewer
+
+The CLI bundles `cli/remarp_cli/mobile-viewer.js` at the end of each SlideFramework runtime in `common/slide-framework.js` or `_fw/4.0/remarp.js` during publish and import. CloudFront serves that same versioned object through the public or customer route. Touch viewers can swipe on the slide or in its margins. The source folder stays intact. A pull includes the bundled code. Edit the framework above the generated checksum marker, since the CLI replaces the verified tail on subsequent publications and rejects edits inside it.
+
+To roll out to an existing deck, pull its latest revision into an empty folder using the updated CLI, review the runtime and publish the pulled folder. Use `--allow-common-changes` for the legacy runtime after checking the diff. This creates a new version while preserving the current deck contents and customer assignment. Repeat for each slide deck. The checkpointless training documentation and standalone tables of contents use their own layouts. Existing versions and uploads through clients that bypass this CLI retain their supplied runtime.
 
 For HTML v1 (`data-rp-format="1" data-rp-fw="4.0"`), include the runtime under `_fw/4.0/` in the deck or pass the shared framework parent directory. The CLI bundles the runtime in the version without modifying the local HTML or copying files into the source folder. Keep logos and other relative assets inside the deck. The edge allows only `remarp.js`, `theme.css`, `contract.json`, `parts.html`, `slide-renderer.js` and `export-utils.js` at that framework path, after any customer gate. A missing or empty core script or stylesheet stops CLI publication before upload.
 

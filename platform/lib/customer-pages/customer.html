@@ -22,18 +22,21 @@
     color: var(--text-primary);
     font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", "Segoe UI", sans-serif;
     word-break: keep-all;
+    overflow-wrap: anywhere;
+    font-size: 14pt;
   }
   main { max-width: 1100px; margin: 0 auto; padding: 48px 24px; }
   h1 { margin: 0 0 32px; font-size: 1.8rem; }
   #status { color: var(--text-secondary); }
   #decks {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
     gap: 20px;
   }
   .card {
     display: flex;
     flex-direction: column;
+    min-width: 0;
     gap: 10px;
     padding: 24px;
     color: inherit;
@@ -44,9 +47,9 @@
     transition: border-color .15s;
   }
   .card:hover, .card:focus-visible { border-color: var(--border-focus); outline: none; }
-  .card h2 { margin: 0; font-size: 1.15rem; color: var(--accent-light); }
+  .card h2 { margin: 0; font-size: 1.2rem; color: var(--accent-light); }
   .card .description { margin: 0; color: var(--text-secondary); line-height: 1.5; }
-  .card .meta { display: flex; gap: 12px; margin-top: auto; font-size: .85rem; color: var(--text-secondary); }
+  .card .meta { display: flex; gap: 12px; margin-top: auto; font-size: 14pt; color: var(--text-secondary); }
 </style>
 </head>
 <body>

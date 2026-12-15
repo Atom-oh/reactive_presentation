@@ -46,6 +46,7 @@ export async function deleteCustomer(ctx: RouteContext): Promise<RouteResult> {
   if ((await listUndeletedDecks()).some((d) => d.customer === name)) {
     throw new HttpError(409, 'customer_has_decks', `${name} still has decks (taken-down ones included)`);
   }
+  await writeLogo(name, null);
   await ctx.deps.edgeMap.remove(name);
   return { status: 204 };
 }

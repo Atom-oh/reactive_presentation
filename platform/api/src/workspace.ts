@@ -111,7 +111,7 @@ body{margin:0}section{min-height:100svh;padding:8vw;box-sizing:border-box;scroll
 display:flex;flex-direction:column;justify-content:center;overflow-wrap:anywhere;background:linear-gradient(145deg,#242748,#10121c)}
 h1{font-size:1.9em;line-height:1.2;margin:.4em 0}p{white-space:pre-wrap;margin:0}small{color:#b4afff}
 @media (pointer:coarse) and (hover:none) {
-  html { height:100%; overflow:hidden; scroll-snap-type:none; }
+  html { font-size:clamp(14pt,2.2vw,42px); height:100%; overflow:hidden; scroll-snap-type:none; }
   body {
     display:flex;
     height:100vh;

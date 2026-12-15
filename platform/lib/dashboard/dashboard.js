@@ -132,7 +132,7 @@ async function historyView(slug) {
   link.href = deckPath(slug, deck.customer);
   link.rel = 'noopener noreferrer';
   link.target = '_blank';
-  link.textContent = audience(deck.customer) + ' / /' + slug + '/ ↗';
+  link.textContent = (deck.customer ? '고객용 ' : '전체 공개 ') + link.pathname + ' ↗';
   if (!deck.takenDown && deck.headRev) $('deckActions').append(link);
   if (me.isAdmin) {
     const toggle = document.createElement('button');

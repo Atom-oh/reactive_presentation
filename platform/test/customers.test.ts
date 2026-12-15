@@ -238,6 +238,7 @@ describe('DELETE /api/v1/admin/customers/{customer}', () => {
     expect(r.statusCode).toBe(204);
     expect(r.body).toBeUndefined();
     expect(edgeMap.remove).toHaveBeenCalledExactlyOnceWith('acme');
+    expect(s3Put('meta/customers/acme/logo.json')[0].Body).toBe('null');
     expect(kvs.has('acme')).toBe(false);
   });
 });

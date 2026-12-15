@@ -59,7 +59,7 @@
     }
 
     .hub-login {
-      display:inline-block; margin:1.25rem 0 1rem; padding:.7rem 1.25rem;
+      display:inline-block; font-size:max(1rem,14pt); margin:1.25rem 0 1rem; padding:.7rem 1.25rem;
       border-radius:8px; background:#fff; color:#242748; font-weight:600; text-decoration:none;
     }
     .hub-login:hover { background:#e6e3ff; }
@@ -83,12 +83,15 @@
     /* Responsive card grid — cards fill ~25vw at any resolution */
     .hub-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(min(100%, 25vw), 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, max(320px, 25vw)), 1fr));
       gap: 2rem;
     }
 
     /* Card design */
     .hub-card {
+      min-width: 0;
+      overflow-wrap: anywhere;
+      color: inherit;
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: 1rem;
@@ -127,7 +130,7 @@
     }
     .hub-card .card-desc {
       color: var(--text-secondary);
-      font-size: 0.9rem;
+      font-size: max(0.9rem, 14pt);
       line-height: 1.65;
       margin: 0;
     }
@@ -194,6 +197,15 @@
       stroke-width: 2;
       stroke-linecap: round;
       stroke-linejoin: round;
+    }
+
+    @media (max-width: 800px) {
+      .hub-hero h1 { font-size: clamp(2rem, 8vw, 3.2rem); }
+      .hub-hero p { max-width: 100%; }
+      .hub-grid { gap: 1.25rem; }
+      .hub-card { padding: 1.25rem; }
+      .hub-card .card-meta, .card-export { flex-wrap: wrap; }
+      .card-blocks .block-tag { white-space: normal; }
     }
 
     /* Page footer */

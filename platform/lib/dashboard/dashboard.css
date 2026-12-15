@@ -1,4 +1,4 @@
-:root { color-scheme:dark; font:16px/1.55 system-ui,sans-serif; color:#ebedf8; background:#0f1117; }
+:root { color-scheme:dark; font:14pt/1.55 system-ui,sans-serif; color:#ebedf8; background:#0f1117; }
 * { box-sizing:border-box; }
 [hidden] { display:none !important; }
 body,h1,h2,h3,p { word-break:keep-all; margin:0; overflow-wrap:anywhere; }
@@ -8,12 +8,12 @@ main { padding:28px 0 80px; }
 nav,.row,.tabs { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
 nav { min-height:80px; padding:12px 0; }
 nav a { font-size:1.25rem; color:white; font-weight:300; margin-right:auto; }
-a { color:#bbb6ff; text-decoration:none; }
+a { overflow-wrap:anywhere; color:#bbb6ff; text-decoration:none; }
 a:hover { text-decoration:underline; }
 h1 { font-size:clamp(1.55rem,4vw,2rem); letter-spacing:-.04em; }
 h2 { font-size:1.16rem; margin:34px 0 14px; }
 h3 { font-size:1.15rem; margin:10px 0 5px; }
-p,small,#name,#saved { color:#adb5cf; font-size:.94rem; }
+p,small,#name,#saved { color:#adb5cf; font-size:1rem; }
 p { margin:5px 0; }
 .tabs { border-bottom:1px solid #2d3250; margin-bottom:32px; }
 .tabs button { background:none; padding:10px 2px; border:0; border-radius:0; color:#adb5cf; }
@@ -22,7 +22,7 @@ p { margin:5px 0; }
 .row>:first-child { margin-right:auto; }
 .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(315px,100%),1fr)); gap:16px; }
 button,.button,input,textarea,select { font:inherit; border:1px solid #3a4061; background:#20243a; color:inherit; border-radius:9px; padding:10px 16px; }
-button,.button { cursor:pointer; font-size:.92rem; font-weight:600; display:inline-block; position:relative; }
+button,.button { cursor:pointer; font-size:1rem; font-weight:600; display:inline-block; position:relative; }
 button:hover,.button:hover,.button:focus-within { border-color:#a29bfe; background:#303657; }
 button:disabled,.button:has(:disabled) { opacity:.55; cursor:wait; }
 .primary { background:#b5afff; color:#141426; border-color:transparent; }
@@ -31,7 +31,7 @@ button:disabled,.button:has(:disabled) { opacity:.55; cursor:wait; }
 .card small { font-weight:500; color:#b8b1ff; }
 .card p { font-weight:400; }
 form { display:grid; grid-template-columns:1.6fr 1fr; gap:18px; margin:20px 0; }
-label { display:grid; gap:8px; font-size:.94rem; color:#d9dcee; min-width:0; }
+label { display:grid; gap:8px; font-size:1rem; color:#d9dcee; min-width:0; }
 input,textarea,select { min-width:0; max-width:100%; background:#171a29; }
 textarea { resize:vertical; line-height:1.65; }
 input[type=file] { position:absolute; opacity:0; inset:0; width:100%; cursor:pointer; }

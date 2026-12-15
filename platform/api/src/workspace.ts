@@ -80,7 +80,9 @@ export async function saveDraft(ctx: RouteContext): Promise<RouteResult> {
       ExpressionAttributeValues: revision ? { ':prior': revision } : undefined,
     }));
   } catch (error) {
-    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') throw conflict();
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+      throw revision ? conflict() : new HttpError(409, 'draft_exists');
+    }
     throw error;
   }
   return { status: 200, body: item };

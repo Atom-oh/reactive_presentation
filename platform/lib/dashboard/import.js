@@ -3,7 +3,7 @@ function inert(html) {
   const template = document.createElement('template');
   template.innerHTML = html;
   const root = template.content;
-  root.querySelectorAll('script,style,iframe,object,embed,aside,template,[hidden],[data-notes],.notes,.speaker-notes,.presenter-notes')
+  root.querySelectorAll('script,style,iframe,object,embed,aside,template,[hidden],[data-notes],[data-rp-notes],.notes,.rp-notes,.speaker-notes,.presenter-notes')
     .forEach(node => node.remove());
   return root;
 }
@@ -20,7 +20,7 @@ export async function importSlides(file) {
   if (/\.txt$/i.test(file.name)) draft.text = raw;
   if (/\.html?$/i.test(file.name)) {
     const root = inert(raw);
-    let slides = [...root.querySelectorAll('.slide,[data-slide]')];
+    let slides = [...root.querySelectorAll('.slide,.rp-slide,[data-slide],[data-rp-slide]')];
     if (!slides.length) slides = [...root.querySelectorAll('section')];
     draft.text = (slides.length ? slides : [root]).map(lines).filter(Boolean).join('\n---\n');
   }

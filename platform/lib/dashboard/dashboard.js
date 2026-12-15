@@ -57,21 +57,21 @@ function card(parent, label, title, detail, action) {
 }
 
 const deckPath = (slug, customer) => baseUrl + '/' + (customer ? customer + '/' : '') + slug + '/';
-const audience = customer => customer ? '고객 · ' + customer : '전체 공개';
+const audience = customer => customer ? '고객 / ' + customer : '전체 공개';
 
 async function refreshList() {
   workspace = await api('workspace');
   customers = workspace.canPublish || me.isAdmin ? (await api('customers')).customers : [];
   for (const id of ['drafts', 'decks', 'managed', 'clients', 'logoClient']) $(id).replaceChildren();
   for (const draft of workspace.drafts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) {
-    card('drafts', '비공개 · ' + new Date(draft.updatedAt).toLocaleDateString('ko-KR'), draft.title,
+    card('drafts', '비공개 / ' + new Date(draft.updatedAt).toLocaleDateString('ko-KR'), draft.title,
       '/' + draft.slug, async () => edit(await api('drafts/' + draft.slug)));
   }
   for (const deck of workspace.decks) {
     const role = deck.owned ? '소유자' : deck.editable ? '편집자' : '관리자';
     const state = deck.takenDown ? '게시 중단' : deck.headRev ? audience(deck.customer) : '게시 대기';
-    card(deck.editable ? 'decks' : 'managed', role + ' · ' + state, deck.title,
-      '/' + deck.slug + ' · 버전 ' + deck.headRev, () => historyView(deck.slug));
+    card(deck.editable ? 'decks' : 'managed', role + ' / ' + state, deck.title,
+      '/' + deck.slug + ' / 버전 ' + deck.headRev, () => historyView(deck.slug));
   }
   if (!$('drafts').childElementCount) $('drafts').textContent = '저장한 초안이 없습니다.';
   if (!$('decks').childElementCount) $('decks').textContent = '게시한 자료가 없습니다.';
@@ -81,7 +81,7 @@ async function refreshList() {
   if (me.isAdmin) {
     for (const customer of customers) {
       $('logoClient').add(new Option(customer.name, customer.name));
-      card('clients', '자료 ' + customer.decks + '개', '/' + customer.name + '/', '비밀번호 · 로고 관리', () => {
+      card('clients', '자료 ' + customer.decks + '개', '/' + customer.name + '/', '비밀번호 / 로고 관리', () => {
         $('customer').value = $('logoClient').value = customer.name;
         $('password').value = '';
         $('password').focus();
@@ -118,7 +118,7 @@ async function save() {
   revision = result.revision;
   dirty = false;
   $('slug').readOnly = true;
-  $('saved').textContent = '서버에 저장됨 · ' + new Date(result.updatedAt).toLocaleTimeString('ko-KR');
+  $('saved').textContent = '서버에 저장됨 / ' + new Date(result.updatedAt).toLocaleTimeString('ko-KR');
   return true;
 }
 
@@ -132,13 +132,13 @@ async function historyView(slug) {
   link.href = deckPath(slug, deck.customer);
   link.rel = 'noopener noreferrer';
   link.target = '_blank';
-  link.textContent = audience(deck.customer) + ' · /' + slug + '/ ↗';
+  link.textContent = audience(deck.customer) + ' / /' + slug + '/ ↗';
   if (!deck.takenDown && deck.headRev) $('deckActions').append(link);
   if (me.isAdmin) {
     const toggle = document.createElement('button');
     toggle.textContent = deck.takenDown ? '게시 재개' : '게시 중단';
     toggle.onclick = () => run(async () => {
-      if (!confirm(audience(deck.customer) + ' · ' + slug + ' ' + toggle.textContent + '할까요?')) return;
+      if (!confirm(audience(deck.customer) + ' / ' + slug + ' ' + toggle.textContent + '할까요?')) return;
       await api('decks/' + slug + '/takedown', 'POST', { hidden: !deck.takenDown });
       await refreshList();
       await historyView(slug);
@@ -150,7 +150,7 @@ async function historyView(slug) {
     row.className = 'row card';
     const date = document.createElement('span');
     const current = version.rev === deck.headRev;
-    date.textContent = (current ? '현재 · ' : '') + '버전 ' + version.rev + ' · ' + new Date(version.createdAt).toLocaleString('ko-KR');
+    date.textContent = (current ? '현재 / ' : '') + '버전 ' + version.rev + ' / ' + new Date(version.createdAt).toLocaleString('ko-KR');
     row.append(date);
     if (!current && workspace.canPublish && info.editable && !deck.takenDown) {
       const restore = document.createElement('button');
@@ -166,7 +166,7 @@ async function historyView(slug) {
 function confirmPublish(slug, existing, rev) {
   const select = $('audience');
   select.replaceChildren(new Option('게시 대상을 선택하세요', ''), new Option('전체 공개', '/'));
-  for (const { name } of customers) select.add(new Option('고객 · ' + name, name));
+  for (const { name } of customers) select.add(new Option('고객 / ' + name, name));
   select.disabled = !!existing;
   if (existing) select.value = existing.customer || '/';
   $('question').textContent = rev ? '버전 ' + rev + ' 복원' : '게시 설정';
@@ -281,6 +281,6 @@ run(async () => {
   if (recovery?.sub === me.sub) {
     edit(recovery);
     dirty = true;
-    $('saved').textContent = '복구한 초안 · 저장 필요';
+    $('saved').textContent = '복구한 초안 / 저장 필요';
   }
 });

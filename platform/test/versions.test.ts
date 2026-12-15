@@ -979,7 +979,11 @@ describe('private web drafts through the authenticated handler', () => {
 
   it('scopes reads to the caller, refuses stale saves and keeps notes out of all published objects', async () => {
     expect((await handle(req('PUT', path, 'owner', draft))).statusCode).toBe(200);
-    expect((await handle(req('PUT', path, 'owner', draft))).statusCode).toBe(409);
+    const duplicate = await handle(req('PUT', path, 'owner', draft));
+    expect(duplicate.statusCode).toBe(409);
+    expect(JSON.parse(duplicate.body!).code).toBe('draft_exists');
+    const stale = await handle(req('PUT', path, 'owner', { ...draft, revision: 9 }));
+    expect(JSON.parse(stale.body!).code).toBe('draft_changed');
     for (const actor of ['stranger', 'admin']) {
       expect((await handle(req('GET', path, actor, undefined))).statusCode).toBe(404);
       expect((await call(path + '/publish', actor, publish)).statusCode).toBe(404);

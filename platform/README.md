@@ -69,7 +69,8 @@ Run the content-review-agent gate (minimum 85) before deployment. Use the existi
 stack and production context above including productionCertificateArn and the current publisherGroup.
 Review the diff for a separate private web asset bucket, its CloudFront distribution, the web client
 and branding in the existing pool, and the retained Drafts table. The web distribution's default
-HTTPS domain is the DashboardUrl output. It needs no DNS change. The stack deploys the hub index,
+HTTPS domain is the DashboardUrl output. It needs no DNS change. The repository root index.html is the source of truth for hub/index.html. A redeploy can replace
+manual hub index uploads made through publishStatic. The stack deploys the hub index,
 /login/ redirect and customer pages with prune disabled. Invalidate /, /index.html, /hub/index.html,
 /login/ and /hub/login/index.html on the content distribution if older copies are cached.
 A staging stack must set baseUrl to its own reachable HTTPS content origin before testing sign-in.

@@ -95,6 +95,7 @@ async function refresh() {
 }
 
 const messages = {
+  draft_exists: '이미 같은 경로의 초안이 있습니다. 다른 경로를 입력하세요.',
   draft_changed: '다른 창에서 수정했습니다. 입력한 내용을 복사한 뒤 다시 열어 주세요.',
   invalid_slug: '경로는 영문 소문자 또는 숫자로 시작하는 2~63자입니다. 하이픈도 사용할 수 있습니다.',
   wrong_target: '기존 자료와 게시 대상 또는 시작 파일이 다릅니다. 새 경로를 사용하세요.',

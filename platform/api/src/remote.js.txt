@@ -14,6 +14,7 @@
   const utf8 = new TextEncoder();
   const aad = (direction, seq) => utf8.encode(['remarp1', sid, device, direction, seq].join('|'));
   let token = encode(random(32)), key, socket, retry = 0, finished = false, timer;
+  let authenticated = false;
   let outgoing = Promise.resolve(), incoming = Promise.resolve();
   let lastMessage = 0, lastPing = 0, lastHello = 0, nextSeq = 0, stateSeq = 0, highest = 0;
   let expiresAt = Date.now() + 14400000, enabled = false;
@@ -97,14 +98,20 @@
     if (m.op === 'revoked') return end('Mac에서 이 기기의 연결을 끊었습니다.');
     if (m.op === 'error' && m.code === 'denied') return end('연결이 만료되었습니다. Mac에서 새 QR 코드를 스캔하세요.');
     if (m.op === 'offline' || m.code === 'offline') return status('Mac이 다시 연결되기를 기다리는 중…');
-    if (m.op === 'error') return ws.close();
+    if (m.op === 'error') {
+      if (!authenticated) return ws.close();
+      $('hint').textContent = '요청이 처리되지 않았습니다. 슬라이드 위치를 확인하세요.';
+      $('hint').hidden = false;
+      return;
+    }
     if (m.op === 'ready') {
+      authenticated = true;
       retry = 0;
       invite = null;
       expiresAt = m.expiresAt * 1000;
       hello();
     }
-    if (m.op === 'online' && !invite) hello();
+    if (m.op === 'online' && authenticated) hello();
     const { seq, box } = m;
     if (m.op !== 'data' || m.device !== device || !Number.isSafeInteger(seq) || seq < 1 ||
         seq <= highest - 64 || seen.has(seq) || typeof box !== 'string' || box.length > 29372) return;
@@ -128,6 +135,7 @@
     if (finished) return;
     clearTimeout(timer);
     status('Mac에 연결하는 중…');
+    authenticated = false;
     const ws = socket = new WebSocket('__REMOTE_WS__');
     lastPing = lastMessage = Date.now();
     ws.onopen = () => ws.send(JSON.stringify({ op: 'phone', sid, device, token, invite }));
@@ -149,8 +157,8 @@
     if (finished) return;
     const now = Date.now();
     if (now >= expiresAt) return end('연결이 만료되었습니다. 새 QR 코드를 스캔하세요.');
-    if (socket && now - lastMessage > (invite ? 15000 : 65000)) socket.close();
-    if (!enabled && !invite && socket?.readyState === 1 && now - lastHello > 10000) hello();
+    if (socket && now - lastMessage > (authenticated ? 65000 : 15000)) socket.close();
+    if (!enabled && authenticated && socket?.readyState === 1 && now - lastHello > 10000) hello();
     if (socket?.readyState === 1 && now - lastPing >= 45000) {
       lastPing = now;
       socket.send(JSON.stringify({ op: 'ping' }));

@@ -2,6 +2,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { ApiGatewayManagementApiClient, PostToConnectionCommand } from '@aws-sdk/client-apigatewaymanagementapi';
 import { DeleteCommand, GetCommand, PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
+import { canPublishAtAll } from './auth.js';
+import { forbidden } from './deck-access.js';
 import { dynamo } from './aws-clients.js';
 import { HttpError } from './http-error.js';
 import type { RouteContext } from './route.js';
@@ -50,6 +52,7 @@ export async function deliver(to: string | undefined, message: Frame) {
 
 export async function createSession({ caller }: RouteContext) {
   if (!table()) throw new HttpError(503, 'relay_disabled');
+  if (!canPublishAtAll(caller, process.env.PUBLISHER_GROUP)) throw forbidden();
   const sid = randomBytes(16).toString('base64url');
   const hostToken = randomBytes(32).toString('base64url');
   const second = now();
@@ -167,7 +170,9 @@ export async function relay(connection: string, frame: Frame, send = deliver) {
   const fail = (code: Failure) => send(connection, { op: 'error', code });
   const login = frame.op === 'host' || frame.op === 'phone';
   const binding = 'socket:' + connection;
-  const sid = login ? frame.sid : (await read(binding))?.sid;
+  const existing = await read(binding);
+  if (login && existing) return fail('denied');
+  const sid = login ? frame.sid : existing?.sid;
   if (!id(sid)) return fail('denied');
   for (let attempt = 0; attempt < 10; attempt++) {
     const room = await read(sid) as Session | undefined;
@@ -205,6 +210,9 @@ export async function relay(connection: string, frame: Frame, send = deliver) {
         await dynamo().send(new PutCommand(put));
       }
     } catch (e) {
+      if (login && e instanceof Error && e.name === 'TransactionCanceledException' && await read(binding)) {
+        return fail('denied');
+      }
       if (e instanceof Error && ['ConditionalCheckFailedException', 'TransactionCanceledException', 'TransactionConflictException'].includes(e.name)) {
         await delay(Math.random() * Math.min(180, 10 * 2 ** attempt));
         continue;

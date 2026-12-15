@@ -1,3 +1,4 @@
+import { ApiGatewayManagementApiClient, PostToConnectionCommand } from '@aws-sdk/client-apigatewaymanagementapi';
 import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, TransactWriteCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
@@ -54,6 +55,9 @@ async function send(from: string, frame: Record<string, unknown>) {
 
 it('uses platform identity, restricts teardown to the owner and stores only token digests', async () => {
   expect((await session()).statusCode).toBe(401);
+  vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+  expect((await session('viewer')).statusCode).toBe(403);
+  vi.stubEnv('PUBLISHER_GROUP', '');
   const created = await session('alice');
   expect(created.statusCode).toBe(201);
   const { sid, hostToken } = JSON.parse(created.body!);
@@ -73,6 +77,7 @@ it('binds the first scanner, fences stale sockets and rejects replay, oversized 
   const data = { op: 'data', device, seq: 1, box: random(80) };
   expect((await send('fake', { ...host, token })).get('fake')?.code).toBe('denied');
   await send('mac', host);
+  expect((await send('mac', host)).get('mac')?.code).toBe('denied');
   await send('mac', { op: 'invite', device, hash: hash(invite) });
   expect((await send('phone', phone)).get('mac')).toEqual({ op: 'joined', device });
   expect(JSON.stringify([...rows])).not.toContain(invite);
@@ -132,4 +137,17 @@ it('decrypts the CryptoKit interoperability vector with direction and sequence b
   expect(open(vector.aad)).toBe(vector.plaintext);
   expect(() => open(vector.aad.replace('p2m', 'm2p'))).toThrow();
   expect(() => open(vector.aad + '0')).toThrow();
+});
+
+it('reports malformed frames as invalid before reading the table', async () => {
+  const gateway = mockClient(ApiGatewayManagementApiClient);
+  try {
+    gateway.on(PostToConnectionCommand).resolves({});
+    await socket({ requestContext: { routeKey: '$default', connectionId: 'bad' }, body: '{', isBase64Encoded: false });
+    const response = gateway.commandCalls(PostToConnectionCommand)[0].args[0].input;
+    expect(JSON.parse(Buffer.from(response.Data as Uint8Array).toString())).toEqual({ op: 'error', code: 'invalid' });
+    expect(db.calls()).toHaveLength(0);
+  } finally {
+    gateway.restore();
+  }
 });

@@ -267,7 +267,7 @@ at least 100 unreserved units after this reservation.
 Keep gateway payload tracing and request logging disabled. The relay needs no
 deck storage permissions. Enable only after independent content review ≥85.
 
-A signed-in Mac creates a room with `POST /api/v1/remote/sessions` and
+A signed-in Mac (in the publisher group when configured) creates a room with `POST /api/v1/remote/sessions` and
 `X-Remarp-Token`. Its 201 response contains `sid,hostToken,wsUrl,phoneUrl,expiresAt`
 (Unix seconds). The owner can also delete the room with
 `DELETE /api/v1/remote/sessions/{sid}`. Each peer opens an outbound WSS socket.

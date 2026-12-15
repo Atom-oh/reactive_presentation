@@ -6,6 +6,16 @@ type SocketEvent = Pick<APIGatewayProxyWebsocketEventV2, 'body' | 'isBase64Encod
   headers?: Record<string, string>;
 };
 
+function parseFrame(event: SocketEvent) {
+  const raw = event.body || '';
+  if (event.isBase64Encoded || Buffer.byteLength(raw) > 30000) return;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return;
+  }
+}
+
 export async function handler(event: SocketEvent) {
   const { routeKey, connectionId } = event.requestContext;
   if (routeKey === '$connect') {
@@ -17,8 +27,7 @@ export async function handler(event: SocketEvent) {
       await relay(connectionId, { op: 'disconnect' }, async (to, message) =>
         to === connectionId ? true : deliver(to, message));
     } else {
-      const raw = event.body || '';
-      const frame = !event.isBase64Encoded && Buffer.byteLength(raw) <= 30000 && JSON.parse(raw);
+      const frame = parseFrame(event);
       if (!frame || typeof frame.op !== 'string' || frame.op === 'disconnect') {
         await deliver(connectionId, { op: 'error', code: 'invalid' });
       } else {

@@ -174,7 +174,7 @@ export async function relay(connection: string, frame: Frame, send = deliver) {
   if (login && existing) return fail('denied');
   const sid = login ? frame.sid : existing?.sid;
   if (!id(sid)) return fail('denied');
-  for (let attempt = 0; attempt < 10; attempt++) {
+  for (let attempt = 0; attempt < 16; attempt++) {
     const room = await read(sid) as Session | undefined;
     const second = now();
     if (!room || room.expiresAt <= second) return fail('denied');
@@ -220,7 +220,12 @@ export async function relay(connection: string, frame: Frame, send = deliver) {
       throw e;
     }
     const sent = await Promise.all(deliveries.map(([to, message]) => send(to, message)));
-    if (frame.op === 'data' && !sent[0]) return fail('offline');
+    if (frame.op === 'data') {
+      if (!sent[0]) return fail('offline');
+      // Only phone commands need ordering. Acknowledge after gateway delivery
+      // so the browser can release the next command without retransmitting.
+      if (room.host !== connection) await send(connection, { op: 'ack', seq: frame.seq });
+    }
     return true;
   }
   return fail('limit');

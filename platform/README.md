@@ -289,7 +289,7 @@ All messages are JSON text. All binary values use unpadded base64url.
    direction and device. AES-256-GCM box = fresh 12-byte random nonce, ciphertext
    and 16-byte tag. AAD is UTF-8 `remarp1|sid|device|p2m|seq` with actual IDs
    and decimal sequence, or `m2p` in reverse. See test/remote.test.ts for the
-   CryptoKit vector. Never retransmit commands. Reject repeated IDs and stale
+   CryptoKit vector. The phone waits for relay `{op:"ack",seq}` after gateway delivery before sending the next command. Never retransmit commands. Reject repeated IDs and stale
    commands. The relay accepts reordered state/thumbnail frames within 64
    sequence numbers. The browser displays only the newest authenticated state.
 5. Encrypted UTF-8 payloads follow remarp-mac #359. Commands add a fresh
@@ -308,7 +308,7 @@ four-hour rooms, 20 creations per user per UTC hour, and 40 state-changing opera
 per second. Stage throttles and DynamoDB throughput limits bound bursts, not
 total charges. An idle 60-minute talk with one phone uses ~120 connection-minutes
 and ~320 ping/pong messages. Heartbeats use two consistent reads with no room write. Each routed frame adds two metered WebSocket
-messages, one Lambda invocation, two consistent reads and a conditional room
+messages (plus one acknowledgement for phone data), one Lambda invocation, two consistent reads and a conditional room
 write (larger items and races cost more). Six thumbnail chunks at 100 slide
 changes add 1,200 messages per phone. Budget separately for data transfer,
 page requests, retries, and unauthenticated connections before first-frame auth.

@@ -14,7 +14,7 @@
   const utf8 = new TextEncoder();
   const aad = (direction, seq) => utf8.encode(['remarp1', sid, device, direction, seq].join('|'));
   let token = encode(random(32)), key, socket, retry = 0, finished = false, timer;
-  let authenticated = false;
+  let authenticated = false, pending = null;
   let outgoing = Promise.resolve(), incoming = Promise.resolve();
   let lastMessage = 0, lastPing = 0, lastHello = 0, nextSeq = 0, stateSeq = 0, highest = 0;
   let expiresAt = Date.now() + 14400000, enabled = false;
@@ -33,6 +33,7 @@
   function end(text) {
     finished = true;
     clearTimeout(timer);
+    settle();
     socket?.close();
     key = token = invite = rawKey = state = shownNotes = null;
     images.clear();
@@ -40,6 +41,13 @@
     $('deck').textContent = 'remarp';
     lock?.release();
     status(text, true);
+  }
+
+  function settle() {
+    if (!pending) return;
+    clearTimeout(pending.timeout);
+    pending.resolve();
+    pending = null;
   }
 
   function encrypt(message) {
@@ -51,7 +59,13 @@
       const encrypted = await crypto.subtle.encrypt(
         { name: 'AES-GCM', iv, additionalData: aad('p2m', seq) }, key, utf8.encode(JSON.stringify(message)));
       const box = encode(new Uint8Array([...iv, ...new Uint8Array(encrypted)]));
-      if (!finished && socket === ws && ws.readyState === 1) ws.send(JSON.stringify({ op: 'data', device, seq, box }));
+      if (finished || socket !== ws || ws.readyState !== 1) return;
+      // Serialize phone frames through the relay, including independently
+      // scheduled Lambda invocations. Never retry a command after a timeout.
+      await new Promise(resolve => {
+        pending = { seq, resolve, timeout: setTimeout(() => ws.close(), 5000) };
+        ws.send(JSON.stringify({ op: 'data', device, seq, box }));
+      });
     }).catch(() => ws.close());
   }
 
@@ -93,6 +107,11 @@
 
   async function receive(ws, m) {
     if (finished || socket !== ws) return;
+    if (m.op === 'ack') {
+      if (pending?.seq === m.seq) settle();
+      return;
+    }
+    if (m.op === 'error') settle();
     if (m.op === 'ended') return end('발표가 끝났습니다.');
     if (m.op === 'replaced') return end('다른 탭에서 이 리모컨을 열었습니다.');
     if (m.op === 'revoked') return end('Mac에서 이 기기의 연결을 끊었습니다.');
@@ -134,6 +153,7 @@
   function connect() {
     if (finished) return;
     clearTimeout(timer);
+    settle();
     status('Mac에 연결하는 중…');
     authenticated = false;
     const ws = socket = new WebSocket('__REMOTE_WS__');
@@ -148,6 +168,7 @@
     ws.onclose = () => {
       if (finished || ws !== socket) return;
       socket = null;
+      settle();
       status('연결이 끊겼습니다. 다시 연결하는 중…');
       timer = setTimeout(connect, Math.min(15000, 500 * 2 ** retry++) + Math.random() * 250);
     };

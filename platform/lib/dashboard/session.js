@@ -12,8 +12,8 @@ function base64url(bytes) {
 const random = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 const hash = async text => new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text)));
 
-async function login() {
-  const flow = { state: random(), nonce: random(), verifier: random(), created: Date.now() };
+async function login(openCustomers) {
+  const flow = { openCustomers, state: random(), nonce: random(), verifier: random(), created: Date.now() };
   storage.setItem('flow', JSON.stringify(flow));
   const query = new URLSearchParams({
     client_id: config.clientId, response_type: 'code', redirect_uri: callback, scope: 'openid email profile',
@@ -66,6 +66,7 @@ async function exchange(params, nonce) {
 
 export async function initialize() {
   const query = new URLSearchParams(location.search);
+  let openCustomers = location.hash === '#customers';
   const isCallback = location.pathname === '/index.html';
   history.replaceState(null, '', '/');
   config = await (await fetch('/web.json', { cache: 'no-store' })).json();
@@ -80,11 +81,12 @@ export async function initialize() {
     await exchange({
       grant_type: 'authorization_code', code: query.get('code'), redirect_uri: callback, code_verifier: flow.verifier,
     }, flow.nonce);
+    openCustomers = flow.openCustomers === true;
   } else {
     session = JSON.parse(storage.getItem('session'));
-    if (!session) return login();
+    if (!session) return login(openCustomers);
   }
-  return config.baseUrl;
+  return { baseUrl: config.baseUrl, openCustomers };
 }
 
 async function refresh() {

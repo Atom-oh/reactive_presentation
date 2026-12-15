@@ -96,9 +96,7 @@ async function refreshList() {
 }
 
 function leaveEditor() {
-  if (dirty && !confirm('저장하지 않은 변경 사항을 버릴까요?')) return false;
-  dirty = false;
-  return true;
+  return !dirty || confirm('저장하지 않은 변경 사항을 버릴까요?');
 }
 
 function edit(draft = {}) {
@@ -305,9 +303,12 @@ on('settings', () => {
   $('passwordForm').reset();
   $('returnToBrowser').hidden = false;
   show('customers');
-  $('customer').focus();
+  requestAnimationFrame(() => $('customer').focus());
 });
-on('returnToBrowser', reloadBrowser);
+on('returnToBrowser', async () => {
+  await reloadBrowser();
+  requestAnimationFrame(() => $('settings').focus());
+});
 
 async function logoChange(logo) {
   const customer = $('logoClient').value;
@@ -322,15 +323,21 @@ on('login', () => {
 });
 on('logout', async () => {
   if (!leaveEditor()) return;
+  dirty = false;
   $('app').hidden = true;
   await logout();
 });
 on('library', async () => {
   if (!leaveEditor()) return;
   await refreshList();
+  dirty = false;
   show('list');
 });
-on('accounts', () => { if (leaveEditor()) show('customers'); });
+on('accounts', () => {
+  if (!leaveEditor()) return;
+  dirty = false;
+  show('customers');
+});
 on('create', () => edit());
 on('file', async () => {
   const file = $('file').files[0];
@@ -357,8 +364,6 @@ on('passwordForm', async () => {
   const name = $('customer').value;
   if (publishing && name === publishing.slug) throw new Error('초안 게시 경로와 다른 고객 경로를 입력하세요.');
   const known = customers.some(c => c.name === name);
-  const password = $('password').value;
-  $('password').value = '';
   const latest = await api('customers');
   if (latest.customers.some(c => c.name === name) !== known) {
     await refreshList();
@@ -366,6 +371,8 @@ on('passwordForm', async () => {
   }
   const action = known ? '비밀번호를 변경' : '고객 경로를 생성';
   if (!confirm('/' + name + '/ ' + action + '할까요?')) return;
+  const password = $('password').value;
+  $('password').value = '';
   await api('admin/customers/' + name, 'PUT', { password });
   try {
     await refreshList();
@@ -392,10 +399,12 @@ on('removeLogo', () => logoChange(null));
 window.onbeforeunload = event => { if (dirty) event.preventDefault(); };
 window.onpageshow = event => { if (event.persisted) location.reload(); };
 
+let openCustomers;
 run(async () => {
-  if (location.hash === '#customers') sessionStorage.setItem('openCustomers', '1');
-  baseUrl = await initialize();
-  if (!baseUrl) return;
+  const start = await initialize();
+  if (!start) return;
+  baseUrl = start.baseUrl;
+  openCustomers = start.openCustomers;
   me = await api('me');
   $('name').textContent = me.name;
   $('home').href = baseUrl;
@@ -408,8 +417,6 @@ async function loadDashboard() {
   $('retryLoad').hidden = true;
   await refreshList();
   $('app').hidden = false;
-  const openCustomers = sessionStorage.getItem('openCustomers');
-  sessionStorage.removeItem('openCustomers');
   show(openCustomers && me.isAdmin ? 'customers' : 'list');
   if (openCustomers && !me.isAdmin) message('고객 관리는 관리자만 사용할 수 있습니다.', true);
   const recovery = JSON.parse(sessionStorage.getItem('recovery'));

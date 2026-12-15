@@ -249,6 +249,21 @@ class Classifications(unittest.TestCase):
         self.assertEqual(res.failures, [])
         self.assertIn(('/deck-a/notes.md', 'deck-md'), res.expected_differences)
 
+    def test_only_exact_deck_viewer_bundle_is_an_expected_difference(self):
+        source = b'class SlideFramework {}'
+        for path in ('common/slide-framework.js', '_fw/4.0/remarp.js'):
+            url = '/deck-a/' + path
+            bundled = vp.with_mobile_viewer(source)
+            old = {url: ok(source, 'text/javascript')}
+            result = self.run_plan(old, {url: ok(bundled, 'text/javascript')}, [url[1:]])
+            self.assertEqual(result.failures, [])
+            self.assertEqual(result.expected_differences, [(url, 'mobile-viewer')])
+            for bad in (ok(bundled, 'text/plain'), ok(bundled + b'!', 'text/javascript'),
+                        ok(b'changed' + bundled, 'text/javascript')):
+                self.assertTrue(self.run_plan(old, {url: bad}, [url[1:]]).failures)
+        static = '/common/slide-framework.js'
+        self.assertTrue(self.run_plan({static: ok(source)}, {static: ok(bundled)}, [static[1:]]).failures)
+
     def test_deck_md_old_404_passes_silently(self):
         old, new = self.pair({})
         res = self.run_plan(old, new)

@@ -177,6 +177,19 @@ URLs:
 - The password is entered in the browser, on the page shown in place of any `<base>/acme/...` URL until it is entered, even by users signed in to the CLI or the platform: a Cognito sign-in does not open customer pages. The page sets the cookie `rp_c_acme` for `/acme/` for 30 days (Safari may expire cookies written by a page after 7 days). It needs HTTPS, which the CloudFront host and the production URL both provide.
 - The public catalog, `sitemap.xml`, the hub and `robots.txt` never name a customer or a customer deck. The customer's list comes from `meta/customers/acme/catalog.json`, rewritten whenever the decks listed change.
 
+## Mobile slide viewer
+
+The versions API appends the mobile viewer to the serving copy of SlideFramework at `common/slide-framework.js` or `_fw/4.0/remarp.js`. A Mac upload, CLI publish, import or restore that creates a new version goes through the same step. The manifest and its hashes describe the uploaded sources. Authenticated downloads of those two paths use the original blobs. Standalone HTML, including the web dashboard's own responsive slides, passes through intact.
+
+Deploy the updated API first. Existing version URLs keep their current content until a new revision becomes head. For each CLI-managed slide deck, use an empty destination and the latest CLI to republish the exact head.
+
+```bash
+platform/cli/remarp --base-url <base> pull <slug> <folder>
+platform/cli/remarp --base-url <base> publish <folder> --refresh-viewer
+```
+
+The flag requests a new revision even for identical sources. The pulled base revision, customer assignment and common-file checks still apply. A normal publish of identical sources skips the commit. For a Mac-managed deck, publish the next actual change from the owning Mac project. The app skips unchanged uploads and rejects an unexpected server revision after another client publishes.
+
 ## Parity check
 
 Compares the live GitHub Pages site with the platform host on the migrated set (status, `Content-Type`, `Location`, SHA-256 of the body; `sitemap.xml` by its `<loc>` set; every `../` link in migrated HTML). Where Pages answers 200 it also checks `Cache-Control`: the platform fails if it sends `immutable` or a browser `max-age` longer than Pages' (or none when Pages sends one):
@@ -191,7 +204,7 @@ It prints `PASS n / FAIL n` and one line per failure, and exits non-zero on any 
 - `readme-index`: folders Pages renders from a `README.md` because they have no `index.html`.
 - `extensionless`: `X` for `X.html` and extensionless files, because the platform redirects `X` to `X/`.
 
-`sitemap.xml` passes when it lists every page the Pages sitemap lists; extra pages are printed. A `Content-Type` mismatch is reported with both values.
+For a deck runtime served with status 200 on both hosts, the `mobile-viewer` tag requires the exact Pages source plus the local API viewer and its checksum. Content type and cache checks still apply. `sitemap.xml` passes when it lists every page the Pages sitemap lists. Extra pages are printed. A `Content-Type` mismatch is reported with both values.
 
 Run it once the edge has settled. After an import, publish or delete a route usually answers consistently within a minute (23 to 39 seconds in testing, occasionally longer); until then, some edge hosts still answer from the old route and show up as failures. The sitemap is cached for up to 5 minutes.
 
@@ -199,7 +212,7 @@ Unit tests (no network): `python3 -B -m unittest discover -s platform/scripts -p
 
 ## Re-stamping stored objects
 
-A commit with identical content copies nothing, so a change to `contentTypeFor` (`api/src/content-type.ts`) or to a `Cache-Control` value reaches only files published afterwards. Existing objects keep their old headers until they are re-stamped in place (done by hand after the content-type change, and needed again after the deck cache change; no script is checked in):
+A normal CLI publish with identical content skips the commit, so a change to `contentTypeFor` (`api/src/content-type.ts`) or to a `Cache-Control` value reaches only files published afterwards. Existing objects keep their old headers until they are re-stamped in place (done by hand after the content-type change, and needed again after the deck cache change; no script is checked in):
 
 - For each object whose header changed, copy it onto itself with the new value: `aws s3api copy-object --bucket <bucket> --key <key> --copy-source '<bucket>/<url-encoded key>' --metadata-directive REPLACE --content-type '<type>' --cache-control '<value>'`. `REPLACE` drops the old metadata, so always pass both headers.
 - Which objects: everything under `decks/` gets `public, max-age=0, must-revalidate, s-maxage=31536000`, except the decks of a customer, which get `private, no-store`; `static/`, `hub/` and `meta/robots.txt` get `public, max-age=300`. The type is `contentTypeFor` of the key's file name. Leave these alone:

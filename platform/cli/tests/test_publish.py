@@ -48,6 +48,16 @@ class Base(unittest.TestCase):
 
 
 class PublishNewDeckTest(Base):
+    def test_refresh_viewer_recommits_identical_sources_without_overwriting_a_newer_head(self):
+        folder = self.folder()
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a'), 1)
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a'), 1)
+        self.assertEqual(publish.publish(self.api, folder, 'deck-a', refresh_viewer=True), 2)
+        self.assertEqual(self.api.heads['deck-a', 1], self.api.heads['deck-a', 2])
+        with self.assertRaises(publish.CommandExit) as error:
+            publish.publish(self.api, folder, 'deck-a', base_rev=1, refresh_viewer=True)
+        self.assertEqual(error.exception.exit_code, publish.EXIT_STALE_BASE)
+
     def test_html_v1_requires_runtime_before_any_requests_and_preserves_local_files(self):
         folder = self.folder({'index.html': b'<html data-rp-format="1" data-rp-fw="4.0"></html>'})
         root = self.folder({'4.0/remarp.js': b'// framework'}, 'framework')

@@ -102,7 +102,7 @@ const messages = {
   invalid_slug: '경로는 영문 소문자 또는 숫자로 시작하는 2~63자입니다. 하이픈도 사용할 수 있습니다.',
   wrong_target: '기존 자료와 게시 대상 또는 시작 파일이 다릅니다. 새 경로를 사용하세요.',
   stale_base: '새 버전이 있습니다. 목록을 다시 열어 게시 대상을 확인하세요.',
-  invalid_logo: 'PNG 로고를 선택하세요 (최대 250 KB).',
+  invalid_logo: 'PNG(250 KB 이하) 또는 오디오 트랙이 없는 MP4(2 MB 이하)를 선택하세요.',
   too_large: '초안 본문과 노트는 합계 350 KB까지 저장할 수 있습니다.',
   reserved: '예약된 경로입니다.', deck_route: '발표자료에서 사용하는 경로입니다.',
   forbidden: '이 작업을 수행할 권한이 없습니다.', unknown_customer: '고객 경로를 다시 확인하세요.',

@@ -27,6 +27,8 @@
   }
   main { max-width: 1100px; margin: 0 auto; padding: 48px 24px; }
   h1 { margin: 0 0 32px; font-size: 1.8rem; }
+  #logo, #motion { max-height:64px; max-width:min(100%, 200px); margin-bottom:20px; }
+  #logo.motion-poster, #motion { max-width:min(100%, 240px); max-height:135px; }
   #status { color: var(--text-secondary); }
   #decks {
     display: grid;
@@ -54,7 +56,8 @@
 </head>
 <body>
 <main>
-  <img id="logo" alt="고객 로고" hidden style="max-height:64px;max-width:200px;margin-bottom:20px">
+  <img id="logo" alt="고객 로고" hidden>
+  <video id="motion" aria-label="고객 로고" muted playsinline hidden></video>
   <h1>장표 목록</h1>
   <p id="status">불러오는 중입니다</p>
   <div id="decks"></div>
@@ -115,6 +118,35 @@
     return a;
   }
 
+  function showLogo(logo) {
+    var poster = typeof logo === 'string' ? logo : logo && logo.poster;
+    if (typeof poster !== 'string' || !poster.startsWith('data:image/png;base64,')) return;
+    var image = document.getElementById('logo');
+    image.src = poster;
+    image.hidden = false;
+    if (typeof logo.video !== 'string' || !logo.video.startsWith('data:video/mp4;base64,')) return;
+    image.className = 'motion-poster';
+    var reduced = matchMedia('(prefers-reduced-motion: reduce)');
+    if (reduced.matches) return;
+    var video = document.getElementById('motion');
+    function fallback() {
+      video.onplaying = null;
+      video.pause();
+      video.hidden = true;
+      image.hidden = false;
+      reduced.removeEventListener('change', fallback);
+    }
+    reduced.addEventListener('change', fallback);
+    video.onended = video.onerror = fallback;
+    video.onplaying = function () {
+      image.hidden = true;
+      video.hidden = false;
+    };
+    video.muted = true;
+    video.src = logo.video;
+    video.play().catch(fallback);
+  }
+
   async function init() {
     var customer = customerFromPath(location.pathname);
     var reloadFlag = 'rp_list_reload_' + customer;
@@ -145,13 +177,7 @@
 
     fetch('logo.json', { cache: 'no-store' }).then(function (response) {
       return response.json();
-    }).then(function (logo) {
-      if (typeof logo === 'string' && logo.startsWith('data:image/png;base64,')) {
-        var image = document.getElementById('logo');
-        image.src = logo;
-        image.hidden = false;
-      }
-    }).catch(function () {});
+    }).then(showLogo).catch(function () {});
     entries.forEach(function (entry) {
       decks.appendChild(card(customer, entry));
     });

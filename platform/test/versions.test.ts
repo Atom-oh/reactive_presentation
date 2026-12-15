@@ -1092,9 +1092,24 @@ describe('private web drafts through the authenticated handler', () => {
   it('accepts logos only from admins for existing customers and rejects active documents', async () => {
     edgeMap.get = async () => 'c:example';
     const route = '/api/v1/admin/customers/acme/logo';
-    const put = (actor: string, logo: string | null) => handle(req('PUT', route, actor, { logo }));
+    const put = (actor: string, logo: unknown) => handle(req('PUT', route, actor, { logo }));
     expect((await put('owner', null)).statusCode).toBe(403);
     expect((await put('admin', 'data:image/svg+xml,<svg/>')).statusCode).toBe(400);
+    const poster = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const fixture = readFileSync(new URL('./fixtures/shapes.mp4', import.meta.url));
+    const mp4 = (bytes: Buffer) => 'data:video/mp4;base64,' + bytes.toString('base64');
+    const logo = { video: mp4(fixture), poster };
+    expect((await put('owner', logo)).statusCode).toBe(403);
+    expect((await put('admin', { video: logo.video })).statusCode).toBe(400);
+    const wrongTrack = Buffer.from(fixture);
+    wrongTrack.write('soun', fixture.indexOf('hdlr') + 12);
+    for (const bytes of [wrongTrack, fixture.subarray(0, -1), Buffer.alloc(2_000_001)]) {
+      expect((await put('admin', { video: mp4(bytes), poster })).statusCode).toBe(400);
+    }
+    expect(puts('meta/customers/acme/logo.json')).toHaveLength(0);
+    expect((await put('admin', logo)).statusCode).toBe(204);
+    expect(puts('meta/customers/acme/logo.json')[0].args[0].input.Body).toBe(JSON.stringify({ poster, video: logo.video }));
+    expect((await put('admin', poster)).statusCode).toBe(204);
     expect((await put('admin', null)).statusCode).toBe(204);
     expect(puts('meta/customers/acme/logo.json')[0].args[0].input.CacheControl).toBe('private, no-store');
   });

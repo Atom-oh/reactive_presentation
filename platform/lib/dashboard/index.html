@@ -88,7 +88,18 @@
         <h2>고객 목록 로고</h2>
         <div class="row"><select id="logoClient" aria-label="로고 고객"></select>
           <label class="button">PNG 선택<input type="file" id="logo" accept="image/png"></label>
+          <label class="button">무음 MP4 선택<input type="file" id="motion" accept="video/mp4"></label>
           <button id="removeLogo">로고 삭제</button>
+        </div>
+        <p>PNG는 250 KB, 무음 MP4는 2 MB까지 가능합니다. 영상이 끝나면 정적 로고를 표시합니다. 기본값은 마지막 장면입니다.</p>
+        <div id="motionPreview" hidden>
+          <video id="previewVideo" muted playsinline controls aria-label="모션 로고 미리보기" style="max-width:100%;max-height:160px"></video>
+          <div class="row">
+            <img id="poster" alt="정적 로고 미리보기" style="max-width:100%;max-height:64px">
+            <button id="selectPoster">현재 장면을 정적 로고로 선택</button>
+            <button class="primary" id="saveMotion">모션 로고 저장</button>
+            <button id="cancelMotion">취소</button>
+          </div>
         </div>
       </section>
     </div>

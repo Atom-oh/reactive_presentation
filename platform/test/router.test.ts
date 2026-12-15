@@ -271,6 +271,9 @@ describe('router: customer paths', () => {
   });
   it('compares only the first cookie value, exactly', async () => {
     expect(await uri('/acme/logo.json')).toBe('/hub/customer-gate.html');
+    expect(await uriWith('/acme/logo.json', BETA)).toBe('/hub/customer-gate.html');
+    expect(await uriWith('/beta/logo.json', OK)).toBe('/hub/customer-gate.html');
+    expect(await uriWith('/beta/logo.json', BETA)).toBe('/meta/customers/beta/logo.json');
     expect(await uriWith('/acme/logo.json', OK)).toBe('/meta/customers/acme/logo.json');
     expect(await uri('/meta/customers/acme/logo.json')).toBe('/hub/meta/customers/acme/logo.json');
     const hash = OK.rp_c_acme.value;

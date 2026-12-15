@@ -15,7 +15,7 @@ function defaultVerifier(): IdTokenVerifier {
   const clientId = process.env.CLIENT_ID;
   if (!userPoolId || !clientId) throw new Error('USER_POOL_ID and CLIENT_ID must be set');
   // tokenUse 'id' rejects access tokens.
-  const v = CognitoJwtVerifier.create({ userPoolId, tokenUse: 'id', clientId });
+  const v = CognitoJwtVerifier.create({ userPoolId, tokenUse: 'id', clientId: process.env.WEB_CLIENT_ID ? [clientId, process.env.WEB_CLIENT_ID] : clientId });
   cached = { verify: async (t) => ({ ...(await v.verify(t)) }) };
   return cached;
 }
@@ -40,6 +40,7 @@ export async function getCaller(
   } catch {
     throw new HttpError(401, 'invalid_token');
   }
+  if (!str(claims.sub)) throw new HttpError(401, 'invalid_token');
   const raw = claims['cognito:groups'];
   const groups = Array.isArray(raw) ? raw.filter((g): g is string => typeof g === 'string') : [];
   const email = str(claims.email);

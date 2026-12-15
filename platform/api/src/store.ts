@@ -44,6 +44,7 @@ export type VersionItem = {
   contentHash: string;
   fileCount: number;
   bytes: number;
+  titleAtCommit?: string;
 };
 
 export type DeckPatch = Partial<Omit<DeckItem, 'slug'>>;
@@ -246,7 +247,7 @@ const LOST_RACE = new Set(['ConditionalCheckFailed', 'TransactionConflict']);
  * Records `version` and moves the deck head to it in one transaction, only if the head is still
  * `version.rev - 1` and the deck is live. Returns false when that guard fails.
  */
-export async function commitHead(version: VersionItem): Promise<boolean> {
+export async function commitHead(version: VersionItem, titleOverride?: string): Promise<boolean> {
   const guard = allOf(
     { expression: '#cHeadRev = :cBaseRev', names: { '#cHeadRev': 'headRev' }, values: { ':cBaseRev': version.rev - 1 } },
     DECK_NOT_DELETED,
@@ -268,17 +269,20 @@ export async function commitHead(version: VersionItem): Promise<boolean> {
             Update: {
               TableName: decksTable(),
               Key: { slug: version.slug },
-              UpdateExpression: 'SET #headRev = :rev, #headVid = :vid, #updatedAt = :now',
+              UpdateExpression: 'SET #headRev = :rev, #headVid = :vid, #updatedAt = :now' +
+                (titleOverride ? ', #title = :title' : ''),
               ConditionExpression: `attribute_exists(#slug) AND ${guard.expression}`,
               ExpressionAttributeNames: {
                 '#slug': 'slug',
                 '#headRev': 'headRev',
+                ...(titleOverride ? { '#title': 'title' } : {}),
                 '#headVid': 'headVid',
                 '#updatedAt': 'updatedAt',
                 ...guard.names,
               },
               ExpressionAttributeValues: {
                 ':rev': version.rev,
+                ...(titleOverride ? { ':title': titleOverride } : {}),
                 ':vid': version.vid,
                 ':now': version.createdAt,
                 ...guard.values,

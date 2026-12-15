@@ -58,6 +58,11 @@
       pointer-events: none;
     }
 
+    .hub-login {
+      display:inline-block; font-size:max(1rem,14pt); margin:1.25rem 0 1rem; padding:.7rem 1.25rem;
+      border-radius:8px; background:#fff; color:#242748; font-weight:600; text-decoration:none;
+    }
+    .hub-login:hover { background:#e6e3ff; }
     /* Main content area */
     .hub-main {
       flex: 1;
@@ -78,12 +83,15 @@
     /* Responsive card grid — cards fill ~25vw at any resolution */
     .hub-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(min(100%, 25vw), 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, max(320px, 25vw)), 1fr));
       gap: 2rem;
     }
 
     /* Card design */
     .hub-card {
+      min-width: 0;
+      overflow-wrap: anywhere;
+      color: inherit;
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: 1rem;
@@ -122,7 +130,7 @@
     }
     .hub-card .card-desc {
       color: var(--text-secondary);
-      font-size: 0.9rem;
+      font-size: max(0.9rem, 14pt);
       line-height: 1.65;
       margin: 0;
     }
@@ -191,6 +199,15 @@
       stroke-linejoin: round;
     }
 
+    @media (max-width: 800px) {
+      .hub-hero h1 { font-size: clamp(2rem, 8vw, 3.2rem); }
+      .hub-hero p { max-width: 100%; }
+      .hub-grid { gap: 1.25rem; }
+      .hub-card { padding: 1.25rem; }
+      .hub-card .card-meta, .card-export { flex-wrap: wrap; }
+      .card-blocks .block-tag { white-space: normal; }
+    }
+
     /* Page footer */
     .hub-footer {
       text-align: center;
@@ -208,6 +225,7 @@
   <div class="hub-hero">
     <h1>Reactive Presentations</h1>
     <p>Interactive training slides with Canvas animations, live simulations & quizzes</p>
+    <a class="hub-login" id="login" href="/login/" rel="noreferrer">로그인 / 내 발표자료</a>
     <img src="common/pptx-theme/images/Picture_8.png" alt="" class="hero-logo" />
     <img src="common/pptx-theme/images/logo_1.png" alt="" class="hero-aws-logo" />
   </div>
@@ -537,6 +555,29 @@
   </div>
 
   <script>
+  // Keep the curated cards (including exports) and append new public catalog entries.
+  fetch('/catalog.json').then(response => response.json()).then(entries => {
+    const grid = document.querySelector('.hub-grid');
+    const known = new Set(Array.from(grid.querySelectorAll('.hub-card > a'), a => a.pathname.split('/')[1]));
+    for (const entry of entries) {
+      if (known.has(entry.slug) || !/^[a-z0-9][a-z0-9-]{1,62}$/.test(entry.slug)) continue;
+      const path = entry.entry.split('/');
+      if (path.some(segment => !segment || segment === '.' || segment === '..')) continue;
+      const card = document.createElement('a');
+      card.className = 'hub-card';
+      card.style.textDecoration = 'none';
+      card.href = '/' + entry.slug + '/' + path.map(encodeURIComponent).join('/');
+      const title = document.createElement('h2');
+      title.textContent = entry.title || entry.slug;
+      const description = document.createElement('p');
+      description.className = 'card-desc';
+      description.textContent = entry.description || '';
+      card.append(title, description);
+      grid.append(card);
+      known.add(entry.slug);
+    }
+  }).catch(() => {});
+
   /* Card click → navigate to presentation (export buttons stop propagation) */
   document.querySelectorAll('.hub-card').forEach(function(card) {
     card.addEventListener('click', function(e) {

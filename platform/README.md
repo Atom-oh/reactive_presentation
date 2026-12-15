@@ -1,13 +1,13 @@
 # Remarp platform
 
-Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. The hub rebuild, the Mac app and the DNS cutover are later phases.
+Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. The public hub links to the web dashboard through /login/.
 
 How it fits together:
 
 - CloudFront is the only public entry point. A CloudFront Function routes each request by its first path segment (read from a CloudFront KeyValueStore) to a deck version in S3, a static prefix, a meta file or the hub.
 - `/api/v1/*` goes to a Lambda behind a Function URL with `AWS_IAM` auth, reached only through CloudFront origin access control. Every API route needs a Cognito ID token in `X-Remarp-Token`.
 - Decks and versions live in two DynamoDB tables; files live in a private S3 bucket.
-- Sign-in uses the existing `ttobak-user-pool` Cognito user pool. The stack imports the pool and adds one client, `remarp-app`, its managed login branding and SSM parameters under `/remarp/`. Accounts are admin-created only.
+- Sign-in uses the existing `ttobak-user-pool` Cognito user pool. The stack imports the pool and adds separate `remarp-app` and `remarp-web` clients, their managed login branding and SSM parameters under `/remarp/`. Accounts are admin-created only.
 - No VPC, security group, load balancer or API Gateway is created.
 
 ## Prerequisites
@@ -62,6 +62,28 @@ npx cdk deploy -c userPoolId="${POOL:?}" -c authDomain="${DOMAIN:?}" --require-a
 Keep the logs outside the repository (they hold the pool id). Do not create `cdk.context.json` in git; it is ignored.
 
 The stack outputs `DistributionDomainName`; that `https://<id>.cloudfront.net` host is the temporary domain used below as `<base>`.
+
+## Web dashboard rollout
+
+Run the content-review-agent gate (minimum 85) before deployment. Use the existing RemarpPlatform
+stack and production context above including productionCertificateArn and the current publisherGroup.
+Review the diff for a separate private web asset bucket, its CloudFront distribution, the web client
+and branding in the existing pool, and the retained Drafts table. The web distribution's default
+HTTPS domain is the DashboardUrl output. It needs no DNS change. The repository root index.html is the source of truth for hub/index.html. A redeploy can replace
+manual hub index uploads made through publishStatic. The stack deploys the hub index,
+/login/ redirect and customer pages with prune disabled. Invalidate /, /index.html, /hub/index.html,
+/login/ and /hub/login/index.html on the content distribution if older copies are cached.
+A staging stack must set baseUrl to its own reachable HTTPS content origin before testing sign-in.
+
+Check the public list, login, draft save and reload, sandbox preview, target confirmation, version
+restore, customer gate and logout using test accounts in staging. Dashboard requests carry the
+ID token and a SHA-256 digest for JSON bodies. CloudFront allows CORS only from DashboardUrl.
+The separate dashboard origin stores tokens in sessionStorage. Role and owner checks run on the API.
+A saved private draft belongs to one Cognito sub and slug. The browser imports plain slide text
+from TXT, slides.json or a single HTML file. Review the extracted text before publishing. Files,
+animations and scripts stay local. The optional notes field stays in Drafts. Publishing replaces
+the entire deck with one escaped, scrollable index.html. Restore republishes a version manifest
+as a new head. Desktop and CLI decks can still use the existing multi-file publication workflow.
 
 ## Post-deploy checks
 

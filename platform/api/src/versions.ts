@@ -272,7 +272,7 @@ async function claimVid(slug: string, vid: string, manifestJson: string): Promis
   }
 }
 
-export async function commitVersion({ caller, params, body, deps }: RouteContext): Promise<RouteResult> {
+export async function commitVersion({ caller, params, body, deps }: RouteContext, titleOverride?: string): Promise<RouteResult> {
   const b = objectBody(body);
   const baseRev = b.baseRev;
   if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 0) throw badRequest('invalid baseRev');
@@ -305,9 +305,10 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
     createdAt: new Date().toISOString(),
     contentHash: sha256Hex(manifestJson),
     fileCount: manifest.length,
+    titleAtCommit: titleOverride ?? deck.title,
     bytes: manifest.reduce((a, e) => a + e.size, 0),
   };
-  if (!(await commitHead(version))) {
+  if (!(await commitHead(version, titleOverride))) {
     // A duplicate of this same request may have won.
     const raced = await findVersionByRequestId(slug, requestId);
     if (raced) return repeatCommit(raced, deps);

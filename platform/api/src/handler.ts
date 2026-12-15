@@ -1,6 +1,7 @@
 import type { LambdaFunctionURLEvent, LambdaFunctionURLResult } from 'aws-lambda';
 import { requireCaller } from './auth.js';
-import { deleteCustomer, getCustomerCatalog, getCustomers, putCustomer } from './customers.js';
+import { getDraft, preview, publishDraft, restoreVersion, saveDraft, workspace } from './workspace.js';
+import { putLogo, deleteCustomer, getCustomerCatalog, getCustomers, putCustomer } from './customers.js';
 import {
   createDeck,
   deleteDeck,
@@ -30,6 +31,13 @@ export type FunctionUrlResponse = { statusCode: number; headers: Record<string, 
 
 // Register new routes here.
 export const routes: Route[] = [
+  { method: 'GET', path: '/api/v1/workspace', run: workspace },
+  { method: 'GET', path: '/api/v1/drafts/{slug}', run: getDraft },
+  { method: 'PUT', path: '/api/v1/drafts/{slug}', run: saveDraft },
+  { method: 'POST', path: '/api/v1/preview', run: preview },
+  { method: 'POST', path: '/api/v1/drafts/{slug}/publish', run: publishDraft },
+  { method: 'POST', path: '/api/v1/decks/{slug}/restore', run: restoreVersion },
+  { method: 'PUT', path: '/api/v1/admin/customers/{customer}/logo', run: putLogo },
   { method: 'GET', path: '/api/v1/me', run: getMe },
   { method: 'POST', path: '/api/v1/decks', run: createDeck },
   { method: 'GET', path: '/api/v1/decks/{slug}', run: getDeckDetail },
@@ -92,6 +100,9 @@ export function createHandler(overrides: Partial<Deps> = {}) {
   const deps: Deps = { edgeMap, ...overrides };
   return async (req: FunctionUrlRequest): Promise<FunctionUrlResponse> => {
     try {
+      if (req.requestContext.http.method === 'OPTIONS' && req.rawPath.startsWith('/api/v1/')) {
+        return respond(204);
+      }
       // Every route, known or not, needs a valid token first.
       const caller = await requireCaller(req.headers ?? {}, deps.verifier);
       const method = req.requestContext.http.method.toUpperCase();

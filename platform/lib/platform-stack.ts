@@ -107,7 +107,7 @@ export class PlatformStack extends Stack {
             frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
             referrerPolicy: { referrerPolicy: cloudfront.HeadersReferrerPolicy.NO_REFERRER, override: true },
             contentSecurityPolicy: {
-              contentSecurityPolicy: "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; " +
+              contentSecurityPolicy: "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; media-src data:; " +
                 "frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; " +
                 `connect-src 'self' ${baseUrl} https://${authDomain}`,
               override: true,

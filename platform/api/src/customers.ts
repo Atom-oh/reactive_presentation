@@ -1,3 +1,5 @@
+import { crc32 } from 'node:zlib';
+import { isSilentMp4, motionLimit } from '../../lib/dashboard/motion.js';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { s3 } from './aws-clients.js';
 import { requiredEnv } from './env.js';
@@ -65,7 +67,53 @@ export async function getCustomerCatalog(ctx: RouteContext): Promise<RouteResult
   return { status: 200, body: catalogEntries(await listDecks(), name) };
 }
 
-async function writeLogo(customer: string, logo: string | null) {
+type Logo = string | { poster: string; video: string } | null;
+
+function decode(value: unknown, mime: string, limit: number): Buffer {
+  const prefix = 'data:' + mime + ';base64,';
+  if (typeof value !== 'string' || !value.startsWith(prefix) ||
+      value.length > prefix.length + 4 * Math.ceil(limit / 3)) throw new HttpError(400, 'invalid_logo');
+  const encoded = value.slice(prefix.length);
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.length > limit || bytes.toString('base64') !== encoded) throw new HttpError(400, 'invalid_logo');
+  return bytes;
+}
+
+function png(value: unknown): string {
+  const bytes = decode(value, 'image/png', 250_000);
+  if (bytes.length < 57 || bytes.toString('hex', 0, 16) !== '89504e470d0a1a0a0000000d49484452' ||
+      !bytes.readUInt32BE(16) || !bytes.readUInt32BE(20) ||
+      bytes.subarray(-12).toString('hex') !== '0000000049454e44ae426082') throw new HttpError(400, 'invalid_logo');
+  let hasData = false;
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const size = bytes.readUInt32BE(offset);
+    const end = offset + 8 + size;
+    if (end + 4 > bytes.length || crc32(bytes.subarray(offset + 4, end)) !== bytes.readUInt32BE(end)) {
+      throw new HttpError(400, 'invalid_logo');
+    }
+    const type = bytes.toString('latin1', offset + 4, offset + 8);
+    if (type === 'IDAT' && size) hasData = true;
+    if (type === 'IEND') {
+      if (hasData && end + 4 === bytes.length) return value as string;
+      break;
+    }
+    offset = end + 4;
+  }
+  throw new HttpError(400, 'invalid_logo');
+}
+
+function parseLogo(value: unknown): Logo {
+  if (value === null) return null;
+  if (typeof value === 'string') return png(value);
+  if (!value || typeof value !== 'object' || !('video' in value) || !('poster' in value) ||
+      typeof value.video !== 'string' || !isSilentMp4(decode(value.video, 'video/mp4', motionLimit))) {
+    throw new HttpError(400, 'invalid_logo');
+  }
+  return { poster: png(value.poster), video: value.video };
+}
+
+async function writeLogo(customer: string, logo: Logo) {
   await s3().send(new PutObjectCommand({
     Bucket: requiredEnv('BUCKET'),
     Key: `meta/customers/${customer}/logo.json`,
@@ -79,12 +127,6 @@ export async function putLogo(ctx: RouteContext): Promise<RouteResult> {
   if (!ctx.caller.isAdmin) throw forbidden();
   const customer = await requireCustomer(ctx);
   const { logo } = objectBody(ctx.body);
-  if (logo !== null) {
-    if (typeof logo !== 'string' || logo.length > 350_000 ||
-        !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(logo)) {
-      throw new HttpError(400, 'invalid_logo');
-    }
-  }
-  await writeLogo(customer, logo);
+  await writeLogo(customer, parseLogo(logo));
   return { status: 204 };
 }

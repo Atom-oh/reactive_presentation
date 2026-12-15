@@ -1,3 +1,4 @@
+import { isSilentMp4, motionLimit } from './motion.js';
 import { initialize, logout, api } from './session.js';
 import { importSlides } from './import.js';
 
@@ -65,6 +66,7 @@ async function refreshList() {
   const next = await api('workspace');
   customers = next.canPublish || me.isAdmin ? (await api('customers')).customers : [];
   workspace = next;
+  clearMotion();
   for (const id of ['drafts', 'decks', 'managed', 'clients', 'logoClient']) $(id).replaceChildren();
   for (const draft of workspace.drafts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) {
     card('drafts', '비공개 / ' + new Date(draft.updatedAt).toLocaleDateString('ko-KR'), draft.title,
@@ -85,13 +87,14 @@ async function refreshList() {
     for (const customer of customers) {
       $('logoClient').add(new Option(customer.name, customer.name));
       card('clients', '자료 ' + customer.decks + '개', '/' + customer.name + '/', '비밀번호 / 로고 관리', () => {
+        clearMotion();
         $('customer').value = $('logoClient').value = customer.name;
         $('password').value = '';
         $('password').focus();
       });
     }
     if (!customers.length) $('clients').textContent = '첫 고객 경로와 비밀번호를 등록하세요.';
-    $('logo').disabled = $('removeLogo').disabled = !customers.length;
+    $('motion').disabled = $('logo').disabled = $('removeLogo').disabled = !customers.length;
   }
 }
 
@@ -314,7 +317,8 @@ async function logoChange(logo) {
   const customer = $('logoClient').value;
   if (!customer || !confirm('/' + customer + '/ 로고를 ' + (logo ? '변경' : '삭제') + '할까요?')) return;
   await api('admin/customers/' + customer + '/logo', 'PUT', { logo });
-  message('고객 로고를 저장했습니다.');
+  clearMotion();
+  message(logo ? '고객 로고를 저장했습니다.' : '고객 로고를 삭제했습니다.');
 }
 
 on('login', () => {
@@ -382,18 +386,104 @@ on('passwordForm', async () => {
   $('logoClient').value = name;
   message('고객 경로와 비밀번호를 저장했습니다.');
 }, 'submit');
+function clearMotion() {
+  $('motionPreview').hidden = true;
+  const video = $('previewVideo');
+  if (video.hasAttribute('src')) {
+    video.removeAttribute('src');
+    video.load();
+  }
+  $('poster').removeAttribute('src');
+}
+
+function readData(file) {
+  const reader = new FileReader();
+  return new Promise((resolve, reject) => {
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+async function capturePoster(video, src) {
+  let timer;
+  await new Promise((resolve, reject) => {
+    const fail = () => reject(new Error('영상을 읽을 수 없습니다. 재생 가능한 MP4를 선택하세요.'));
+    timer = setTimeout(fail, 10000);
+    video.onerror = fail;
+    video.onloadedmetadata = () => {
+      if (!Number.isFinite(video.duration) || video.duration <= 0) return fail();
+      video.currentTime = Math.max(0, video.duration - 0.001);
+    };
+    video.onseeked = resolve;
+    video.src = src;
+    video.load();
+  }).finally(() => {
+    clearTimeout(timer);
+    video.onerror = video.onloadedmetadata = video.onseeked = null;
+  });
+  const poster = currentFrame(video);
+  video.currentTime = 0;
+  return poster;
+}
+
+function currentFrame(video) {
+  const canvas = document.createElement('canvas');
+  const scale = Math.min(1, 400 / video.videoWidth, 144 / video.videoHeight);
+  canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+  canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/png');
+}
+
+on('logoClient', clearMotion, 'change');
+on('cancelMotion', clearMotion);
+on('motion', async () => {
+  const file = $('motion').files[0];
+  $('motion').value = '';
+  if (!file) return;
+  clearMotion();
+  if (file.type !== 'video/mp4' || file.size > motionLimit || !isSilentMp4(new Uint8Array(await file.arrayBuffer()))) {
+    throw new Error('오디오 트랙이 없는 2 MB 이하 MP4(H.264 또는 VP9)를 선택하세요.');
+  }
+  try {
+    $('poster').src = await capturePoster($('previewVideo'), await readData(file));
+    $('motionTime').max = $('previewVideo').duration;
+    $('motionTime').value = 0;
+    $('motionPreview').hidden = false;
+  } catch (error) {
+    clearMotion();
+    throw error;
+  }
+}, 'change');
+const preview = $('previewVideo');
+on('playMotion', async () => {
+  if (preview.paused) await preview.play();
+  else preview.pause();
+});
+preview.onplay = () => { $('playMotion').textContent = '일시 정지'; };
+preview.onpause = preview.onemptied = () => { $('playMotion').textContent = '재생'; };
+preview.ontimeupdate = () => { $('motionTime').value = preview.currentTime; };
+$('motionTime').oninput = () => {
+  preview.pause();
+  preview.currentTime = $('motionTime').valueAsNumber;
+};
+on('selectPoster', () => {
+  const video = $('previewVideo');
+  video.pause();
+  if (video.readyState < 2 || video.seeking) throw new Error('영상이 준비되면 다시 선택하세요.');
+  $('poster').src = currentFrame(video);
+  message('선택한 장면을 정적 로고 미리보기에 반영했습니다.');
+});
+on('saveMotion', () => {
+  if (!$('motionPreview').hidden) return logoChange({ video: $('previewVideo').src, poster: $('poster').src });
+});
 on('logo', async () => {
   const file = $('logo').files[0];
   $('logo').value = '';
   if (!file) return;
   if (file.type !== 'image/png' || file.size > 250000) throw new Error('250 KB 이하 PNG 파일을 선택하세요.');
-  const reader = new FileReader();
-  const data = await new Promise((resolve, reject) => {
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-  await logoChange(data);
+  await logoChange(await readData(file));
 }, 'change');
 on('removeLogo', () => logoChange(null));
 window.onbeforeunload = event => { if (dirty) event.preventDefault(); };

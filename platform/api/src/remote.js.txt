@@ -15,7 +15,7 @@
   const aad = (direction, seq) => utf8.encode(['remarp1', sid, device, direction, seq].join('|'));
   let token = encode(random(32)), key, socket, retry = 0, finished = false, timer;
   let authenticated = false, pending = null;
-  let outgoing = Promise.resolve(), incoming = Promise.resolve();
+  let outgoing = { tail: Promise.resolve() }, incoming = Promise.resolve();
   let lastMessage = 0, lastPing = 0, lastHello = 0, nextSeq = 0, stateSeq = 0, highest = 0;
   let expiresAt = Date.now() + 14400000, enabled = false;
   let state = null, baseElapsed = 0, receivedAt = 0;
@@ -33,7 +33,7 @@
   function end(text) {
     finished = true;
     clearTimeout(timer);
-    settle();
+    discardOutgoing();
     socket?.close();
     key = token = invite = rawKey = state = shownNotes = null;
     images.clear();
@@ -51,23 +51,30 @@
     pending = null;
   }
 
+  function discardOutgoing() {
+    // Invalidate queued and encrypting taps before resolving the ACK wait.
+    // The same socket may carry the next hello after the Mac reconnects.
+    outgoing = { tail: Promise.resolve() };
+    settle();
+  }
+
   function encrypt(message) {
-    const ws = socket;
-    outgoing = outgoing.then(async () => {
-      if (finished || socket !== ws || ws.readyState !== 1) return;
+    const ws = socket, queue = outgoing;
+    queue.tail = queue.tail.then(async () => {
+      if (queue !== outgoing || finished || socket !== ws || ws.readyState !== 1) return;
       const seq = ++nextSeq, iv = random(12);
       if (message.type === 'command') message.seq = seq;
       const encrypted = await crypto.subtle.encrypt(
         { name: 'AES-GCM', iv, additionalData: aad('p2m', seq) }, key, utf8.encode(JSON.stringify(message)));
       const box = encode(new Uint8Array([...iv, ...new Uint8Array(encrypted)]));
-      if (finished || socket !== ws || ws.readyState !== 1) return;
+      if (queue !== outgoing || finished || socket !== ws || ws.readyState !== 1) return;
       // Serialize phone frames through the relay, including independently
       // scheduled Lambda invocations. Never retry a command after a timeout.
       await new Promise(resolve => {
         pending = { seq, resolve, timeout: setTimeout(() => ws.close(), 5000) };
         ws.send(JSON.stringify({ op: 'data', device, seq, box }));
       });
-    }).catch(() => ws.close());
+    }).catch(() => { if (queue === outgoing) ws.close(); });
   }
 
   function hello() {
@@ -120,13 +127,16 @@
       if (pending?.seq === m.seq) settle();
       return;
     }
-    if (m.op === 'error') settle();
     if (m.op === 'ended') return end('발표가 끝났습니다.');
     if (m.op === 'replaced') return end('다른 탭에서 이 리모컨을 열었습니다.');
     if (m.op === 'revoked') return end('Mac에서 이 기기의 연결을 끊었습니다.');
     if (m.op === 'error' && m.code === 'denied') return end('연결이 만료되었습니다. Mac에서 새 QR 코드를 스캔하세요.');
-    if (m.op === 'offline' || m.code === 'offline') return status('Mac이 다시 연결되기를 기다리는 중…');
+    if (m.op === 'offline' || m.code === 'offline') {
+      discardOutgoing();
+      return status('Mac이 다시 연결되기를 기다리는 중…');
+    }
     if (m.op === 'error') {
+      settle();
       if (!authenticated) return ws.close();
       $('request').textContent = '요청이 처리되지 않았습니다. 슬라이드 위치를 확인하세요.';
       return;
@@ -161,7 +171,7 @@
   function connect() {
     if (finished) return;
     clearTimeout(timer);
-    settle();
+    discardOutgoing();
     status('Mac에 연결하는 중…');
     authenticated = false;
     const ws = socket = new WebSocket('__REMOTE_WS__');
@@ -175,7 +185,7 @@
     ws.onclose = () => {
       if (finished || ws !== socket) return;
       socket = null;
-      settle();
+      discardOutgoing();
       status('연결이 끊겼습니다. 다시 연결하는 중…');
       timer = setTimeout(connect, Math.min(15000, 500 * 2 ** retry++) + Math.random() * 250);
     };

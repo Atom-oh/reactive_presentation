@@ -97,3 +97,26 @@ it.each(['ended', 'revoked'])('ignores data and ACKs queued after %s', async op 
   expect(buttons.every(button => button.disabled)).toBe(true);
   expect(sent).toEqual([1, 2]);
 });
+
+it.each(['error', 'offline'])('drops queued taps on %s before accepting fresh taps after recovery', async op => {
+  const { device, buttons, receive, sent, state, tap } = await phone();
+  tap();
+  tap();
+  tap();
+  await vi.waitFor(() => expect(sent).toEqual([1, 2]));
+  receive(op === 'error' ? { op, code: 'offline', request: 'data', device, seq: 2 } : { op });
+  await vi.waitFor(() => expect(buttons.every(button => button.disabled)).toBe(true));
+  receive({ op: 'ack', seq: 2 });
+  state(2);
+  await vi.waitFor(() => expect(buttons.every(button => !button.disabled)).toBe(true));
+  expect(sent).toEqual([1, 2]);
+  tap();
+  tap();
+  await vi.waitFor(() => expect(sent).toEqual([1, 2, 3]));
+  receive({ op: 'ack', seq: 2 });
+  receive({ op: 'error', code: 'offline', request: 'data', device, seq: 2 });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(sent).toEqual([1, 2, 3]);
+  receive({ op: 'ack', seq: 3 });
+  await vi.waitFor(() => expect(sent).toEqual([1, 2, 3, 4]));
+});

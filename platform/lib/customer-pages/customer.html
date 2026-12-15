@@ -51,6 +51,7 @@
 </head>
 <body>
 <main>
+  <img id="logo" alt="고객 로고" hidden style="max-height:64px;max-width:200px;margin-bottom:20px">
   <h1>장표 목록</h1>
   <p id="status">불러오는 중입니다</p>
   <div id="decks"></div>
@@ -139,6 +140,15 @@
       sessionStorage.removeItem('rp_gate_tried_' + customer);
     } catch (e) {}
 
+    fetch('logo.json', { cache: 'no-store' }).then(function (response) {
+      return response.json();
+    }).then(function (logo) {
+      if (typeof logo === 'string' && logo.startsWith('data:image/png;base64,')) {
+        var image = document.getElementById('logo');
+        image.src = logo;
+        image.hidden = false;
+      }
+    }).catch(function () {});
     entries.forEach(function (entry) {
       decks.appendChild(card(customer, entry));
     });

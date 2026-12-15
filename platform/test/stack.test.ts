@@ -47,6 +47,11 @@ const onlyOne = (type: string) => {
   expect(found).toHaveLength(1);
   return found[0];
 };
+const resource = (type: string, prefix: string) => {
+  const found = ofType(type).filter(([id]) => id.startsWith(prefix));
+  expect(found).toHaveLength(1);
+  return found[0];
+};
 const deploymentTo = (prefix: string) => {
   const found = ofType('Custom::CDKBucketDeployment').filter(([, r]) => r.Properties.DestinationBucketKeyPrefix === prefix);
   expect(found).toHaveLength(1);
@@ -112,19 +117,21 @@ describe('PlatformStack', () => {
     const cf = statements.filter((s) => s.Effect === 'Allow' && JSON.stringify(s.Principal).includes('cloudfront.amazonaws.com'));
     expect(cf.flatMap(actionsOf)).toEqual(expect.arrayContaining(['s3:GetObject', 's3:ListBucket']));
     // Only this distribution may read through OAC.
-    const [distId] = onlyOne('AWS::CloudFront::Distribution');
+    const [distId] = resource('AWS::CloudFront::Distribution', 'Cdn');
     for (const s of cf as (Statement & { Condition?: Record<string, Record<string, unknown>> })[]) {
       const equals = Object.entries(s.Condition?.StringEquals ?? {});
       const sourceArn = equals.filter(([k]) => k.toLowerCase() === 'aws:sourcearn').map(([, v]) => v);
       expect(sourceArn).toHaveLength(1);
-      expect(JSON.stringify(sourceArn[0])).toContain(JSON.stringify({ Ref: distId }));
+      const isWeb = JSON.stringify(s.Resource).includes('WebAssets');
+      const expected = isWeb ? resource('AWS::CloudFront::Distribution', 'Web')[0] : distId;
+      expect(JSON.stringify(sourceArn[0])).toContain(JSON.stringify({ Ref: expected }));
     }
   });
 
   it('exposes the API only through an IAM-auth Function URL behind CloudFront OAC', () => {
     const [, url] = onlyOne('AWS::Lambda::Url');
     expect(url.Properties.AuthType).toBe('AWS_IAM');
-    const [distId] = onlyOne('AWS::CloudFront::Distribution');
+    const [distId] = resource('AWS::CloudFront::Distribution', 'Cdn');
     const perms = ofType('AWS::Lambda::Permission').map(([, r]) => r.Properties);
     expect(perms.length).toBeGreaterThan(0);
     for (const p of perms) {
@@ -140,11 +147,11 @@ describe('PlatformStack', () => {
     const oacTypes = ofType('AWS::CloudFront::OriginAccessControl').map(
       ([, r]) => r.Properties.OriginAccessControlConfig.OriginAccessControlOriginType,
     );
-    expect(oacTypes.sort()).toEqual(['lambda', 's3']);
+    expect(oacTypes.sort()).toEqual(['lambda', 's3', 's3']);
   });
 
   it('routes /api/* to the Function URL uncached, forwarding only the API headers', () => {
-    const [, dist] = onlyOne('AWS::CloudFront::Distribution');
+    const [, dist] = resource('AWS::CloudFront::Distribution', 'Cdn');
     const cfg = dist.Properties.DistributionConfig;
     const api = cfg.CacheBehaviors.find((b: { PathPattern: string }) => b.PathPattern === '/api/*');
     expect(api.AllowedMethods).toHaveLength(7);
@@ -182,7 +189,7 @@ describe('PlatformStack', () => {
     expect(code).not.toContain('__KVS_ID__');
     expect(code).toContain(JSON.stringify({ 'Fn::GetAtt': [kvsId, 'Id'] }));
 
-    const cfg = onlyOne('AWS::CloudFront::Distribution')[1].Properties.DistributionConfig;
+    const cfg = resource('AWS::CloudFront::Distribution', 'Cdn')[1].Properties.DistributionConfig;
     const def = cfg.DefaultCacheBehavior;
     expect(def.ViewerProtocolPolicy).toBe('redirect-to-https');
     expect(cfg.DefaultRootObject).toBe('index.html');
@@ -192,7 +199,7 @@ describe('PlatformStack', () => {
   });
 
   it('serves 404s from /hub/404.html through a behavior the router never rewrites', () => {
-    const cfg = onlyOne('AWS::CloudFront::Distribution')[1].Properties.DistributionConfig;
+    const cfg = resource('AWS::CloudFront::Distribution', 'Cdn')[1].Properties.DistributionConfig;
     expect(cfg.CustomErrorResponses).toEqual([
       expect.objectContaining({ ErrorCode: 404, ResponseCode: 404, ResponsePagePath: '/hub/404.html' }),
     ]);
@@ -214,7 +221,7 @@ describe('PlatformStack', () => {
   });
 
   it('adds the remarp-app client to the imported pool', () => {
-    template.resourceCountIs('AWS::Cognito::UserPoolClient', 1);
+    template.resourceCountIs('AWS::Cognito::UserPoolClient', 2);
     template.hasResourceProperties('AWS::Cognito::UserPoolClient', {
       UserPoolId: 'ap-northeast-2_TEST',
       ClientName: 'remarp-app',
@@ -230,7 +237,7 @@ describe('PlatformStack', () => {
       ReadAttributes: Match.arrayEquals(['email', 'name']),
       WriteAttributes: Match.arrayEquals(['email', 'name']),
     });
-    const [clientId] = onlyOne('AWS::Cognito::UserPoolClient');
+    const [clientId] = resource('AWS::Cognito::UserPoolClient', 'PoolRemarpApp');
     template.hasResourceProperties('AWS::Cognito::ManagedLoginBranding', {
       UserPoolId: 'ap-northeast-2_TEST',
       ClientId: { Ref: clientId },
@@ -240,7 +247,7 @@ describe('PlatformStack', () => {
 
   it('creates encrypted, PITR-enabled, retained tables with the keys the API uses', () => {
     const tables = ofType('AWS::DynamoDB::Table');
-    expect(tables).toHaveLength(2);
+    expect(tables).toHaveLength(3);
     for (const [, t] of tables) {
       expect((t as Resource & { DeletionPolicy?: string }).DeletionPolicy).toBe('Retain');
       expect(t.Properties.TableName).toBeUndefined();
@@ -251,6 +258,7 @@ describe('PlatformStack', () => {
     expect(schemas).toEqual(
       [
         [{ AttributeName: 'slug', KeyType: 'HASH' }],
+        [{ AttributeName: 'ownerSub', KeyType: 'HASH' }, { AttributeName: 'slug', KeyType: 'RANGE' }],
         [
           { AttributeName: 'slug', KeyType: 'HASH' },
           { AttributeName: 'rev', KeyType: 'RANGE' },
@@ -272,7 +280,7 @@ describe('PlatformStack', () => {
     expect(p.VpcConfig).toBeUndefined();
     const env = p.Environment.Variables;
     expect(Object.keys(env).sort()).toEqual(
-      ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID'].sort(),
+      ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'WEB_CLIENT_ID', 'TABLE_DRAFTS', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID'].sort(),
     );
     expect(env.USER_POOL_ID).toBe('ap-northeast-2_TEST');
     expect(env.BASE_URL).toBe('https://presentation.atomai.click');
@@ -301,7 +309,7 @@ describe('PlatformStack', () => {
     }
     expect(actions.filter((a) => a.startsWith('s3:Delete'))).toEqual([]);
     // ListBucket on the bucket itself, so HeadObject on a missing blob is 404 rather than 403.
-    const [bucketId] = onlyOne('AWS::S3::Bucket');
+    const [bucketId] = resource('AWS::S3::Bucket', 'Content');
     const list = statements.find((s) => actionsOf(s).includes('s3:List*'));
     expect(list!.Resource).toEqual(expect.arrayContaining([{ 'Fn::GetAtt': [bucketId, 'Arn'] }]));
     const kvs = statements.find((s) => actionsOf(s).includes('cloudfront-keyvaluestore:PutKey'));
@@ -332,7 +340,7 @@ describe('PlatformStack', () => {
     for (const p of Object.values(params)) expect(p.Type).toBe('String');
     expect(params['/remarp/auth/user-pool-id'].Value).toBe('ap-northeast-2_TEST');
     expect(params['/remarp/auth/domain'].Value).toBe('example-auth.auth.ap-northeast-2.amazoncognito.com');
-    const [distId] = onlyOne('AWS::CloudFront::Distribution');
+    const [distId] = resource('AWS::CloudFront::Distribution', 'Cdn');
     expect(JSON.stringify(params['/remarp/api/base-url'].Value)).toContain(distId);
     expect(JSON.stringify(params['/remarp/api/base-url'].Value)).toContain('https://');
 
@@ -348,7 +356,7 @@ describe('PlatformStack', () => {
   });
 
   it('deploys the customer pages to hub/ uncached, without pruning the imported hub', () => {
-    const deploys = ofType('Custom::CDKBucketDeployment');
+    const deploys = ofType('Custom::CDKBucketDeployment').filter(([id]) => !id.startsWith('WebFiles'));
     expect(deploys.map(([, r]) => r.Properties.DestinationBucketKeyPrefix).sort()).toEqual(['hub', 'meta']);
     // One shared provider: no new Lambda for the second deployment.
     expect(new Set(deploys.map(([, r]) => JSON.stringify(r.Properties.ServiceToken))).size).toBe(1);
@@ -372,5 +380,34 @@ describe('PlatformStack', () => {
     // No SDK module left external (the SDK's error messages quote require() calls, so match statements only).
     expect(bundle).not.toMatch(/(?:=|^)\s*require\(["']@aws-sdk\//m);
     expect(bundle).not.toContain('// node_modules/@aws-sdk/signature-v4-crt/');
+  });
+});
+
+describe('isolated web publisher', () => {
+  it('binds OAuth callbacks, API CORS and the app shell to the dedicated distribution', () => {
+    const [web, distribution] = resource('AWS::CloudFront::Distribution', 'Web');
+    const [assets] = resource('AWS::S3::Bucket', 'WebAssets');
+    const [api] = resource('AWS::CloudFront::Distribution', 'Cdn');
+    const webConfig = distribution.Properties.DistributionConfig;
+    expect(JSON.stringify(webConfig.Origins)).toContain(assets);
+    expect(webConfig.Origins).toHaveLength(1);
+    expect(webConfig.DefaultCacheBehavior.ResponseHeadersPolicyId).toBeDefined();
+    const [, client] = resource('AWS::Cognito::UserPoolClient', 'PoolWebApp');
+    expect(client.Properties.AllowedOAuthFlows).toEqual(['code']);
+    expect(client.Properties.GenerateSecret).toBe(false);
+    for (const urls of [client.Properties.CallbackURLs, client.Properties.LogoutURLs]) {
+      expect(urls).toHaveLength(1);
+      expect(JSON.stringify(urls)).toContain(web);
+      expect(JSON.stringify(urls)).not.toContain(api);
+    }
+    const [, cors] = resource('AWS::CloudFront::ResponseHeadersPolicy', 'WebApiCors');
+    const config = cors.Properties.ResponseHeadersPolicyConfig.CorsConfig;
+    expect(config.AccessControlAllowOrigins.Items).toHaveLength(1);
+    expect(JSON.stringify(config.AccessControlAllowOrigins)).toContain(web);
+    expect(config.AccessControlAllowCredentials).toBe(false);
+    const [, url] = onlyOne('AWS::Lambda::Url');
+    const role = resources[url.Properties.TargetFunctionArn['Fn::GetAtt'][0]].Properties.Role['Fn::GetAtt'][0];
+    const grants = ofType('AWS::IAM::Policy').filter(([, policy]) => JSON.stringify(policy.Properties.Roles).includes(role));
+    expect(JSON.stringify(grants)).not.toContain(assets);
   });
 });

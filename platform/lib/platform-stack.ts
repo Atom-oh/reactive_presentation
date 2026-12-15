@@ -88,6 +88,73 @@ export class PlatformStack extends Stack {
       useCognitoProvidedValues: true,
     });
 
+    // Only immutable dashboard assets live on this origin. The content API has no write grant here.
+    const webBucket = new s3.Bucket(this, 'WebAssets', {
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+    });
+    const web = new cloudfront.Distribution(this, 'Web', {
+      defaultRootObject: 'index.html',
+      defaultBehavior: {
+        origin: origins.S3BucketOrigin.withOriginAccessControl(webBucket),
+        cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+        responseHeadersPolicy: new cloudfront.ResponseHeadersPolicy(this, 'WebSecurity', {
+          securityHeadersBehavior: {
+            contentTypeOptions: { override: true },
+            frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
+            referrerPolicy: { referrerPolicy: cloudfront.HeadersReferrerPolicy.NO_REFERRER, override: true },
+            contentSecurityPolicy: {
+              contentSecurityPolicy: "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; " +
+                "frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; " +
+                `connect-src 'self' ${baseUrl} https://${authDomain}`,
+              override: true,
+            },
+          },
+          customHeadersBehavior: { customHeaders: [
+            { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
+            { header: 'Cache-Control', value: 'no-store', override: true },
+          ] },
+        }),
+      },
+    });
+    const webOrigin = `https://${web.distributionDomainName}`;
+    const webClient = pool.addClient('WebApp', {
+      userPoolClientName: 'remarp-web',
+      generateSecret: false,
+      oAuth: {
+        flows: { authorizationCodeGrant: true },
+        scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
+        callbackUrls: [`${webOrigin}/index.html`],
+        logoutUrls: [`${webOrigin}/signed-out.html`],
+      },
+      supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.COGNITO],
+      enableTokenRevocation: true,
+      preventUserExistenceErrors: true,
+      refreshTokenValidity: Duration.days(1),
+      readAttributes: new cognito.ClientAttributes().withStandardAttributes({ fullname: true, email: true }),
+    });
+    new cognito.CfnManagedLoginBranding(this, 'WebBranding', {
+      userPoolId, clientId: webClient.userPoolClientId, useCognitoProvidedValues: true,
+    });
+    new s3deploy.BucketDeployment(this, 'WebFiles', {
+      destinationBucket: webBucket,
+      sources: [
+        s3deploy.Source.asset(file('./dashboard')),
+        s3deploy.Source.jsonData('web.json', {
+          baseUrl, authDomain, clientId: webClient.userPoolClientId,
+          issuer: `https://cognito-idp.${this.region}.amazonaws.com/${userPoolId}`,
+        }),
+      ],
+    });
+    new CfnOutput(this, 'DashboardUrl', { value: webOrigin });
+    const drafts = new dynamodb.Table(this, 'Drafts', {
+      ...tableProps,
+      partitionKey: { name: 'ownerSub', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'slug', type: dynamodb.AttributeType.STRING },
+    });
+
     // Seeds only at creation: CFN marks ImportSource "Updates are not supported", so editing kvs-seed.json later fails the update (no reseed, no replacement).
     const kvs = new cloudfront.KeyValueStore(this, 'Routes', {
       source: cloudfront.ImportSource.fromAsset(file('./edge/kvs-seed.json')),
@@ -107,6 +174,8 @@ export class PlatformStack extends Stack {
       environment: {
         USER_POOL_ID: userPoolId,
         CLIENT_ID: client.userPoolClientId,
+        WEB_CLIENT_ID: webClient.userPoolClientId,
+        TABLE_DRAFTS: drafts.tableName,
         TABLE_DECKS: decks.tableName,
         TABLE_VERSIONS: versions.tableName,
         BUCKET: bucket.bucketName,
@@ -118,6 +187,7 @@ export class PlatformStack extends Stack {
     });
     bucket.grantRead(api);
     bucket.grantPut(api);
+    drafts.grantReadWriteData(api);
     decks.grantReadWriteData(api);
     versions.grantReadWriteData(api);
     api.addToRolePolicy(
@@ -179,6 +249,15 @@ export class PlatformStack extends Stack {
           allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
           cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
           originRequestPolicy: apiRequestPolicy,
+          responseHeadersPolicy: new cloudfront.ResponseHeadersPolicy(this, 'WebApiCors', {
+            corsBehavior: {
+              accessControlAllowCredentials: false,
+              accessControlAllowOrigins: [webOrigin],
+              accessControlAllowMethods: ['ALL'],
+              accessControlAllowHeaders: ['Content-Type', 'X-Remarp-Token', 'X-Amz-Content-Sha256'],
+              originOverride: true,
+            },
+          }),
         },
         // The error page is fetched without the router, so it is never rewritten (R18).
         '/hub/404.html': {
@@ -221,7 +300,11 @@ export class PlatformStack extends Stack {
       destinationBucket: bucket,
       destinationKeyPrefix: 'hub',
       prune: false,
-      sources: [s3deploy.Source.asset(file('./customer-pages'))],
+      sources: [
+        s3deploy.Source.asset(file('./customer-pages')),
+        s3deploy.Source.data('index.html', readFileSync(file('../../index.html'), 'utf8')),
+        s3deploy.Source.data('login/index.html', `<meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0; url=${webOrigin}/">`),
+      ],
       cacheControl: [s3deploy.CacheControl.fromString('no-store')],
       contentType: 'text/html; charset=utf-8',
     });

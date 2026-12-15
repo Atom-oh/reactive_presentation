@@ -44,6 +44,7 @@ export type VersionItem = {
   contentHash: string;
   fileCount: number;
   bytes: number;
+  webTitle?: string;
 };
 
 export type DeckPatch = Partial<Omit<DeckItem, 'slug'>>;
@@ -268,17 +269,20 @@ export async function commitHead(version: VersionItem): Promise<boolean> {
             Update: {
               TableName: decksTable(),
               Key: { slug: version.slug },
-              UpdateExpression: 'SET #headRev = :rev, #headVid = :vid, #updatedAt = :now',
+              UpdateExpression: 'SET #headRev = :rev, #headVid = :vid, #updatedAt = :now' +
+                (version.webTitle ? ', #title = :title' : ''),
               ConditionExpression: `attribute_exists(#slug) AND ${guard.expression}`,
               ExpressionAttributeNames: {
                 '#slug': 'slug',
                 '#headRev': 'headRev',
+                ...(version.webTitle ? { '#title': 'title' } : {}),
                 '#headVid': 'headVid',
                 '#updatedAt': 'updatedAt',
                 ...guard.names,
               },
               ExpressionAttributeValues: {
                 ':rev': version.rev,
+                ...(version.webTitle ? { ':title': version.webTitle } : {}),
                 ':vid': version.vid,
                 ':now': version.createdAt,
                 ...guard.values,

@@ -1,0 +1,158 @@
+import { createHash } from 'node:crypto';
+import { GetCommand, PutCommand, QueryCommand, type QueryCommandOutput } from '@aws-sdk/lib-dynamodb';
+import { PutObjectCommand } from '@aws-sdk/client-s3';
+import { canPublishAtAll } from './auth.js';
+import { dynamo, s3 } from './aws-clients.js';
+import { canEdit, forbidden, loadVisibleDeck, notFound } from './deck-access.js';
+import { createDeck } from './decks.js';
+import { requiredEnv } from './env.js';
+import { HttpError } from './http-error.js';
+import { readManifest } from './manifest.js';
+import { badRequest, objectBody, type RouteContext, type RouteResult } from './route.js';
+import { validateSlug } from './slug.js';
+import { getDeck, getVersion, listUndeletedDecks } from './store.js';
+import { commitVersion } from './versions.js';
+
+type Draft = {
+  ownerSub: string;
+  slug: string;
+  title: string;
+  text: string;
+  notes: string;
+  updatedAt: string;
+  revision: number;
+};
+
+const table = () => requiredEnv('TABLE_DRAFTS');
+const conflict = () => new HttpError(409, 'draft_changed');
+
+function key({ caller, params }: RouteContext) {
+  if (!validateSlug(params.slug).ok) throw new HttpError(400, 'invalid_slug');
+  return { ownerSub: caller.sub, slug: params.slug };
+}
+
+async function readDraft(ctx: RouteContext): Promise<Draft> {
+  const { Item } = await dynamo().send(new GetCommand({ TableName: table(), Key: key(ctx), ConsistentRead: true }));
+  if (!Item) throw notFound();
+  return Item as Draft;
+}
+
+export async function workspace({ caller }: RouteContext): Promise<RouteResult> {
+  const drafts = [];
+  let cursor: QueryCommandOutput['LastEvaluatedKey'];
+  do {
+    const page = await dynamo().send(new QueryCommand({
+      TableName: table(), ConsistentRead: true, ExclusiveStartKey: cursor,
+      KeyConditionExpression: 'ownerSub = :owner',
+      ExpressionAttributeValues: { ':owner': caller.sub },
+      ProjectionExpression: 'slug, title, updatedAt, revision',
+    }));
+    drafts.push(...(page.Items ?? []));
+    cursor = page.LastEvaluatedKey;
+  } while (cursor);
+  const canPublish = canPublishAtAll(caller, process.env.PUBLISHER_GROUP);
+  const decks = (await listUndeletedDecks())
+    .filter(d => caller.isAdmin || (canEdit(d, caller) && (!d.customer || canPublish)))
+    .map(d => ({
+      slug: d.slug, title: d.title, headRev: d.headRev, customer: d.customer, takenDown: d.takenDown,
+      editable: canEdit(d, caller), owned: d.ownerSub === caller.sub,
+    }));
+  return { status: 200, body: { drafts, decks, canPublish } };
+}
+
+export async function getDraft(ctx: RouteContext): Promise<RouteResult> {
+  return { status: 200, body: await readDraft(ctx) };
+}
+
+export async function saveDraft(ctx: RouteContext): Promise<RouteResult> {
+  const { title, text, notes, revision } = objectBody(ctx.body);
+  if (typeof title !== 'string' || !title.trim() || title.length > 160 ||
+      typeof text !== 'string' || typeof notes !== 'string' ||
+      typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) throw badRequest();
+  if (Buffer.byteLength(text) + Buffer.byteLength(notes) > 350_000) throw new HttpError(413, 'too_large');
+  const item: Draft = {
+    ...key(ctx), title: title.trim(), text, notes, revision: revision + 1, updatedAt: new Date().toISOString(),
+  };
+  try {
+    await dynamo().send(new PutCommand({
+      TableName: table(), Item: item,
+      ConditionExpression: revision ? 'revision = :prior' : 'attribute_not_exists(slug)',
+      ExpressionAttributeValues: revision ? { ':prior': revision } : undefined,
+    }));
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') throw conflict();
+    throw error;
+  }
+  return { status: 200, body: item };
+}
+
+const escapeText = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+// Only plain slide text and the title cross the publication boundary.
+export function renderSlides({ title, text }: Pick<Draft, 'title' | 'text'>) {
+  const slides = text.split(/^---\s*$/m).map(part => part.trim()).filter(Boolean);
+  if (!slides.length || slides.length > 300) throw badRequest('invalid slide count');
+  return `<!doctype html><html lang="ko"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'">
+<title>${escapeText(title)}</title><style>
+html{scroll-snap-type:y proximity;background:#0f1117;color:#e8eaf0;font:clamp(18px,2.2vw,42px)/1.55 system-ui}
+body{margin:0}section{min-height:100svh;padding:8vw;box-sizing:border-box;scroll-snap-align:start;
+display:flex;flex-direction:column;justify-content:center;overflow-wrap:anywhere;background:linear-gradient(145deg,#242748,#10121c)}
+h1{font-size:1.9em;line-height:1.2;margin:.4em 0}p{white-space:pre-wrap;margin:0}small{color:#b4afff}
+</style>${slides.map((slide, i) => {
+    const [heading, ...body] = escapeText(slide).split('\n');
+    return `<section><small>${i + 1} / ${slides.length}</small><h1>${heading}</h1><p>${body.join('\n')}</p></section>`;
+  }).join('')}</html>`;
+}
+
+export async function preview(ctx: RouteContext): Promise<RouteResult> {
+  const { title, text } = objectBody(ctx.body);
+  if (typeof title !== 'string' || typeof text !== 'string' || title.length > 160 || Buffer.byteLength(text) > 350_000) {
+    throw badRequest();
+  }
+  return { status: 200, body: { html: renderSlides({ title, text }) } };
+}
+
+function target(ctx: RouteContext) {
+  if (!canPublishAtAll(ctx.caller, process.env.PUBLISHER_GROUP)) throw forbidden();
+  const { customer, baseRev, requestId } = objectBody(ctx.body);
+  if (customer !== null && (typeof customer !== 'string' || !validateSlug(customer).ok)) throw badRequest();
+  if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 0 ||
+      typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) {
+    throw badRequest();
+  }
+  return { customer: customer ?? undefined, baseRev, requestId };
+}
+
+export async function publishDraft(ctx: RouteContext): Promise<RouteResult> {
+  const destination = target(ctx);
+  const draft = await readDraft(ctx);
+  if (draft.revision !== objectBody(ctx.body).revision) throw conflict();
+  const html = renderSlides(draft);
+  const { slug, title } = draft;
+  const deck = await getDeck(slug);
+  if (!deck) {
+    if (destination.baseRev !== 0) throw conflict();
+    await createDeck({ ...ctx, body: { slug, title, customer: destination.customer } });
+  } else {
+    if (!canEdit(deck, ctx.caller) || deck.deleted || deck.takenDown) throw forbidden();
+    if (deck.customer !== destination.customer || deck.entry !== 'index.html') throw new HttpError(409, 'wrong_target');
+  }
+  const sha256 = createHash('sha256').update(html).digest('hex');
+  await s3().send(new PutObjectCommand({ Bucket: requiredEnv('BUCKET'), Key: `blobs/${sha256}`, Body: html }));
+  return commitVersion({ ...ctx, body: { ...destination, files: [{ path: 'index.html', sha256 }] } }, title);
+}
+
+export async function restoreVersion(ctx: RouteContext): Promise<RouteResult> {
+  const destination = target(ctx);
+  const deck = await loadVisibleDeck(ctx.params.slug, ctx.caller);
+  if (!canEdit(deck, ctx.caller) || deck.takenDown) throw forbidden();
+  if (deck.customer !== destination.customer) throw new HttpError(409, 'wrong_target');
+  const { rev } = objectBody(ctx.body);
+  if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev < 1) throw badRequest();
+  const version = await getVersion(deck.slug, rev);
+  if (!version) throw notFound();
+  const files = await readManifest(deck.slug, version.vid);
+  return commitVersion({ ...ctx, body: { ...destination, files } }, version.webTitle);
+}

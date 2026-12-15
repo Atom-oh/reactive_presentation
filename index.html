@@ -58,6 +58,11 @@
       pointer-events: none;
     }
 
+    .hub-login {
+      display:inline-block; margin:1.25rem 0 1rem; padding:.7rem 1.25rem;
+      border-radius:8px; background:#fff; color:#242748; font-weight:600; text-decoration:none;
+    }
+    .hub-login:hover { background:#e6e3ff; }
     /* Main content area */
     .hub-main {
       flex: 1;
@@ -208,6 +213,7 @@
   <div class="hub-hero">
     <h1>Reactive Presentations</h1>
     <p>Interactive training slides with Canvas animations, live simulations & quizzes</p>
+    <a class="hub-login" id="login" href="/login/" rel="noreferrer">로그인 · 내 발표자료</a>
     <img src="common/pptx-theme/images/Picture_8.png" alt="" class="hero-logo" />
     <img src="common/pptx-theme/images/logo_1.png" alt="" class="hero-aws-logo" />
   </div>
@@ -537,6 +543,29 @@
   </div>
 
   <script>
+  // Keep the curated cards (including exports) and append new public catalog entries.
+  fetch('/catalog.json').then(response => response.json()).then(entries => {
+    const grid = document.querySelector('.hub-grid');
+    const known = new Set(Array.from(grid.querySelectorAll('.hub-card > a'), a => a.pathname.split('/')[1]));
+    for (const entry of entries) {
+      if (known.has(entry.slug) || !/^[a-z0-9][a-z0-9-]{1,62}$/.test(entry.slug)) continue;
+      const path = entry.entry.split('/');
+      if (path.some(segment => !segment || segment === '.' || segment === '..')) continue;
+      const card = document.createElement('a');
+      card.className = 'hub-card';
+      card.style.textDecoration = 'none';
+      card.href = '/' + entry.slug + '/' + path.map(encodeURIComponent).join('/');
+      const title = document.createElement('h2');
+      title.textContent = entry.title || entry.slug;
+      const description = document.createElement('p');
+      description.className = 'card-desc';
+      description.textContent = entry.description || '';
+      card.append(title, description);
+      grid.append(card);
+      known.add(entry.slug);
+    }
+  }).catch(() => {});
+
   /* Card click → navigate to presentation (export buttons stop propagation) */
   document.querySelectorAll('.hub-card').forEach(function(card) {
     card.addEventListener('click', function(e) {

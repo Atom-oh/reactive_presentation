@@ -72,6 +72,10 @@ async function customerRequest(request, customer, hash, rest) {
     request.uri = '/hub/customer.html';
     return request;
   }
+  if (rest === '/logo.json') {
+    request.uri = '/meta/customers/' + customer + '/logo.json';
+    return request;
+  }
   if (rest === '/catalog.json') {
     request.uri = '/meta/customers/' + customer + '/catalog.json';
     return request;

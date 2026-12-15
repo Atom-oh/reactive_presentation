@@ -74,12 +74,31 @@ const canceled = (codes: string[]) =>
   });
 
 function installFakes() {
+  const drafts = new Map();
+  const draftId = (d: Record<string, string>) => d.ownerSub + '/' + d.slug;
+  ddb.on(PutCommand).callsFake(async input => {
+    if (input.TableName === 'Decks') {
+      decks.set(input.Item.slug, input.Item);
+      return {};
+    }
+    const id = draftId(input.Item);
+    if (drafts.get(id)?.revision !== input.ExpressionAttributeValues?.[':prior']) {
+      throw Object.assign(new Error('conflict'), { name: 'ConditionalCheckFailedException' });
+    }
+    drafts.set(id, input.Item);
+    return {};
+  });
   ddb.on(GetCommand).callsFake(async (input) => {
+    if (input.TableName === 'Drafts') return { Item: drafts.get(draftId(input.Key)) };
     if (input.TableName === 'Decks') return { Item: structuredClone(decks.get(input.Key.slug)) };
     return { Item: structuredClone(versions.find((v) => v.slug === input.Key.slug && v.rev === input.Key.rev)) };
   });
   ddb.on(QueryCommand).callsFake(async (input) => {
     const vals = input.ExpressionAttributeValues;
+    if (input.TableName === 'Drafts') {
+      return { Items: [...drafts.values()].filter(d => d.ownerSub === vals[':owner'])
+        .map(({ slug, title, revision, updatedAt }) => ({ slug, title, revision, updatedAt })) };
+    }
     let items = versions.filter((v) => v.slug === vals[':slug']);
     if (vals[':requestId'] !== undefined) items = items.filter((v) => v.requestId === vals[':requestId']);
     return { Items: structuredClone(items) };
@@ -205,6 +224,7 @@ beforeAll(() => {
   vi.stubEnv('AWS_ACCESS_KEY_ID', 'AKIDEXAMPLE');
   vi.stubEnv('AWS_SECRET_ACCESS_KEY', 'secret');
   vi.stubEnv('TABLE_DECKS', 'Decks');
+  vi.stubEnv('TABLE_DRAFTS', 'Drafts');
   vi.stubEnv('TABLE_VERSIONS', 'Versions');
   vi.stubEnv('BUCKET', BUCKET);
 });
@@ -951,3 +971,55 @@ it('publishes and replaces legacy and HTML v1 decks through the CLI, API and vie
     cli.close();
   }
 }, 30000);
+
+describe('private web drafts through the authenticated handler', () => {
+  const path = '/api/v1/drafts/web-deck';
+  const draft = { revision: 0, title: 'Web', text: '<script>bad()</script>\n---\nTwo', notes: 'secret notes' };
+  const publish = { revision: 1, requestId: RID_A, baseRev: 0, customer: null };
+
+  it('scopes reads to the caller, refuses stale saves and keeps notes out of all published objects', async () => {
+    expect((await handle(req('PUT', path, 'owner', draft))).statusCode).toBe(200);
+    expect((await handle(req('PUT', path, 'owner', draft))).statusCode).toBe(409);
+    for (const actor of ['stranger', 'admin']) {
+      expect((await handle(req('GET', path, actor, undefined))).statusCode).toBe(404);
+      expect((await call(path + '/publish', actor, publish)).statusCode).toBe(404);
+    }
+    expect((await handle(req('GET', path, 'owner', undefined))).body).toContain('secret notes');
+    expect(objects.size).toBe(0);
+    expect((await call(path + '/publish', 'owner', { ...publish, customer: undefined })).statusCode).toBe(400);
+    expect((await call(path + '/publish', 'owner', { ...publish, revision: 2 })).statusCode).toBe(409);
+    const result = await call(path + '/publish', 'owner', publish);
+    expect(result.statusCode).toBe(201);
+    const html = objects.get('decks/web-deck/' + result.json.vid + '/index.html')!.body;
+    expect(html).toContain('&lt;script&gt;');
+    expect(html).not.toContain('<script>');
+    expect(JSON.stringify([...objects])).not.toContain('secret notes');
+    expect(objects.get('meta/catalog.json')!.body).toContain('web-deck');
+    const restore = { ...publish, baseRev: 1, requestId: RID_B, rev: 1 };
+    expect((await call('/api/v1/decks/web-deck/restore', 'stranger', restore)).statusCode).toBe(403);
+    expect((await call('/api/v1/decks/web-deck/restore', 'owner', restore)).json.rev).toBe(2);
+  });
+
+  it('requires publisher rights, edit rights and a matching audience', async () => {
+    seedDeck({ slug: 'web-deck', customer: 'acme' });
+    for (const actor of ['owner', 'stranger']) await handle(req('PUT', path, actor, draft));
+    expect((await call(path + '/publish', 'owner', publish)).statusCode).toBe(409);
+    expect((await call(path + '/publish', 'stranger', publish)).statusCode).toBe(403);
+    vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+    const customerPublish = { ...publish, customer: 'acme' };
+    expect((await call(path + '/publish', 'owner', customerPublish)).statusCode).toBe(403);
+    expect((await call(path + '/publish', 'publisher', customerPublish)).statusCode).toBe(201);
+    expect(objects.get('meta/catalog.json')!.body).toBe('[]');
+    expect(kvs.get('web-deck')).toMatch(/^p:acme:/);
+  });
+
+  it('accepts logos only from admins for existing customers and rejects active documents', async () => {
+    edgeMap.get = async () => 'c:example';
+    const route = '/api/v1/admin/customers/acme/logo';
+    const put = (actor: string, logo: string | null) => handle(req('PUT', route, actor, { logo }));
+    expect((await put('owner', null)).statusCode).toBe(403);
+    expect((await put('admin', 'data:image/svg+xml,<svg/>')).statusCode).toBe(400);
+    expect((await put('admin', null)).statusCode).toBe(204);
+    expect(puts('meta/customers/acme/logo.json')[0].args[0].input.CacheControl).toBe('private, no-store');
+  });
+});

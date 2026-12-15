@@ -262,6 +262,8 @@ Check the current Route 53 CNAME and save its target and TTL. Deploy with `-c pr
 The CDK context `-c remoteRelay=true` adds a WebSocket API, a separate HTTPS
 execute-api origin serving one CSP-pinned phone page, and a TTL table. Existing
 deck URLs never serve this page. The default stack omits those resources.
+The relay reserves 12 Lambda concurrency units. The regional quota must leave
+at least 100 unreserved units after this reservation.
 Keep gateway payload tracing and request logging disabled. The relay needs no
 deck storage permissions. Enable only after independent content review ≥85.
 
@@ -302,10 +304,10 @@ All messages are JSON text. All binary values use unpadded base64url.
    run on each request. DynamoDB TTL later clears expired records and socket IDs.
 
 Limits are four devices including pending invitations, two-minute invitations,
-four-hour rooms, 20 creations per user per UTC hour, and 40 operations per room
+four-hour rooms, 20 creations per user per UTC hour, and 40 state-changing operations per room
 per second. Stage throttles and DynamoDB throughput limits bound bursts, not
 total charges. An idle 60-minute talk with one phone uses ~120 connection-minutes
-and ~320 ping/pong messages. Each routed frame adds two metered WebSocket
+and ~320 ping/pong messages. Heartbeats use two consistent reads with no room write. Each routed frame adds two metered WebSocket
 messages, one Lambda invocation, two consistent reads and a conditional room
 write (larger items and races cost more). Six thumbnail chunks at 100 slide
 changes add 1,200 messages per phone. Budget separately for data transfer,

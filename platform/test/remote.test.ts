@@ -80,6 +80,10 @@ it('binds the first scanner, fences stale sockets and rejects replay, oversized 
   expect((await send('fake', { ...phone, token: random(32) })).get('fake')?.code).toBe('denied');
   expect((await send('phone', { ...data, notes: 'discard' })).get('mac')).toEqual(data);
   expect((await send('new', { ...phone, invite: null })).get('phone')?.op).toBe('replaced');
+  const writes = db.commandCalls(PutCommand).length;
+  expect((await send('new', { op: 'ping' })).get('new')?.op).toBe('pong');
+  expect((await send('phone', { op: 'ping' })).get('phone')?.code).toBe('denied');
+  expect(db.commandCalls(PutCommand)).toHaveLength(writes);
   expect((await send('phone', { ...data, seq: 2 })).get('phone')?.code).toBe('denied');
   expect((await send('new', data)).get('new')?.code).toBe('invalid');
   expect((await send('mac', { ...data, box: random(23000) })).get('mac')?.code).toBe('invalid');

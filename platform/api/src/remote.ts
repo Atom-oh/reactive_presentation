@@ -125,7 +125,6 @@ function transition(room: Session, connection: string, m: Frame, second: number)
     return [[connection, { op: 'ready', expiresAt: room.expiresAt }], [previous, { op: 'replaced' }], [room.host, { op: 'joined', device }]];
   }
   if (!host && !active) return 'denied';
-  if (op === 'ping') return [[connection, { op: 'pong' }]];
   if (op === 'disconnect') {
     if (host) {
       delete room.host;
@@ -170,10 +169,16 @@ export async function relay(connection: string, frame: Frame, send = deliver) {
   const binding = 'socket:' + connection;
   const sid = login ? frame.sid : (await read(binding))?.sid;
   if (!id(sid)) return fail('denied');
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 10; attempt++) {
     const room = await read(sid) as Session | undefined;
     const second = now();
     if (!room || room.expiresAt <= second) return fail('denied');
+    // Heartbeats only need a consistent membership check. Avoid competing
+    // with thumbnail chunks for the room's conditional write.
+    if (frame.op === 'ping') {
+      const current = room.host === connection || Object.values(room.devices).some(d => d.connection === connection);
+      return current ? send(connection, { op: 'pong' }) : fail('denied');
+    }
     if (room.second !== second) {
       room.second = second;
       room.count = 0;
@@ -201,7 +206,7 @@ export async function relay(connection: string, frame: Frame, send = deliver) {
       }
     } catch (e) {
       if (e instanceof Error && ['ConditionalCheckFailedException', 'TransactionCanceledException', 'TransactionConflictException'].includes(e.name)) {
-        await delay(Math.random() * 10 * 2 ** attempt);
+        await delay(Math.random() * Math.min(180, 10 * 2 ** attempt));
         continue;
       }
       throw e;

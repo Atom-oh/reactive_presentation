@@ -995,6 +995,10 @@ describe('private web drafts through the authenticated handler', () => {
     const result = await call(path + '/publish', 'owner', publish);
     expect(result.statusCode).toBe(201);
     const html = objects.get('decks/web-deck/' + result.json.vid + '/index.html')!.body;
+    expect(html).toContain('data-rp-web-slides="1"');
+    expect(html).toContain('scroll-snap-type:x mandatory');
+    expect(html).toContain("default-src 'none';style-src 'unsafe-inline'");
+    expect(html).not.toContain('user-scalable');
     expect(html).toContain('&lt;script&gt;');
     expect(html).not.toContain('<script>');
     expect(JSON.stringify([...objects])).not.toContain('secret notes');
@@ -1004,9 +1008,24 @@ describe('private web drafts through the authenticated handler', () => {
     expect((await call('/api/v1/decks/web-deck/restore', 'owner', restore)).json.rev).toBe(2);
   });
 
+  it('restores the title recorded with a CLI version after a web publication', async () => {
+    seedDeck({ slug: 'web-deck', title: 'CLI title' });
+    const cli = await commit({ files: deckFiles(), baseRev: 0, requestId: RID_A }, 'owner', 'web-deck');
+    expect(cli.statusCode).toBe(201);
+    await handle(req('PUT', path, 'owner', draft));
+    await call(path + '/publish', 'owner', { ...publish, baseRev: 1, requestId: RID_B });
+    expect(decks.get('web-deck')?.title).toBe('Web');
+    const restore = { customer: null, baseRev: 2, rev: 1, requestId: 'ffeeddcc-bbaa-4999-8888-777766665556' };
+    await call('/api/v1/decks/web-deck/restore', 'owner', restore);
+    expect(decks.get('web-deck')?.title).toBe('CLI title');
+  });
+
   it('requires publisher rights, edit rights and a matching audience', async () => {
-    seedDeck({ slug: 'web-deck', customer: 'acme' });
+    // The deck can be registered by another user after the private draft was saved.
     for (const actor of ['owner', 'stranger']) await handle(req('PUT', path, actor, draft));
+    seedDeck({ slug: 'web-deck', customer: 'acme' });
+    const taken = await handle(req('PUT', path, 'admin', draft));
+    expect(JSON.parse(taken.body!).code).toBe('wrong_target');
     expect((await call(path + '/publish', 'owner', publish)).statusCode).toBe(409);
     expect((await call(path + '/publish', 'stranger', publish)).statusCode).toBe(403);
     vi.stubEnv('PUBLISHER_GROUP', 'publishers');

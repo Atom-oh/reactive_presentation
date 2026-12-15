@@ -3,6 +3,7 @@ import { GetCommand, PutCommand, QueryCommand, type QueryCommandOutput } from '@
 import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { canPublishAtAll } from './auth.js';
 import { dynamo, s3 } from './aws-clients.js';
+import { isCustomerValue } from './customer.js';
 import { canEdit, forbidden, loadVisibleDeck, notFound } from './deck-access.js';
 import { createDeck } from './decks.js';
 import { requiredEnv } from './env.js';
@@ -73,6 +74,13 @@ export async function saveDraft(ctx: RouteContext): Promise<RouteResult> {
   const item: Draft = {
     ...key(ctx), title: title.trim(), text, notes, revision: revision + 1, updatedAt: new Date().toISOString(),
   };
+  if (!revision) {
+    const existing = await getDeck(item.slug);
+    if (existing && (existing.deleted || !canEdit(existing, ctx.caller) || existing.entry !== 'index.html')) {
+      throw new HttpError(409, 'wrong_target');
+    }
+    if (!existing && isCustomerValue(await ctx.deps.edgeMap.get(item.slug))) throw new HttpError(409, 'reserved');
+  }
   try {
     await dynamo().send(new PutCommand({
       TableName: table(), Item: item,
@@ -94,14 +102,42 @@ const escapeText = (value: string) => value.replaceAll('&', '&amp;').replaceAll(
 export function renderSlides({ title, text }: Pick<Draft, 'title' | 'text'>) {
   const slides = text.split(/^---\s*$/m).map(part => part.trim()).filter(Boolean);
   if (!slides.length || slides.length > 300) throw badRequest('invalid slide count');
-  return `<!doctype html><html lang="ko"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+  return `<!doctype html><html lang="ko" data-rp-web-slides="1"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'">
 <title>${escapeText(title)}</title><style>
 html{scroll-snap-type:y proximity;background:#0f1117;color:#e8eaf0;font:clamp(18px,2.2vw,42px)/1.55 system-ui}
 body{margin:0}section{min-height:100svh;padding:8vw;box-sizing:border-box;scroll-snap-align:start;
 display:flex;flex-direction:column;justify-content:center;overflow-wrap:anywhere;background:linear-gradient(145deg,#242748,#10121c)}
 h1{font-size:1.9em;line-height:1.2;margin:.4em 0}p{white-space:pre-wrap;margin:0}small{color:#b4afff}
+@media (pointer:coarse) and (hover:none) {
+  html { height:100%; overflow:hidden; scroll-snap-type:none; }
+  body {
+    display:flex;
+    height:100vh;
+    height:100dvh;
+    overflow-x:auto;
+    overflow-y:hidden;
+    scroll-snap-type:x mandatory;
+    overscroll-behavior-x:contain;
+    scrollbar-width:none;
+  }
+  section {
+    flex:0 0 100%;
+    min-width:0;
+    height:100%;
+    min-height:0;
+    overflow-y:auto;
+    scroll-snap-stop:always;
+    justify-content:flex-start;
+    padding:calc(6vmin + env(safe-area-inset-top)) calc(7vmin + env(safe-area-inset-right))
+            calc(6vmin + env(safe-area-inset-bottom)) calc(7vmin + env(safe-area-inset-left));
+  }
+  section > * { flex-shrink:0; }
+  small { display:none; }
+  h1 { margin-top:auto; }
+  p { margin-bottom:auto; }
+}
 </style>${slides.map((slide, i) => {
     const [heading, ...body] = escapeText(slide).split('\n');
     return `<section><small>${i + 1} / ${slides.length}</small><h1>${heading}</h1><p>${body.join('\n')}</p></section>`;
@@ -156,5 +192,5 @@ export async function restoreVersion(ctx: RouteContext): Promise<RouteResult> {
   const version = await getVersion(deck.slug, rev);
   if (!version) throw notFound();
   const files = await readManifest(deck.slug, version.vid);
-  return commitVersion({ ...ctx, body: { ...destination, files } }, version.webTitle);
+  return commitVersion({ ...ctx, body: { ...destination, files } }, version.titleAtCommit);
 }

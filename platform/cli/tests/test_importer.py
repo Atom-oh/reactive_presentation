@@ -302,6 +302,7 @@ class ImportStateTest(Base):
         self.commit()
         api.seed('deck-one', {**self.local('deck-one'), path: source})
         self.assertEqual(self.run_import(api).exit_code, publish.EXIT_COMMON_CHANGED)
+        self.assertNotIn('deck-one: unchanged', self.out.getvalue())
         self.assertEqual(api.commits('deck-one'), [])
         upgraded = self.run_import(api, allow_common_changes=True)
         self.assertEqual(upgraded.published, {'deck-one': 2})
@@ -316,7 +317,7 @@ class ImportStateTest(Base):
         self.assertEqual(report.exit_code, 0, report.failed)
         self.assertIn('deck-one', report.unchanged)
         self.assertEqual(api.commits('deck-one'), [])
-        self.assertIn('deck-one: unchanged (adopted rev 1)', self.out.getvalue())
+        self.assertIn('deck-one: adopting rev 1 as base', self.out.getvalue())
         self.assertEqual(self.state(), {'https://fake.test': {'deck-one': 1, 'vllm-style': 1}})
         # Metadata from the card still applies to an adopted deck.
         self.assertEqual(api.decks['deck-one']['duration'], 150)
@@ -361,7 +362,7 @@ class ImportStateTest(Base):
         api.session.base_url = 'https://other.test/'
         report = self.run_import(api)
         self.assertEqual(sorted(report.unchanged), ['deck-one', 'vllm-style'])
-        self.assertIn('unchanged (adopted rev 1)', self.out.getvalue())
+        self.assertIn('adopting rev 1 as base', self.out.getvalue())
         self.assertEqual(self.state(), {'https://fake.test': {'deck-one': 1, 'vllm-style': 1},
                                         'https://other.test': {'deck-one': 1, 'vllm-style': 1}})
 

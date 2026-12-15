@@ -258,7 +258,7 @@ def _adopt(api: Any, folder: Path, slug: str, head_rev: int) -> int:
             'published. Pull it (remarp pull %s <folder>) and reconcile it with the repository, or publish '
             'the folder with remarp publish --overwrite.' % (slug, head_rev, folder, slug),
             publish.EXIT_STALE_BASE)
-    print('%s: unchanged (adopted rev %d)' % (slug, head_rev))
+    print('%s: adopting rev %d as base' % (slug, head_rev))
     return head_rev
 
 

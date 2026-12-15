@@ -199,8 +199,8 @@
     const label = state.paused ? text + ' 정지됨, 재개' : text;
     if ($('timer').textContent !== label) {
       $('timer').textContent = label;
-      const action = state.paused ? '일시정지됨, 눌러서 재개' : '진행 중, 눌러서 일시정지';
-      $('timer').setAttribute('aria-label', '경과 시간 ' + text + ', ' + action);
+      const action = state.paused ? '경과 시간, 눌러서 재개' : '경과 시간, 진행 중, 눌러서 일시정지';
+      $('timer').setAttribute('aria-label', label + ', ' + action);
     }
   }
 

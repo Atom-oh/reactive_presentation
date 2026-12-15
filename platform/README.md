@@ -256,3 +256,107 @@ The S3 bucket and both DynamoDB tables (`RETAIN`) stay behind with the imported 
 ## Production cutover
 
 Check the current Route 53 CNAME and save its target and TTL. Deploy with `-c productionCertificateArn="${CERT_ARN:?}"` in addition to the existing context. Wait for CloudFront to reach Deployed. Verify TLS and the production host with curl --connect-to against the distribution, then check parity and authentication before changing the CNAME. Keep GitHub Pages available for rollback. If verification fails after switching, restore the previous CNAME and TTL and keep the alias during DNS propagation. The destroy command above is only for retiring an unused stack.
+
+### Internet phone remote (opt in)
+
+The CDK context `-c remoteRelay=true` adds a WebSocket API, a separate HTTPS
+execute-api origin serving one CSP-pinned phone page, and a TTL table. Existing
+deck URLs never serve this page. The default stack omits those resources.
+The relay reserves 12 Lambda concurrency units. The regional quota must leave
+at least 100 unreserved units after this reservation.
+Keep gateway payload tracing and request logging disabled. The relay needs no
+deck storage permissions. Enable only after independent content review ≥85.
+
+A signed-in Mac (in the publisher group when configured) creates a room with `POST /api/v1/remote/sessions` and
+`X-Remarp-Token`. Its 201 response contains `sid,hostToken,wsUrl,phoneUrl,expiresAt`
+(Unix seconds). The owner can also delete the room with
+`DELETE /api/v1/remote/sessions/{sid}`. Each peer opens an outbound WSS socket.
+All messages are JSON text. All binary values use unpadded base64url.
+
+1. Mac sends `{op:"host",sid,token:hostToken}` and receives `{op:"ready",devices}`.
+   Generate a fresh 16-byte device ID, 32-byte invite and 32-byte key per QR.
+   Send `{op:"invite",device,hash}` with SHA-256 over UTF-8 invite text. After
+   `invited`, display `phoneUrl#sid=…&device=…&invite=…&key=…`.
+2. The page clears the fragment immediately. It creates its own 32-byte
+   reconnect token and sends `{op:"phone",sid,device,invite,token}`. Only the
+   first token can redeem an invite. Reconnect with the same token, omitting
+   invite. Keys and counters live in memory. A page reload needs a fresh QR.
+3. On phone `ready` or host `online`, send encrypted `{type:"hello",agent}`.
+   Mac receives `joined` and best-effort `left` with device IDs. Re-send state on hello.
+   Ping every 45 seconds. Reconnect after network loss or the gateway's
+   two-hour socket rotation. Preserve counters and keys across reconnects.
+4. Send `{op:"data",device,seq,box}`. Use increasing positive safe integers per
+   direction and device. AES-256-GCM box = fresh 12-byte random nonce, ciphertext
+   and 16-byte tag. AAD is UTF-8 `remarp1|sid|device|p2m|seq` with actual IDs
+   and decimal sequence, or `m2p` in reverse. See test/remote.test.ts for the
+   CryptoKit vector. The phone waits for relay `{op:"ack",seq}` after gateway delivery before sending the next command. Never retransmit commands. Reject repeated IDs and stale
+   commands. The relay accepts reordered state/thumbnail frames within 64
+   sequence numbers. The browser displays only the newest authenticated state.
+5. Encrypted UTF-8 payloads follow remarp-mac #359. Commands add a fresh
+   16-byte `id` and matching `seq`. Limit state to 22,000 bytes. Send a changed
+   480px JPEG separately as `{type:"thumb",index:nextThumb,id,part,total,data}`.
+   Use one fresh 16-byte ID per image and up to eight zero-based 16,000-character
+   chunks of its base64url text (96,000 JPEG bytes). Each chunk gets its own
+   envelope. The gateway frame limit is 32 KiB, application limit 30,000 bytes.
+6. Host `revoke` with device removes that pairing. Host `end` deletes the room.
+   Terminal events `ended`, `revoked`, `replaced` correspond to LAN 4000–4002.
+   Each request checks expiry and membership. DynamoDB TTL later clears expired
+   records and socket IDs.
+
+#### Disconnect and delivery races
+
+If all 16 conditional writes for a disconnect conflict, the relay can miss
+`left` and retain the old connection ID. A closed socket cannot send new frames,
+but work queued under that ID may still pass membership checks. A later send
+can report `offline` so the Mac can update the display. This response alone
+does not clear the binding. A successful reconnect with the same token replaces
+the old ID. Explicit revoke, session end or expiry also blocks new admissions.
+
+The conditional room write authorizes a frame before gateway delivery.
+If revoke, end or a successful disconnect wins the write race, the relay rejects
+the stale sender. If the frame commits first, its data and ACK may arrive after
+the terminal notification. ACK confirms gateway delivery only. Immediately
+before executing a queued command the Mac must check the same session is still
+active and the sending device is still authorized. The phone ignores late data
+and ACKs after `revoked` or `ended`.
+
+Limits are four devices including pending invitations, two-minute invitations,
+four-hour rooms, 20 creations per user per UTC hour, and 40 state-changing operations per room
+per second. The room counter counts committed writes per UTC second. Heartbeats
+skip the write. End, disconnect and revoke can still commit above that limit.
+Stage throttles and DynamoDB throughput limits bound bursts, not
+total charges. An idle 60-minute talk with one phone uses ~120 connection-minutes
+and ~320 ping/pong messages. Heartbeats use two consistent reads with no room write. Each routed frame adds two metered WebSocket
+messages (plus one acknowledgement for phone data), one Lambda invocation, two consistent reads and a conditional room
+write (larger items and races cost more). Six thumbnail chunks at 100 slide
+changes add 1,200 messages per phone. Budget separately for data transfer,
+page requests, retries, and unauthenticated connections before first-frame auth.
+
+#### Relay error handling
+
+Keep the v1 `op: "error"` and `code` fallback. New errors add `request` (original
+operation), `reason`, and the caller's valid `device` for invite/revoke/data and
+`seq` for data. Malformed input can still produce only `code: "invalid"`.
+Match responses to the outstanding request before changing a QR, updating the
+command UI or releasing a command. The phone ignores failed heartbeats and
+stale request errors. A connection-wide `offline` event still disables controls.
+Never infer pairing capacity from a bare `limit`.
+
+- `denied/auth` covers failed login, expiry and stale senders, even at saturation.
+  `denied/collision` means the authenticated host requested an occupied ID.
+  Regenerate only the matching pending QR with a fresh ID, secret and key.
+  Repeating the same live ID and hash is idempotent.
+- `limit/capacity` includes unused invitations. With three paired phones wait
+  for the old invitation's `revoked` before renewing to avoid a race.
+- `limit/rate`, `limit/contention` and `limit/service` indicate a busy UTC second,
+  exhausted conditional-write retries and a backend failure respectively.
+  Back off with jitter and a retry cap. Reopen a fresh socket for login, reuse
+  the matching invite on retry and send only the latest state with a fresh
+  sequence. A command may already have reached the Mac. Never replay it.
+- `offline/offline` targets a disconnected or revoked peer. Other pairings and
+  pending invitations remain usable. The sender stays authenticated.
+
+For example, 16 Mac data frames, four disconnects, four resumes and 16 phone
+data frames (including hello) consume 40 writes. ACKs and heartbeats consume
+none. Additional controls need the next window. The shared gateway and Lambda
+can throttle earlier, including under unauthenticated connection floods.

@@ -1,3 +1,4 @@
+import { addRemote } from './remote.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Annotations, CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
@@ -185,6 +186,7 @@ export class PlatformStack extends Stack {
         ...(publisherGroup ? { PUBLISHER_GROUP: publisherGroup } : {}),
       },
     });
+    if (this.optionalContext('remoteRelay') === 'true') addRemote(this, api);
     bucket.grantRead(api);
     bucket.grantPut(api);
     drafts.grantReadWriteData(api);

@@ -146,13 +146,13 @@ platform/cli/remarp --base-url <base> import .
 
 Import sends only committed files. Before any upload, and in `--dry-run`, it checks every file it would send (deck folders, static prefixes, `robots.txt`, `index.html`) against `git ls-files` and `git diff HEAD`, and exits with code 1 listing any that are untracked, ignored or changed. Run it from a clean checkout, because the parity check only covers tracked files.
 
-Import guards `common/` like `publish` once a deck has a version: a deck whose `common/` files differ from its head fails with code 3, for example after a theme or IME fix made in git. Check the change, then re-run with `--allow-common-changes`, which applies to every deck in that run:
+Import guards `common/` like `publish` once a deck has a version. A deck whose `common/` files differ from its head fails with code 3. This includes the first import adding the mobile viewer to an existing legacy deck. Check all common file changes, then re-run with `--allow-common-changes`, which applies to every deck in that run:
 
 ```bash
 platform/cli/remarp --base-url <base> import . --allow-common-changes
 ```
 
-Import records the rev it left each deck at in `import-state.json`, next to the CLI credentials (`$XDG_CONFIG_HOME/remarp/`, default `~/.config/remarp/`), keyed by base URL. On a re-run it builds each deck on that rev, so a deck someone published on the platform since then fails with code 4 instead of being replaced; the other decks still import and the run exits non-zero. A deck that has versions but no record (an import from another machine, or before this record existed) is adopted when its head holds exactly the repository's files and fails otherwise.
+Import records the rev it left each deck at in `import-state.json`, next to the CLI credentials (`$XDG_CONFIG_HOME/remarp/`, default `~/.config/remarp/`), keyed by base URL. On a re-run it builds each deck on that rev, so a deck someone published on the platform since then fails with code 4 instead of being replaced; the other decks still import and the run exits non-zero. A deck that has versions but no record (an import from another machine, or before this record existed) is adopted only when its head matches the repository's files exactly, either as checked in or with the current CLI's mobile viewer bundled.
 
 ### Temporary domain versus production
 
@@ -197,7 +197,7 @@ It prints `PASS n / FAIL n` and one line per failure, and exits non-zero on any 
 - `readme-index`: folders Pages renders from a `README.md` because they have no `index.html`.
 - `extensionless`: `X` for `X.html` and extensionless files, because the platform redirects `X` to `X/`.
 
-`sitemap.xml` passes when it lists every page the Pages sitemap lists; extra pages are printed. A `Content-Type` mismatch is reported with both values.
+For a deck runtime served with status 200 on both hosts, the `mobile-viewer` tag requires the exact output of bundling the Pages script with the local CLI. Content type and cache checks still apply. `sitemap.xml` passes when it lists every page the Pages sitemap lists. Extra pages are printed. A `Content-Type` mismatch is reported with both values.
 
 Run it once the edge has settled. After an import, publish or delete a route usually answers consistently within a minute (23 to 39 seconds in testing, occasionally longer); until then, some edge hosts still answer from the old route and show up as failures. The sitemap is cached for up to 5 minutes.
 

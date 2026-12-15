@@ -147,6 +147,7 @@ class _DeckHeader(HTMLParser):
                 self.version = attributes.get('data-rp-fw') or ''
 
 
+VIEWER_PATHS = ('common/slide-framework.js', '_fw/4.0/remarp.js')
 _VIEWER_MARKER = b'\n/* remarp mobile viewer sha256: '
 
 
@@ -165,7 +166,7 @@ def _framework_source(file: ScannedFile) -> bytes:
 def include_mobile_viewer(files: List[ScannedFile]) -> None:
     """Bundle at the existing, versioned JS URL, including behind customer gates."""
     for index, file in enumerate(files):
-        if file.path not in ('common/slide-framework.js', '_fw/4.0/remarp.js'):
+        if file.path not in VIEWER_PATHS:
             continue
         source = _framework_source(file)
         if b'class SlideFramework' not in source:

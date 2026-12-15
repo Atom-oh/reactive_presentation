@@ -23,7 +23,8 @@ async function run(action) {
       $('name').textContent = '';
       $('login').hidden = false;
     }
-    message(error.message, true);
+    if (me && $('app').hidden && $('login').hidden) $('retryLoad').hidden = false;
+    message(error instanceof TypeError ? '연결을 확인하고 다시 시도하세요.' : error.message, true);
   } finally {
     $('app').inert = false;
   }
@@ -37,7 +38,8 @@ function on(id, action, event = 'click') {
 }
 
 function show(view) {
-  for (const id of ['list', 'editor', 'history', 'customers']) $(id).hidden = view !== id;
+  for (const id of ['list', 'editor', 'history', 'customers', 'destination']) $(id).hidden = view !== id;
+  document.querySelector('.tabs').hidden = !!publishing;
   $('library').setAttribute('aria-current', view !== 'customers');
   $('accounts').setAttribute('aria-current', view === 'customers');
   $('password').value = '';
@@ -60,8 +62,9 @@ const deckPath = (slug, customer) => baseUrl + '/' + (customer ? customer + '/' 
 const audience = customer => customer ? '고객 / ' + customer : '전체 공개';
 
 async function refreshList() {
-  workspace = await api('workspace');
-  customers = workspace.canPublish || me.isAdmin ? (await api('customers')).customers : [];
+  const next = await api('workspace');
+  customers = next.canPublish || me.isAdmin ? (await api('customers')).customers : [];
+  workspace = next;
   for (const id of ['drafts', 'decks', 'managed', 'clients', 'logoClient']) $(id).replaceChildren();
   for (const draft of workspace.drafts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) {
     card('drafts', '비공개 / ' + new Date(draft.updatedAt).toLocaleDateString('ko-KR'), draft.title,
@@ -87,14 +90,13 @@ async function refreshList() {
         $('password').focus();
       });
     }
+    if (!customers.length) $('clients').textContent = '첫 고객 경로와 비밀번호를 등록하세요.';
     $('logo').disabled = $('removeLogo').disabled = !customers.length;
   }
 }
 
 function leaveEditor() {
-  if (dirty && !confirm('저장하지 않은 변경 사항을 버릴까요?')) return false;
-  dirty = false;
-  return true;
+  return !dirty || confirm('저장하지 않은 변경 사항을 버릴까요?');
 }
 
 function edit(draft = {}) {
@@ -155,7 +157,7 @@ async function historyView(slug) {
     if (!current && workspace.canPublish && info.editable && !deck.takenDown) {
       const restore = document.createElement('button');
       restore.textContent = '새 버전으로 복원';
-      restore.onclick = () => confirmPublish(slug, deck, version.rev);
+      restore.onclick = () => beginPublish(slug, version.rev, deck);
       row.append(restore);
     }
     $('versions').append(row);
@@ -163,35 +165,150 @@ async function historyView(slug) {
   show('history');
 }
 
-function confirmPublish(slug, existing, rev) {
-  const select = $('audience');
-  select.replaceChildren(new Option('게시 대상을 선택하세요', ''), new Option('전체 공개', '/'));
-  for (const { name } of customers) select.add(new Option('고객 / ' + name, name));
-  select.disabled = !!existing;
-  if (existing) select.value = existing.customer || '/';
-  $('question').textContent = rev ? '버전 ' + rev + ' 복원' : '게시 설정';
-  select.onchange = () => {
-    $('accept').disabled = !select.value;
-    const customer = select.value === '/' ? null : select.value;
-    $('path').textContent = select.value ? deckPath(slug, customer) : '';
-    $('warning').textContent = select.value ?
-      (customer ? '고객 비밀번호로 열람합니다.' : '누구나 열람할 수 있습니다.') +
-      (existing ? ' 기존 발표자료 전체를 새 버전으로 교체합니다.' : '') : '';
-  };
-  select.onchange();
-  $('accept').onclick = () => run(async () => {
-    $('confirm').close();
-    const customer = select.value === '/' ? null : select.value;
-    const path = rev ? 'decks/' + slug + '/restore' : 'drafts/' + slug + '/publish';
-    const result = await api(path, 'POST', {
-      customer, rev, revision, baseRev: existing?.headRev || 0, requestId: crypto.randomUUID(),
-    });
-    await refreshList();
-    await historyView(slug);
-    message('버전 ' + result.rev + ' 게시 완료');
-  });
-  $('confirm').showModal();
+let publishing;
+
+function beginPublish(slug, rev, source) {
+  const deck = source || workspace.decks.find(item => item.slug === slug);
+  publishing = { slug, rev, source, folder: deck ? deck.customer ?? null : undefined };
+  $('filter').value = '';
+  renderBrowser();
 }
+
+function renderFolders() {
+  const query = $('filter').value.trim().toLowerCase();
+  const folders = $('folders');
+  folders.replaceChildren();
+  for (const { name } of customers) {
+    if (!name.includes(query)) continue;
+    const button = document.createElement('button');
+    button.className = 'folder';
+    button.textContent = name;
+    button.onclick = () => openFolder(name);
+    folders.append(button);
+  }
+  if (!folders.childElementCount) {
+    folders.textContent = customers.length ? '검색 결과가 없습니다.' :
+      me.isAdmin ? '고객 설정에서 첫 고객을 추가하세요.' : '등록된 고객이 없습니다. 관리자에게 추가를 요청하세요.';
+  }
+}
+
+function openFolder(folder) {
+  publishing.folder = folder;
+  renderBrowser();
+}
+
+function renderBrowser() {
+  const { slug, folder, rev } = publishing;
+  const info = workspace.decks.find(item => item.slug === slug);
+  const existing = publishing.source || info;
+  const root = folder === undefined;
+  show('destination');
+  $('confirmation').hidden = true;
+  $('browser').hidden = false;
+  $('operation').textContent = rev ? '버전 ' + rev + ' 복원' : existing ? '기존 자료 갱신' : '새 자료 게시';
+  $('draftSummary').textContent = (rev ? existing?.title || slug : $('title').value) + ' /' + slug + '/';
+  $('crumbs').textContent = root ? '전체 폴더' : '전체 폴더 / ' + audience(folder);
+  $('back').hidden = root || !!rev;
+  $('settings').hidden = !me.isAdmin || !!rev;
+  $('rootFolders').hidden = !root;
+  $('contents').hidden = root;
+  if (root) {
+    renderFolders();
+    return;
+  }
+
+  let blocked = '';
+  if (!workspace.canPublish || (existing && !info?.editable)) blocked = '게시 권한이 없습니다.';
+  else if (info?.takenDown || existing?.takenDown) blocked = '게시 중단된 자료입니다.';
+  else if (rev && info.headRev !== existing.headRev) blocked = '버전이 변경되었습니다. 버전 기록을 다시 열어 주세요.';
+  else if (publishing.refreshFailed) blocked = '목록을 다시 불러오세요.';
+  else if (existing && (existing.customer ?? null) !== folder) {
+    blocked = '기존 경로는 ' + audience(existing.customer) + '에서만 갱신할 수 있습니다.';
+  } else if (folder !== null && !customers.some(c => c.name === folder)) {
+    blocked = '고객을 찾을 수 없습니다. 목록을 새로고침하세요.';
+  } else if (!existing && customers.some(c => c.name === slug)) {
+    blocked = '고객과 같은 게시 경로입니다. 다른 경로의 초안을 사용하세요.';
+  }
+  $('constraint').textContent = blocked || (existing ?
+    '기존 경로와 공개 범위는 변경할 수 없습니다.' : '이 폴더에 새 자료를 게시합니다.');
+  $('review').disabled = !!blocked;
+  $('review').onclick = blocked ? null : () => confirmPublish(slug, folder, existing, rev);
+
+  const entries = $('entries');
+  entries.replaceChildren();
+  if (publishing.refreshFailed) return;
+  for (const deck of workspace.decks) {
+    if ((deck.customer ?? null) !== folder) continue;
+    const live = deck.headRev && !deck.takenDown;
+    const row = document.createElement(live ? 'a' : 'p');
+    if (live) {
+      row.href = deckPath(deck.slug, folder);
+      row.target = '_blank';
+      row.rel = 'noopener noreferrer';
+    }
+    const state = deck.takenDown ? '게시 중단' : live ? '버전 ' + deck.headRev + ' ↗' : '게시 대기';
+    row.textContent = (deck.slug === slug ? '갱신 대상 / ' : '') + deck.title + ' / ' + deck.slug + ' / ' + state;
+    entries.append(row);
+  }
+  if (!entries.childElementCount) entries.textContent = '표시할 발표자료가 없습니다.';
+}
+
+function confirmPublish(slug, customer, existing, rev) {
+  $('browser').hidden = true;
+  $('confirmation').hidden = false;
+  $('scope').textContent = audience(customer);
+  $('path').textContent = deckPath(slug, customer);
+  $('warning').textContent = (customer ? '고객 비밀번호로 열람합니다.' : '누구나 열람할 수 있습니다.') +
+    (existing ? ' 기존 자료 “' + existing.title + '” 전체를 새 버전으로 교체합니다.' : '');
+  const path = rev ? 'decks/' + slug + '/restore' : 'drafts/' + slug + '/publish';
+  const request = { customer, rev, revision, baseRev: existing?.headRev || 0, requestId: crypto.randomUUID() };
+  $('accept').textContent = rev ? '확인 후 복원' : existing ? '확인 후 갱신' : '확인 후 게시';
+  $('accept').onclick = () => run(async () => {
+    const result = await api(path, 'POST', request);
+    endPublish();
+    try {
+      await refreshList();
+      await historyView(slug);
+      message('버전 ' + result.rev + ' 게시 완료');
+    } catch {
+      throw new Error('버전 ' + result.rev + ' 게시 완료. 내 발표자료에서 목록을 다시 불러오세요.');
+    }
+  });
+  window.scrollTo(0, 0);
+  $('change').focus();
+}
+
+function endPublish() {
+  const view = publishing.rev ? 'history' : 'editor';
+  publishing = undefined;
+  $('returnToBrowser').hidden = true;
+  show(view);
+}
+
+async function reloadBrowser() {
+  publishing.refreshFailed = true;
+  renderBrowser();
+  await refreshList();
+  publishing.refreshFailed = false;
+  renderBrowser();
+}
+
+$('filter').oninput = renderFolders;
+$('publicFolder').onclick = () => openFolder(null);
+$('back').onclick = () => openFolder(undefined);
+on('change', renderBrowser);
+on('cancel', endPublish);
+on('reload', reloadBrowser);
+on('settings', () => {
+  $('passwordForm').reset();
+  $('returnToBrowser').hidden = false;
+  show('customers');
+  requestAnimationFrame(() => $('customer').focus());
+});
+on('returnToBrowser', async () => {
+  await reloadBrowser();
+  requestAnimationFrame(() => $('settings').focus());
+});
 
 async function logoChange(logo) {
   const customer = $('logoClient').value;
@@ -206,15 +323,21 @@ on('login', () => {
 });
 on('logout', async () => {
   if (!leaveEditor()) return;
+  dirty = false;
   $('app').hidden = true;
   await logout();
 });
 on('library', async () => {
   if (!leaveEditor()) return;
   await refreshList();
+  dirty = false;
   show('list');
 });
-on('accounts', () => { if (leaveEditor()) show('customers'); });
+on('accounts', () => {
+  if (!leaveEditor()) return;
+  dirty = false;
+  show('customers');
+});
 on('create', () => edit());
 on('file', async () => {
   const file = $('file').files[0];
@@ -225,10 +348,10 @@ $('draft').oninput = () => { dirty = true; $('saved').textContent = '저장하�
 on('draft', save, 'submit');
 on('save', save);
 on('publish', async () => {
-  if (!await save()) return;
+  if ((dirty || !revision) && !await save()) return;
   await refreshList();
-  const slug = $('slug').value;
-  confirmPublish(slug, workspace.decks.find(deck => deck.slug === slug));
+  if (!workspace.canPublish) throw new Error('게시 권한이 없습니다.');
+  beginPublish($('slug').value);
 });
 on('preview', async () => {
   const { title, text } = draftFields();
@@ -237,15 +360,25 @@ on('preview', async () => {
   $('viewer').showModal();
 });
 $('close').onclick = () => $('viewer').close();
-$('cancel').onclick = () => $('confirm').close();
 on('passwordForm', async () => {
   const name = $('customer').value;
-  const action = customers.some(c => c.name === name) ? '비밀번호를 변경' : '고객 경로를 생성';
+  if (publishing && name === publishing.slug) throw new Error('초안 게시 경로와 다른 고객 경로를 입력하세요.');
+  const known = customers.some(c => c.name === name);
+  const latest = await api('customers');
+  if (latest.customers.some(c => c.name === name) !== known) {
+    await refreshList();
+    throw new Error('고객 목록이 변경되었습니다. 경로를 다시 확인하세요.');
+  }
+  const action = known ? '비밀번호를 변경' : '고객 경로를 생성';
   if (!confirm('/' + name + '/ ' + action + '할까요?')) return;
   const password = $('password').value;
   $('password').value = '';
   await api('admin/customers/' + name, 'PUT', { password });
-  await refreshList();
+  try {
+    await refreshList();
+  } catch {
+    throw new Error('고객 저장 완료. 목록을 새로고침하세요.');
+  }
   $('logoClient').value = name;
   message('고객 경로와 비밀번호를 저장했습니다.');
 }, 'submit');
@@ -266,16 +399,26 @@ on('removeLogo', () => logoChange(null));
 window.onbeforeunload = event => { if (dirty) event.preventDefault(); };
 window.onpageshow = event => { if (event.persisted) location.reload(); };
 
+let openCustomers;
 run(async () => {
-  baseUrl = await initialize();
-  if (!baseUrl) return;
+  const start = await initialize();
+  if (!start) return;
+  baseUrl = start.baseUrl;
+  openCustomers = start.openCustomers;
   me = await api('me');
   $('name').textContent = me.name;
   $('home').href = baseUrl;
   $('logout').hidden = false;
+  await loadDashboard();
+});
+
+on('retryLoad', loadDashboard);
+async function loadDashboard() {
+  $('retryLoad').hidden = true;
   await refreshList();
   $('app').hidden = false;
-  show('list');
+  show(openCustomers && me.isAdmin ? 'customers' : 'list');
+  if (openCustomers && !me.isAdmin) message('고객 관리는 관리자만 사용할 수 있습니다.', true);
   const recovery = JSON.parse(sessionStorage.getItem('recovery'));
   sessionStorage.removeItem('recovery');
   if (recovery?.sub === me.sub) {
@@ -283,4 +426,4 @@ run(async () => {
     dirty = true;
     $('saved').textContent = '복구한 초안 / 저장 필요';
   }
-});
+}

@@ -23,7 +23,7 @@
 
   function status(text, terminal = false) {
     enabled = !text;
-    $('banner').hidden = enabled;
+    $('request').textContent = '';
     $('banner').textContent = text;
     $('banner').className = terminal ? 'bad' : '';
     $('dot').className = enabled ? 'on' : 'off';
@@ -39,6 +39,7 @@
     images.clear();
     $('card').replaceChildren();
     $('deck').textContent = 'remarp';
+    $('hint').hidden = true;
     lock?.release();
     status(text, true);
   }
@@ -119,8 +120,7 @@
     if (m.op === 'offline' || m.code === 'offline') return status('Mac이 다시 연결되기를 기다리는 중…');
     if (m.op === 'error') {
       if (!authenticated) return ws.close();
-      $('hint').textContent = '요청이 처리되지 않았습니다. 슬라이드 위치를 확인하세요.';
-      $('hint').hidden = false;
+      $('request').textContent = '요청이 처리되지 않았습니다. 슬라이드 위치를 확인하세요.';
       return;
     }
     if (m.op === 'ready') {
@@ -158,7 +158,7 @@
     authenticated = false;
     const ws = socket = new WebSocket('__REMOTE_WS__');
     lastPing = lastMessage = Date.now();
-    ws.onopen = () => ws.send(JSON.stringify({ op: 'phone', sid, device, token, invite }));
+    ws.onopen = () => ws.send(JSON.stringify({ op: 'phone', sid, device, token, invite: invite ?? undefined }));
     ws.onmessage = event => {
       lastMessage = Date.now();
       incoming = incoming.then(() => receive(ws, JSON.parse(event.data))).catch(() => {
@@ -196,7 +196,12 @@
     if (!state) return;
     var s = baseElapsed + (state.paused ? 0 : Math.floor((Date.now() - receivedAt) / 1000));
     var h = Math.floor(s / 3600), text = (h ? h + ':' : '') + pad(Math.floor(s / 60) % 60) + ':' + pad(s % 60);
-    if ($('timer').textContent !== text) $('timer').textContent = text;
+    const label = state.paused ? text + ' · 정지됨 · 재개' : text;
+    if ($('timer').textContent !== label) {
+      $('timer').textContent = label;
+      const action = state.paused ? '일시정지됨, 눌러서 재개' : '진행 중, 눌러서 일시정지';
+      $('timer').setAttribute('aria-label', '경과 시간 ' + text + ', ' + action);
+    }
   }
 
   var shownNotes = null, shownStep = null;
@@ -270,9 +275,11 @@
     if (finished || lock || !navigator.wakeLock) return;
     try {
       lock = await navigator.wakeLock.request('screen');
+      if (finished) return lock.release();
       lock.addEventListener('release', () => { lock = null; });
       $('hint').hidden = true;
     } catch {
+      if (finished) return;
       $('hint').textContent = '화면이 꺼지면 휴대폰 자동 잠금 설정을 확인하세요.';
       $('hint').hidden = false;
     }

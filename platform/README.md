@@ -305,7 +305,9 @@ All messages are JSON text. All binary values use unpadded base64url.
 
 Limits are four devices including pending invitations, two-minute invitations,
 four-hour rooms, 20 creations per user per UTC hour, and 40 state-changing operations per room
-per second. Stage throttles and DynamoDB throughput limits bound bursts, not
+per second. The room counter counts committed writes per UTC second. Heartbeats
+skip the write. End, disconnect and revoke can still commit above that limit.
+Stage throttles and DynamoDB throughput limits bound bursts, not
 total charges. An idle 60-minute talk with one phone uses ~120 connection-minutes
 and ~320 ping/pong messages. Heartbeats use two consistent reads with no room write. Each routed frame adds two metered WebSocket
 messages (plus one acknowledgement for phone data), one Lambda invocation, two consistent reads and a conditional room

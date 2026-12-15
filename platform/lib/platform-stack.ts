@@ -288,6 +288,7 @@ export class PlatformStack extends Stack {
           userPoolId,
           clientId: client.userPoolClientId,
           authDomain,
+          dashboardUrl: webOrigin,
           apiVersion: 1,
         }),
       ],

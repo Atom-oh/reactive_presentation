@@ -282,7 +282,7 @@ All messages are JSON text. All binary values use unpadded base64url.
    first token can redeem an invite. Reconnect with the same token, omitting
    invite. Keys and counters live in memory. A page reload needs a fresh QR.
 3. On phone `ready` or host `online`, send encrypted `{type:"hello",agent}`.
-   Mac receives `joined` and `left` with device IDs. Re-send state on hello.
+   Mac receives `joined` and best-effort `left` with device IDs. Re-send state on hello.
    Ping every 45 seconds. Reconnect after network loss or the gateway's
    two-hour socket rotation. Preserve counters and keys across reconnects.
 4. Send `{op:"data",device,seq,box}`. Use increasing positive safe integers per
@@ -300,8 +300,25 @@ All messages are JSON text. All binary values use unpadded base64url.
    envelope. The gateway frame limit is 32 KiB, application limit 30,000 bytes.
 6. Host `revoke` with device removes that pairing. Host `end` deletes the room.
    Terminal events `ended`, `revoked`, `replaced` correspond to LAN 4000–4002.
-   A missed notification cannot authorize a subsequent message. Expiry checks
-   run on each request. DynamoDB TTL later clears expired records and socket IDs.
+   Each request checks expiry and membership. DynamoDB TTL later clears expired
+   records and socket IDs.
+
+#### Disconnect and delivery races
+
+If all 16 conditional writes for a disconnect conflict, the relay can miss
+`left` and retain the old connection ID. A closed socket cannot send new frames,
+but work queued under that ID may still pass membership checks. A later send
+can report `offline` so the Mac can update the display. This response alone
+does not clear the binding. A successful reconnect with the same token replaces
+the old ID. Explicit revoke, session end or expiry also blocks new admissions.
+
+The conditional room write authorizes a frame before gateway delivery.
+If revoke, end or a successful disconnect wins the write race, the relay rejects
+the stale sender. If the frame commits first, its data and ACK may arrive after
+the terminal notification. ACK confirms gateway delivery only. Immediately
+before executing a queued command the Mac must check the same session is still
+active and the sending device is still authorized. The phone ignores late data
+and ACKs after `revoked` or `ended`.
 
 Limits are four devices including pending invitations, two-minute invitations,
 four-hour rooms, 20 creations per user per UTC hour, and 40 state-changing operations per room
@@ -320,8 +337,10 @@ page requests, retries, and unauthenticated connections before first-frame auth.
 Keep the v1 `op: "error"` and `code` fallback. New errors add `request` (original
 operation), `reason`, and the caller's valid `device` for invite/revoke/data and
 `seq` for data. Malformed input can still produce only `code: "invalid"`.
-Match responses to the outstanding request before changing a QR or releasing a
-command. Never infer pairing capacity from a bare `limit`.
+Match responses to the outstanding request before changing a QR, updating the
+command UI or releasing a command. The phone ignores failed heartbeats and
+stale request errors. A connection-wide `offline` event still disables controls.
+Never infer pairing capacity from a bare `limit`.
 
 - `denied/auth` covers failed login, expiry and stale senders, even at saturation.
   `denied/collision` means the authenticated host requested an occupied ID.

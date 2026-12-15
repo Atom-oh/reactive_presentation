@@ -108,14 +108,19 @@
 
   async function receive(ws, m) {
     if (finished || socket !== ws) return;
+    // Scope errors before touching the UI, liveness clock or command queue.
+    // Legacy relays send only a code, without request correlation.
+    if (m.op === 'error' && m.request !== undefined) {
+      const login = m.request === 'phone' && !authenticated;
+      const current = m.request === 'data' && pending && m.device === device && m.seq === pending.seq;
+      if (!login && !current) return;
+    }
+    lastMessage = Date.now();
     if (m.op === 'ack') {
       if (pending?.seq === m.seq) settle();
       return;
     }
-    // A heartbeat failure or a late response cannot release another command.
-    if (m.op === 'error' && (!m.request || (m.request === 'data' && m.device === device && m.seq === pending?.seq))) {
-      settle();
-    }
+    if (m.op === 'error') settle();
     if (m.op === 'ended') return end('발표가 끝났습니다.');
     if (m.op === 'replaced') return end('다른 탭에서 이 리모컨을 열었습니다.');
     if (m.op === 'revoked') return end('Mac에서 이 기기의 연결을 끊었습니다.');
@@ -163,7 +168,6 @@
     lastPing = lastMessage = Date.now();
     ws.onopen = () => ws.send(JSON.stringify({ op: 'phone', sid, device, token, invite: invite ?? undefined }));
     ws.onmessage = event => {
-      lastMessage = Date.now();
       incoming = incoming.then(() => receive(ws, JSON.parse(event.data))).catch(() => {
         // Ignore malformed or unauthenticated frames without advancing replay state.
       });

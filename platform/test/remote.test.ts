@@ -1,0 +1,131 @@
+import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, TransactWriteCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
+import { mockClient } from 'aws-sdk-client-mock';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { createHandler } from '../api/src/handler.js';
+import { relay } from '../api/src/remote.js';
+import { handler as page } from '../api/src/remote-page.js';
+import { handler as socket } from '../api/src/remote-socket.js';
+
+const db = mockClient(DynamoDBDocumentClient);
+const rows = new Map<string, Record<string, any>>();
+const random = (size: number) => randomBytes(size).toString('base64url');
+const hash = (text: string) => createHash('sha256').update(text).digest('base64url');
+const api = createHandler({ verifier: { verify: async sub => ({ sub }) } });
+const session = (sub?: string, sid?: string) => api({
+  rawPath: '/api/v1/remote/sessions' + (sid ? '/' + sid : ''),
+  headers: { 'x-remarp-token': sub },
+  requestContext: { http: { method: sid ? 'DELETE' : 'POST' } },
+});
+
+beforeEach(() => {
+  vi.stubEnv('REMOTE_TABLE', 'relay');
+  vi.stubEnv('REMOTE_WS', 'wss://socket.example/live');
+  vi.stubEnv('REMOTE_PHONE', 'https://phone.example/');
+  rows.clear();
+  db.reset();
+  db.on(GetCommand).callsFake(({ Key }) => ({ Item: structuredClone(rows.get(Key.id)) }));
+  db.on(TransactWriteCommand).callsFake(({ TransactItems }) => {
+    for (const { Put } of TransactItems) if (Put) rows.set(Put.Item.id, structuredClone(Put.Item));
+    return {};
+  });
+  db.on(PutCommand).callsFake(({ Item }) => {
+    rows.set(Item.id, structuredClone(Item));
+    return {};
+  });
+  db.on(DeleteCommand).callsFake(({ Key, ExpressionAttributeValues }) => {
+    const item = rows.get(Key.id);
+    const sub = ExpressionAttributeValues[':sub'];
+    if (sub && item && sub !== item.owner) throw Object.assign(new Error(), { name: 'ConditionalCheckFailedException' });
+    rows.delete(Key.id);
+    return { Attributes: item };
+  });
+});
+afterEach(() => vi.unstubAllEnvs());
+
+async function send(from: string, frame: Record<string, unknown>) {
+  const out = new Map<string, Record<string, unknown>>();
+  await relay(from, frame, async (to, message) => {
+    if (to) out.set(to, message);
+    return true;
+  });
+  return out;
+}
+
+it('uses platform identity, restricts teardown to the owner and stores only token digests', async () => {
+  expect((await session()).statusCode).toBe(401);
+  const created = await session('alice');
+  expect(created.statusCode).toBe(201);
+  const { sid, hostToken } = JSON.parse(created.body!);
+  expect(rows.get(sid)?.hostHash).toEqual(hash(hostToken));
+  expect(JSON.stringify([...rows])).not.toContain(hostToken);
+  expect((await session('bob', sid)).statusCode).toBe(404);
+  expect((await session('alice', sid)).statusCode).toBe(204);
+  expect((await session('alice', sid)).statusCode).toBe(204);
+  expect(rows.has(sid)).toBe(false);
+});
+
+it('binds the first scanner, fences stale sockets and rejects replay, oversized frames and revoked credentials', async () => {
+  const { sid, hostToken } = JSON.parse((await session('owner')).body!);
+  const host = { op: 'host', sid, token: hostToken };
+  const device = random(16), invite = random(32), token = random(32);
+  const phone = { op: 'phone', sid, device, token, invite };
+  const data = { op: 'data', device, seq: 1, box: random(80) };
+  expect((await send('fake', { ...host, token })).get('fake')?.code).toBe('denied');
+  await send('mac', host);
+  await send('mac', { op: 'invite', device, hash: hash(invite) });
+  expect((await send('phone', phone)).get('mac')).toEqual({ op: 'joined', device });
+  expect(JSON.stringify([...rows])).not.toContain(invite);
+  expect(JSON.stringify([...rows])).not.toContain(token);
+  expect((await send('fake', { ...phone, token: random(32) })).get('fake')?.code).toBe('denied');
+  expect((await send('phone', { ...data, notes: 'discard' })).get('mac')).toEqual(data);
+  expect((await send('new', { ...phone, invite: null })).get('phone')?.op).toBe('replaced');
+  expect((await send('phone', { ...data, seq: 2 })).get('phone')?.code).toBe('denied');
+  expect((await send('new', data)).get('new')?.code).toBe('invalid');
+  expect((await send('mac', { ...data, box: random(23000) })).get('mac')?.code).toBe('invalid');
+  await send('mac', { ...data, seq: 2 });
+  expect((await send('mac', data)).get('new')).toEqual(data);
+  expect((await send('mac', data)).get('mac')?.code).toBe('invalid');
+  expect((await send('new', { op: 'end' })).get('new')?.code).toBe('invalid');
+  expect((await send('mac', { op: 'revoke', device })).get('new')?.op).toBe('revoked');
+  expect((await send('again', phone)).get('again')?.code).toBe('denied');
+  await send('mac', { op: 'end' });
+  expect(rows.has(sid)).toBe(false);
+});
+
+it('enforces invite and session deadlines before asynchronous TTL cleanup', async () => {
+  const { sid, hostToken } = JSON.parse((await session('owner')).body!);
+  await send('mac', { op: 'host', sid, token: hostToken });
+  const device = random(16), invite = random(32);
+  await send('mac', { op: 'invite', device, hash: hash(invite) });
+  rows.get(sid)!.devices[device].until = 0;
+  const phone = { op: 'phone', sid, device, token: random(32), invite };
+  expect((await send('phone', phone)).get('phone')?.code).toBe('denied');
+  rows.get(sid)!.expiresAt = 0;
+  expect((await send('mac', { op: 'ping' })).get('mac')?.code).toBe('denied');
+});
+
+it('limits browser connections to the separate phone origin and pins the inline script', async () => {
+  const connect = (origin: string) => socket({ isBase64Encoded: false, requestContext: { routeKey: '$connect', connectionId: 'test' }, headers: { origin } });
+  expect((await connect('https://deck.example')).statusCode).toBe(403);
+  expect((await connect('https://phone.example')).statusCode).toBe(200);
+  const response = await page();
+  const source = response.body.split('<script>')[1].split('</script>')[0];
+  const digest = createHash('sha256').update(source).digest('base64');
+  expect(response.headers['Content-Security-Policy']).toContain("script-src 'sha256-" + digest + "'");
+  expect(source).toContain('wss://socket.example/live');
+});
+
+it('decrypts the CryptoKit interoperability vector with direction and sequence bound', () => {
+  const vector = {"key":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8","aad":"remarp1|AAAAAAAAAAAAAAAAAAAAAA|AQEBAQEBAQEBAQEBAQEBAQ|p2m|1","plaintext":"{\"type\":\"command\",\"command\":\"next\"}","box":"AAECAwQFBgcICQoLPCCiYrWA4CGvIvjm3IgWCaH6pVefFjIdVgPHvz8HZcp1MtM_v-SH16-06B4pIYhOkwTI"};
+  const box = Buffer.from(vector.box, 'base64url');
+  const open = (aad: string) => {
+    const aes = createDecipheriv('aes-256-gcm', Buffer.from(vector.key, 'base64url'), box.subarray(0, 12));
+    aes.setAAD(Buffer.from(aad));
+    aes.setAuthTag(box.subarray(-16));
+    return Buffer.concat([aes.update(box.subarray(12, -16)), aes.final()]).toString();
+  };
+  expect(open(vector.aad)).toBe(vector.plaintext);
+  expect(() => open(vector.aad.replace('p2m', 'm2p'))).toThrow();
+  expect(() => open(vector.aad + '0')).toThrow();
+});

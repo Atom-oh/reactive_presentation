@@ -1,4 +1,5 @@
 import type { LambdaFunctionURLEvent, LambdaFunctionURLResult } from 'aws-lambda';
+import { createSession, deleteSession } from './remote.js';
 import { requireCaller } from './auth.js';
 import { getDraft, preview, publishDraft, restoreVersion, saveDraft, workspace } from './workspace.js';
 import { putLogo, deleteCustomer, getCustomerCatalog, getCustomers, putCustomer } from './customers.js';
@@ -31,6 +32,8 @@ export type FunctionUrlResponse = { statusCode: number; headers: Record<string, 
 
 // Register new routes here.
 export const routes: Route[] = [
+  { method: 'POST', path: '/api/v1/remote/sessions', run: createSession },
+  { method: 'DELETE', path: '/api/v1/remote/sessions/{sid}', run: deleteSession },
   { method: 'GET', path: '/api/v1/workspace', run: workspace },
   { method: 'GET', path: '/api/v1/drafts/{slug}', run: getDraft },
   { method: 'PUT', path: '/api/v1/drafts/{slug}', run: saveDraft },

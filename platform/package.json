@@ -9,6 +9,7 @@
     "cdk": "cdk"
   },
   "dependencies": {
+    "@aws-sdk/client-apigatewaymanagementapi": "^3.1186.0",
     "@aws-sdk/client-cloudfront-keyvaluestore": "^3.1186.0",
     "@aws-sdk/client-cognito-identity-provider": "^3.1186.0",
     "@aws-sdk/client-dynamodb": "^3.1186.0",

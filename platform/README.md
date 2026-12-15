@@ -256,3 +256,57 @@ The S3 bucket and both DynamoDB tables (`RETAIN`) stay behind with the imported 
 ## Production cutover
 
 Check the current Route 53 CNAME and save its target and TTL. Deploy with `-c productionCertificateArn="${CERT_ARN:?}"` in addition to the existing context. Wait for CloudFront to reach Deployed. Verify TLS and the production host with curl --connect-to against the distribution, then check parity and authentication before changing the CNAME. Keep GitHub Pages available for rollback. If verification fails after switching, restore the previous CNAME and TTL and keep the alias during DNS propagation. The destroy command above is only for retiring an unused stack.
+
+### Internet phone remote (opt in)
+
+The CDK context `-c remoteRelay=true` adds a WebSocket API, a separate HTTPS
+execute-api origin serving one CSP-pinned phone page, and a TTL table. Existing
+deck URLs never serve this page. The default stack omits those resources.
+Keep gateway payload tracing and request logging disabled. The relay needs no
+deck storage permissions. Enable only after independent content review ≥85.
+
+A signed-in Mac creates a room with `POST /api/v1/remote/sessions` and
+`X-Remarp-Token`. Its 201 response contains `sid,hostToken,wsUrl,phoneUrl,expiresAt`
+(Unix seconds). The owner can also delete the room with
+`DELETE /api/v1/remote/sessions/{sid}`. Each peer opens an outbound WSS socket.
+All messages are JSON text. All binary values use unpadded base64url.
+
+1. Mac sends `{op:"host",sid,token:hostToken}` and receives `{op:"ready",devices}`.
+   Generate a fresh 16-byte device ID, 32-byte invite and 32-byte key per QR.
+   Send `{op:"invite",device,hash}` with SHA-256 over UTF-8 invite text. After
+   `invited`, display `phoneUrl#sid=…&device=…&invite=…&key=…`.
+2. The page clears the fragment immediately. It creates its own 32-byte
+   reconnect token and sends `{op:"phone",sid,device,invite,token}`. Only the
+   first token can redeem an invite. Reconnect with the same token, omitting
+   invite. Keys and counters live in memory. A page reload needs a fresh QR.
+3. On phone `ready` or host `online`, send encrypted `{type:"hello",agent}`.
+   Mac receives `joined` and `left` with device IDs. Re-send state on hello.
+   Ping every 45 seconds. Reconnect after network loss or the gateway's
+   two-hour socket rotation. Preserve counters and keys across reconnects.
+4. Send `{op:"data",device,seq,box}`. Use increasing positive safe integers per
+   direction and device. AES-256-GCM box = fresh 12-byte random nonce, ciphertext
+   and 16-byte tag. AAD is UTF-8 `remarp1|sid|device|p2m|seq` with actual IDs
+   and decimal sequence, or `m2p` in reverse. See test/remote.test.ts for the
+   CryptoKit vector. Never retransmit commands. Reject repeated IDs and stale
+   commands. The relay accepts reordered state/thumbnail frames within 64
+   sequence numbers. The browser displays only the newest authenticated state.
+5. Encrypted UTF-8 payloads follow remarp-mac #359. Commands add a fresh
+   16-byte `id` and matching `seq`. Limit state to 22,000 bytes. Send a changed
+   480px JPEG separately as `{type:"thumb",index:nextThumb,id,part,total,data}`.
+   Use one fresh 16-byte ID per image and up to eight zero-based 16,000-character
+   chunks of its base64url text (96,000 JPEG bytes). Each chunk gets its own
+   envelope. The gateway frame limit is 32 KiB, application limit 30,000 bytes.
+6. Host `revoke` with device removes that pairing. Host `end` deletes the room.
+   Terminal events `ended`, `revoked`, `replaced` correspond to LAN 4000–4002.
+   A missed notification cannot authorize a subsequent message. Expiry checks
+   run on each request. DynamoDB TTL later clears expired records and socket IDs.
+
+Limits are four devices including pending invitations, two-minute invitations,
+four-hour rooms, 20 creations per user per UTC hour, and 40 operations per room
+per second. Stage throttles and DynamoDB throughput limits bound bursts, not
+total charges. An idle 60-minute talk with one phone uses ~120 connection-minutes
+and ~320 ping/pong messages. Each routed frame adds two metered WebSocket
+messages, one Lambda invocation, two consistent reads and a conditional room
+write (larger items and races cost more). Six thumbnail chunks at 100 slide
+changes add 1,200 messages per phone. Budget separately for data transfer,
+page requests, retries, and unauthenticated connections before first-frame auth.

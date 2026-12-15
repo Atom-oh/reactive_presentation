@@ -59,6 +59,17 @@ const deploymentTo = (prefix: string) => {
 };
 
 describe('PlatformStack', () => {
+  it('isolates the opt-in phone origin and caps the WebSocket relay', () => {
+    const { template: remote } = synth({ ...CONTEXT, remoteRelay: 'true' });
+    remote.hasResourceProperties('AWS::ApiGatewayV2::Api', { ProtocolType: 'WEBSOCKET' });
+    remote.hasResourceProperties('AWS::ApiGatewayV2::Api', { ProtocolType: 'HTTP' });
+    remote.hasResourceProperties('AWS::ApiGatewayV2::Route', { RouteKey: 'GET /' });
+    remote.hasResourceProperties('AWS::Lambda::Function', { ReservedConcurrentExecutions: 12 });
+    remote.hasResourceProperties('AWS::DynamoDB::Table', {
+      TimeToLiveSpecification: { AttributeName: 'expiresAt', Enabled: true },
+    });
+  }, 180_000);
+
   it('only attaches the production alias with an explicit CloudFront certificate', () => {
     const arn = 'arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789abc';
     template.hasResourceProperties('AWS::CloudFront::Distribution', {

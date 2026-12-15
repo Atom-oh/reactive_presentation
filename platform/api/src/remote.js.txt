@@ -1,0 +1,264 @@
+// Presenter UI adapted from remarp-mac RemotePage.swift (#359).
+(function () {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const qr = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(null, '', '/');
+  const sid = qr.get('sid'), device = qr.get('device');
+  let invite = qr.get('invite'), rawKey = qr.get('key');
+  qr.delete('invite');
+  qr.delete('key');
+  const encode = bytes => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+  const decode = s => Uint8Array.from(atob(s.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+  const random = size => crypto.getRandomValues(new Uint8Array(size));
+  const utf8 = new TextEncoder();
+  const aad = (direction, seq) => utf8.encode(['remarp1', sid, device, direction, seq].join('|'));
+  let token = encode(random(32)), key, socket, retry = 0, finished = false, timer;
+  let outgoing = Promise.resolve(), incoming = Promise.resolve();
+  let lastMessage = 0, lastPing = 0, lastHello = 0, nextSeq = 0, stateSeq = 0, highest = 0;
+  let expiresAt = Date.now() + 14400000, enabled = false;
+  let state = null, baseElapsed = 0, receivedAt = 0;
+  const seen = new Set(), images = new Map();
+
+  function status(text, terminal = false) {
+    enabled = !text;
+    $('banner').hidden = enabled;
+    $('banner').textContent = text;
+    $('banner').className = terminal ? 'bad' : '';
+    $('dot').className = enabled ? 'on' : 'off';
+    document.querySelectorAll('button').forEach(b => b.disabled = !enabled);
+  }
+
+  function end(text) {
+    finished = true;
+    clearTimeout(timer);
+    socket?.close();
+    key = token = invite = rawKey = state = shownNotes = null;
+    images.clear();
+    $('card').replaceChildren();
+    $('deck').textContent = 'remarp';
+    lock?.release();
+    status(text, true);
+  }
+
+  function encrypt(message) {
+    const ws = socket;
+    outgoing = outgoing.then(async () => {
+      if (finished || socket !== ws || ws.readyState !== 1) return;
+      const seq = ++nextSeq, iv = random(12);
+      if (message.type === 'command') message.seq = seq;
+      const encrypted = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv, additionalData: aad('p2m', seq) }, key, utf8.encode(JSON.stringify(message)));
+      const box = encode(new Uint8Array([...iv, ...new Uint8Array(encrypted)]));
+      if (!finished && socket === ws && ws.readyState === 1) ws.send(JSON.stringify({ op: 'data', device, seq, box }));
+    }).catch(() => ws.close());
+  }
+
+  function hello() {
+    lastHello = Date.now();
+    const agent = /iPhone|iPad|Android|Macintosh|Windows/.exec(navigator.userAgent)?.[0] || '브라우저';
+    encrypt({ type: 'hello', agent });
+  }
+
+  function send(command) {
+    if (!enabled || socket?.readyState !== 1) return;
+    encrypt({ type: 'command', command, id: encode(random(16)) });
+    navigator.vibrate?.(12);
+  }
+
+  function thumbnail() {
+    const image = [...images.values()].filter(i => i.index === state?.nextThumb && i.parts.size === i.total)
+      .sort((a, b) => b.seq - a.seq)[0];
+    const thumb = $('thumb');
+    thumb.hidden = !image;
+    if (!image) return thumb.removeAttribute('src');
+    const data = Array.from({length: image.total}, (_, n) => image.parts.get(n)).join('');
+    thumb.src = 'data:image/jpeg;base64,' + data.replaceAll('-', '+').replaceAll('_', '/');
+  }
+
+  function chunk(m, seq) {
+    if (!Number.isInteger(m.index) || !/^[\w-]{22}$/.test(m.id) || !Number.isInteger(m.total) ||
+        m.total < 1 || m.total > 8 || !Number.isInteger(m.part) || m.part < 0 || m.part >= m.total ||
+        typeof m.data !== 'string' || !/^[\w-]{1,16000}$/.test(m.data)) return;
+    if (!images.has(m.id)) {
+      if (images.size >= 3) images.delete(images.keys().next().value);
+      images.set(m.id, { index: m.index, total: m.total, parts: new Map(), seq });
+    }
+    const image = images.get(m.id);
+    if (image.index !== m.index || image.total !== m.total) return;
+    image.parts.set(m.part, m.data);
+    if (image.parts.size === image.total) thumbnail();
+  }
+
+  async function receive(ws, m) {
+    if (finished || socket !== ws) return;
+    if (m.op === 'ended') return end('발표가 끝났습니다.');
+    if (m.op === 'replaced') return end('다른 탭에서 이 리모컨을 열었습니다.');
+    if (m.op === 'revoked') return end('Mac에서 이 기기의 연결을 끊었습니다.');
+    if (m.op === 'error' && m.code === 'denied') return end('연결이 만료되었습니다. Mac에서 새 QR 코드를 스캔하세요.');
+    if (m.op === 'offline' || m.code === 'offline') return status('Mac이 다시 연결되기를 기다리는 중…');
+    if (m.op === 'error') return ws.close();
+    if (m.op === 'ready') {
+      retry = 0;
+      invite = null;
+      expiresAt = m.expiresAt * 1000;
+      hello();
+    }
+    if (m.op === 'online' && !invite) hello();
+    const { seq, box } = m;
+    if (m.op !== 'data' || m.device !== device || !Number.isSafeInteger(seq) || seq < 1 ||
+        seq <= highest - 64 || seen.has(seq) || typeof box !== 'string' || box.length > 29372) return;
+    const bytes = decode(box);
+    const plaintext = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: bytes.slice(0, 12), additionalData: aad('m2p', seq) }, key, bytes.slice(12));
+    if (finished || socket !== ws) return;
+    highest = Math.max(highest, seq);
+    seen.add(seq);
+    for (const n of seen) if (n <= highest - 64) seen.delete(n);
+    const message = JSON.parse(new TextDecoder().decode(plaintext));
+    if (message.type === 'thumb') chunk(message, seq);
+    if (message.type === 'state' && seq > stateSeq) {
+      stateSeq = seq;
+      status('');
+      render(message);
+    }
+  }
+
+  function connect() {
+    if (finished) return;
+    clearTimeout(timer);
+    status('Mac에 연결하는 중…');
+    const ws = socket = new WebSocket('__REMOTE_WS__');
+    lastPing = lastMessage = Date.now();
+    ws.onopen = () => ws.send(JSON.stringify({ op: 'phone', sid, device, token, invite }));
+    ws.onmessage = event => {
+      lastMessage = Date.now();
+      incoming = incoming.then(() => receive(ws, JSON.parse(event.data))).catch(() => {
+        // Ignore malformed or unauthenticated frames without advancing replay state.
+      });
+    };
+    ws.onclose = () => {
+      if (finished || ws !== socket) return;
+      socket = null;
+      status('연결이 끊겼습니다. 다시 연결하는 중…');
+      timer = setTimeout(connect, Math.min(15000, 500 * 2 ** retry++) + Math.random() * 250);
+    };
+  }
+
+  setInterval(() => {
+    if (finished) return;
+    const now = Date.now();
+    if (now >= expiresAt) return end('연결이 만료되었습니다. 새 QR 코드를 스캔하세요.');
+    if (socket && now - lastMessage > (invite ? 15000 : 65000)) socket.close();
+    if (!enabled && !invite && socket?.readyState === 1 && now - lastHello > 10000) hello();
+    if (socket?.readyState === 1 && now - lastPing >= 45000) {
+      lastPing = now;
+      socket.send(JSON.stringify({ op: 'ping' }));
+    }
+    tickTimer();
+  }, 500);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || finished) return;
+    requestWake();
+    if (!socket || socket.readyState > 1) connect();
+  });
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+  function tickTimer() {
+    if (!state) return;
+    var s = baseElapsed + (state.paused ? 0 : Math.floor((Date.now() - receivedAt) / 1000));
+    var h = Math.floor(s / 3600), text = (h ? h + ':' : '') + pad(Math.floor(s / 60) % 60) + ':' + pad(s % 60);
+    if ($('timer').textContent !== text) $('timer').textContent = text;
+  }
+
+  var shownNotes = null, shownStep = null;
+  function renderNotes(text, step, more) {
+    var box = $('notes');
+    var key = text + '\u0000' + step + '\u0000' + more;
+    if (key === shownNotes) return;
+    var sameText = shownNotes !== null && shownNotes.split('\u0000')[0] === text;
+    shownNotes = key;
+    box.textContent = '';
+    if (!text) { box.className = 'empty'; box.textContent = '노트 없음'; return; }
+    box.className = '';
+    var pieces = text.split('↓'), now = [];
+    pieces.forEach(function (piece, i) {
+      if (i > 0) { var mark = document.createElement('span'); mark.className = 'mark'; mark.textContent = '↓' + i; box.appendChild(mark); }
+      var span = document.createElement('span');
+      span.textContent = piece;
+      // The text after the step-th ↓ is what to say now; at the slide's last step, all the rest.
+      if (step !== null && step !== undefined && pieces.length > 1 &&
+          (i === Math.min(step, pieces.length - 1) || (more === false && i >= step))) { span.className = 'now'; now.push(span); }
+      box.appendChild(span);
+    });
+    if (now.length) now[0].scrollIntoView({ block: 'center', behavior: sameText ? 'smooth' : 'auto' });
+    else if (!sameText) box.scrollTop = 0;
+  }
+
+  function render(m) {
+    state = m; baseElapsed = m.elapsed || 0; receivedAt = Date.now();
+    $('deck').textContent = m.deck || 'remarp';
+    $('pos').textContent = '';
+    var cur = document.createTextNode(m.total ? String(m.index + 1) : '–');
+    var all = document.createElement('small'); all.textContent = m.total ? ' / ' + m.total : '';
+    $('pos').appendChild(cur); $('pos').appendChild(all);
+    $('title').textContent = m.title || '';
+    $('cue').textContent = m.cue || '';
+    $('cue').className = m.more ? 'more' : '';
+    renderNotes(m.notes || '', m.step, m.more);
+    if (m.nextIndex >= 0) {
+      $('nextTitle').textContent = (m.nextIndex + 1) + '. ' + (m.nextTitle || '제목 없음');
+    } else {
+      $('nextTitle').textContent = '마지막 슬라이드입니다';
+    }
+    thumbnail();
+    $('black').className = m.blackout ? 'on' : '';
+    $('black').textContent = m.blackout ? '화면 다시 보이기' : '화면 가리기';
+    $('timer').className = m.paused ? 'paused' : '';
+    $('go').disabled = $('prev').disabled = !socket;
+    tickTimer();
+  }
+
+  document.querySelectorAll('button[data-c]').forEach(function (b) {
+    b.addEventListener('click', function () { send(b.getAttribute('data-c')); requestWake(); });
+  });
+  $('timer').addEventListener('click', function () { send('pause'); });
+
+  // Swipe left for next, right for previous, anywhere on the card.
+  var sx = null, sy = null;
+  $('card').addEventListener('touchstart', function (e) {
+    if (e.touches.length !== 1) { sx = null; return; }
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+  }, { passive: true });
+  $('card').addEventListener('touchend', function (e) {
+    if (sx === null) return;
+    var t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy;
+    sx = null;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) send(dx < 0 ? 'next' : 'prev');
+  }, { passive: true });
+
+  let lock;
+  async function requestWake() {
+    if (finished || lock || !navigator.wakeLock) return;
+    try {
+      lock = await navigator.wakeLock.request('screen');
+      lock.addEventListener('release', () => { lock = null; });
+      $('hint').hidden = true;
+    } catch {
+      $('hint').textContent = '화면이 꺼지면 휴대폰 자동 잠금 설정을 확인하세요.';
+      $('hint').hidden = false;
+    }
+  }
+  document.addEventListener('click', requestWake, { once: true });
+  status('연결 중…');
+  if (![sid, device].every(s => /^[\w-]{22}$/.test(s)) ||
+      ![invite, rawKey].every(s => /^[\w-]{43}$/.test(s))) {
+    end('Mac에서 새 QR 코드를 스캔하세요.');
+    return;
+  }
+  crypto.subtle.importKey('raw', decode(rawKey), 'AES-GCM', false, ['encrypt', 'decrypt'])
+    .then(k => {
+      key = k;
+      rawKey = null;
+      connect();
+    }).catch(() => end('이 브라우저에서는 보안 연결을 시작할 수 없습니다.'));
+})();

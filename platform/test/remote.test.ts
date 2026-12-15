@@ -153,3 +153,68 @@ it('reports malformed frames as invalid before reading the table', async () => {
     gateway.restore();
   }
 });
+
+it('keeps a pending QR and another phone usable when revocation races data at the room limit', async () => {
+  const { sid, hostToken } = JSON.parse((await session('owner')).body!);
+  const host = { op: 'host', sid, token: hostToken };
+  await send('mac', host);
+  const devices = Array.from({ length: 4 }, () => ({
+    op: 'phone', sid, device: random(16), invite: random(32), token: random(32),
+  }));
+  const [removed, other, pending, old] = devices;
+  const invite = (p: typeof pending) => ({ op: 'invite', device: p.device, hash: hash(p.invite) });
+  for (const phone of devices) await send('mac', invite(phone));
+  await send('a', removed);
+  await send('b', other);
+  const replacement = { ...old, device: random(16), invite: random(32) };
+  expect((await send('mac', invite(replacement))).get('mac')).toMatchObject({ code: 'limit', reason: 'capacity' });
+  await send('mac', { op: 'revoke', device: old.device });
+  expect((await send('mac', invite(replacement))).get('mac')?.op).toBe('invited');
+  expect((await send('mac', invite(replacement))).get('mac')?.op).toBe('invited');
+  expect((await send('mac', { ...invite(other), hash: hash(old.invite) })).get('mac')).toEqual({
+    op: 'error', code: 'denied', reason: 'collision', request: 'invite', device: other.device,
+  });
+
+  const room = rows.get(sid)!;
+  const original = structuredClone(room.devices[pending.device]);
+  room.count = 40;
+  room.second = Math.floor(Date.now() / 1000);
+  const time = vi.spyOn(Date, 'now').mockReturnValue(room.second * 1000);
+  try {
+    const denied = { op: 'error', code: 'denied', reason: 'auth', request: 'host' };
+    expect((await send('fake', { ...host, token: random(32) })).get('fake')).toEqual(denied);
+    expect((await send('fake', { ...host, sid: random(16) })).get('fake')).toEqual(denied);
+    expect((await send('retry', host)).get('retry')).toMatchObject({ code: 'limit', reason: 'rate' });
+    await send('mac', { op: 'revoke', device: removed.device });
+    const data = { op: 'data', seq: 1, device: removed.device, box: random(80) };
+    expect((await send('mac', data)).get('mac')).toEqual({
+      op: 'error', request: 'data', device: removed.device, seq: 1, code: 'offline', reason: 'offline',
+    });
+    expect((await send('b', { op: 'ping' })).get('b')?.op).toBe('pong');
+    expect((await send('c', pending)).get('c')).toEqual({ op: 'error', request: 'phone', code: 'limit', reason: 'rate' });
+    expect(rows.get(sid)!.devices[pending.device]).toEqual(original);
+    time.mockReturnValue((room.second + 1) * 1000);
+    expect((await send('b', { ...data, device: other.device })).get('b')).toEqual({ op: 'ack', seq: 1 });
+    expect((await send('c', pending)).get('c')?.op).toBe('ready');
+  } finally {
+    time.mockRestore();
+  }
+});
+
+it('reports backend failures as transient without copying credentials into errors', async () => {
+  const gateway = mockClient(ApiGatewayManagementApiClient);
+  try {
+    gateway.on(PostToConnectionCommand).resolves({});
+    db.on(GetCommand).rejects(new Error('private details'));
+    await socket({
+      requestContext: { routeKey: '$default', connectionId: 'mac' }, isBase64Encoded: false,
+      body: JSON.stringify({ op: 'host', sid: random(16), token: random(32) }),
+    });
+    const response = gateway.commandCalls(PostToConnectionCommand)[0].args[0].input;
+    expect(JSON.parse(Buffer.from(response.Data as Uint8Array).toString())).toEqual({
+      op: 'error', code: 'limit', reason: 'service', request: 'host',
+    });
+  } finally {
+    gateway.restore();
+  }
+});

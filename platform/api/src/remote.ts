@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { ApiGatewayManagementApiClient, PostToConnectionCommand } from '@aws-sdk/client-apigatewaymanagementapi';
+import { TransactionCanceledException } from '@aws-sdk/client-dynamodb';
 import { DeleteCommand, GetCommand, PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { canPublishAtAll } from './auth.js';
 import { forbidden } from './deck-access.js';
@@ -39,14 +40,14 @@ const key = (id: string) => ({ TableName: table(), Key: { id } });
 const read = async (id: string) => (await dynamo().send(new GetCommand({ ...key(id), ConsistentRead: true }))).Item;
 
 let gateway: ApiGatewayManagementApiClient;
-export async function deliver(to: string | undefined, message: Frame) {
+export async function deliver(to: string | undefined, message: Frame): Promise<boolean | 'service'> {
   if (!to) return false;
   gateway ??= new ApiGatewayManagementApiClient({ endpoint: process.env.REMOTE_WS!.replace(/^wss:/, 'https:') });
   try {
     await gateway.send(new PostToConnectionCommand({ ConnectionId: to, Data: Buffer.from(JSON.stringify(message)) }));
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return error instanceof Error && error.name === 'GoneException' ? false : 'service';
   }
 }
 
@@ -101,33 +102,50 @@ export async function deleteSession({ caller, params }: RouteContext) {
   }
 }
 
-type Failure = 'invalid' | 'denied' | 'limit' | 'offline';
+const codes = {
+  auth: 'denied', collision: 'denied', capacity: 'limit', rate: 'limit',
+  contention: 'limit', service: 'limit', offline: 'offline', invalid: 'invalid',
+} as const;
+type Failure = keyof typeof codes;
+
+// Correlate errors without reflecting arbitrary input, credentials or room state.
+export function relayError(frame: Frame, reason: Failure): Frame {
+  const { op, device, seq } = frame;
+  const error: Frame = { op: 'error', code: codes[reason], reason };
+  if (typeof op === 'string' && ['host', 'phone', 'invite', 'revoke', 'data', 'ping', 'end'].includes(op)) {
+    error.request = op;
+  }
+  if ((op === 'invite' || op === 'revoke' || op === 'data') && id(device)) error.device = device;
+  if (op === 'data' && typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0) error.seq = seq;
+  return error;
+}
+
 function transition(room: Session, connection: string, m: Frame, second: number): Delivery[] | Failure {
   const { op, device, token, box, seq } = m;
   const host = room.host === connection;
   const phones = Object.entries(room.devices);
   const active = phones.find(([, d]) => d.connection === connection);
   if (op === 'host') {
-    if (!secret(token) || digest(token) !== room.hostHash) return 'denied';
+    if (!secret(token) || digest(token) !== room.hostHash) return 'auth';
     const previous = room.host;
     room.host = connection;
     return [[connection, { op: 'ready', devices: phones.filter(([, d]) => d.resume).map(([name]) => name) }],
       [previous, { op: 'replaced' }], ...broadcast(room, 'online')];
   }
   if (op === 'phone') {
-    if (!id(device) || !secret(token)) return 'denied';
+    if (!id(device) || !secret(token)) return 'auth';
     const d = room.devices[device];
-    if (!d) return 'denied';
+    if (!d) return 'auth';
     if (!d.resume) {
-      if (d.until <= second || !secret(m.invite) || digest(m.invite) !== d.invite) return 'denied';
+      if (d.until <= second || !secret(m.invite) || digest(m.invite) !== d.invite) return 'auth';
       d.resume = digest(token);
       delete d.invite;
-    } else if (digest(token) !== d.resume) return 'denied';
+    } else if (digest(token) !== d.resume) return 'auth';
     const previous = d.connection;
     d.connection = connection;
     return [[connection, { op: 'ready', expiresAt: room.expiresAt }], [previous, { op: 'replaced' }], [room.host, { op: 'joined', device }]];
   }
-  if (!host && !active) return 'denied';
+  if (!host && !active) return 'auth';
   if (op === 'disconnect') {
     if (host) {
       delete room.host;
@@ -145,13 +163,16 @@ function transition(room: Session, connection: string, m: Frame, second: number)
   }
   if (host && op === 'invite' && secret(m.hash)) {
     if (d?.invite === m.hash && d.until > second) return [[connection, { op: 'invited', device }]];
-    if (d) return 'denied';
+    if (d) return 'collision';
     for (const [name, old] of phones) if (!old.resume && old.until <= second) delete room.devices[name];
-    if (Object.keys(room.devices).length >= 4) return 'limit';
+    if (Object.keys(room.devices).length >= 4) return 'capacity';
     room.devices[device] = { invite: m.hash, until: second + 120, p2m: 0, m2p: 0, recent: [] };
     return [[connection, { op: 'invited', device }]];
   }
-  if (op !== 'data' || !d?.resume || (!host && d.connection !== connection)) return 'denied';
+  if (op !== 'data') return 'auth';
+  // A late host frame may race a revoke. Only the target is gone.
+  if (!d?.resume) return host ? 'offline' : 'auth';
+  if (!host && d.connection !== connection) return 'auth';
   const direction = host ? 'm2p' : 'p2m';
   if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1 ||
       (host ? seq <= d.m2p - 64 || d.recent.includes(seq) : seq <= d.p2m) ||
@@ -167,30 +188,32 @@ function transition(room: Session, connection: string, m: Frame, second: number)
 // Commit membership and replay counters before delivery. A stale socket cannot
 // act after replacement, even if API Gateway misses its disconnect callback.
 export async function relay(connection: string, frame: Frame, send = deliver) {
-  const fail = (code: Failure) => send(connection, { op: 'error', code });
+  const fail = (reason: Failure) => send(connection, relayError(frame, reason));
   const login = frame.op === 'host' || frame.op === 'phone';
   const binding = 'socket:' + connection;
   const existing = await read(binding);
-  if (login && existing) return fail('denied');
+  if (login && existing) return fail('auth');
   const sid = login ? frame.sid : existing?.sid;
-  if (!id(sid)) return fail('denied');
+  if (!id(sid)) return fail('auth');
   for (let attempt = 0; attempt < 16; attempt++) {
     const room = await read(sid) as Session | undefined;
     const second = now();
-    if (!room || room.expiresAt <= second) return fail('denied');
+    if (!room || room.expiresAt <= second) return fail('auth');
     // Heartbeats only need a consistent membership check. Avoid competing
     // with thumbnail chunks for the room's conditional write.
     if (frame.op === 'ping') {
       const current = room.host === connection || Object.values(room.devices).some(d => d.connection === connection);
-      return current ? send(connection, { op: 'pong' }) : fail('denied');
+      return current ? send(connection, { op: 'pong' }) : fail('auth');
     }
+    // Validate against the read snapshot first. The conditional write below
+    // commits changes only for admitted requests, and retries use a fresh copy.
+    const deliveries = transition(room, connection, frame, second);
+    if (typeof deliveries === 'string') return fail(deliveries);
     if (room.second !== second) {
       room.second = second;
       room.count = 0;
     }
-    if (++room.count > 40 && !['end', 'disconnect', 'revoke'].includes(String(frame.op))) return fail('limit');
-    const deliveries = transition(room, connection, frame, second);
-    if (typeof deliveries === 'string') return fail(deliveries);
+    if (++room.count > 40 && !['end', 'disconnect', 'revoke'].includes(String(frame.op))) return fail('rate');
     const guard = {
       ConditionExpression: '#v = :old AND expiresAt > :time',
       ExpressionAttributeNames: { '#v': 'version' },
@@ -210,8 +233,10 @@ export async function relay(connection: string, frame: Frame, send = deliver) {
         await dynamo().send(new PutCommand(put));
       }
     } catch (e) {
-      if (login && e instanceof Error && e.name === 'TransactionCanceledException' && await read(binding)) {
-        return fail('denied');
+      if (login && e instanceof TransactionCanceledException) {
+        if (await read(binding)) return fail('auth');
+        const conflicts = ['None', 'ConditionalCheckFailed', 'TransactionConflict'];
+        if (e.CancellationReasons?.some(r => r.Code && !conflicts.includes(r.Code))) return fail('service');
       }
       if (e instanceof Error && ['ConditionalCheckFailedException', 'TransactionCanceledException', 'TransactionConflictException'].includes(e.name)) {
         await delay(Math.random() * Math.min(180, 10 * 2 ** attempt));
@@ -221,6 +246,7 @@ export async function relay(connection: string, frame: Frame, send = deliver) {
     }
     const sent = await Promise.all(deliveries.map(([to, message]) => send(to, message)));
     if (frame.op === 'data') {
+      if (sent[0] === 'service') return fail('service');
       if (!sent[0]) return fail('offline');
       // Only phone commands need ordering. Acknowledge after gateway delivery
       // so the browser can release the next command without retransmitting.
@@ -228,5 +254,5 @@ export async function relay(connection: string, frame: Frame, send = deliver) {
     }
     return true;
   }
-  return fail('limit');
+  return fail('contention');
 }

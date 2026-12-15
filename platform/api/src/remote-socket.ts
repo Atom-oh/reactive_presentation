@@ -1,5 +1,5 @@
 import type { APIGatewayProxyWebsocketEventV2 } from 'aws-lambda';
-import { deliver, relay } from './remote.js';
+import { deliver, relay, relayError } from './remote.js';
 
 type SocketEvent = Pick<APIGatewayProxyWebsocketEventV2, 'body' | 'isBase64Encoded'> & {
   requestContext: Pick<APIGatewayProxyWebsocketEventV2['requestContext'], 'routeKey' | 'connectionId'>;
@@ -22,21 +22,19 @@ export async function handler(event: SocketEvent) {
     const origin = event.headers?.origin ?? event.headers?.Origin;
     return { statusCode: origin && origin + '/' !== process.env.REMOTE_PHONE ? 403 : 200 };
   }
+  const frame = routeKey === '$disconnect' ? { op: 'disconnect' } : parseFrame(event);
   try {
     if (routeKey === '$disconnect') {
       await relay(connectionId, { op: 'disconnect' }, async (to, message) =>
         to === connectionId ? true : deliver(to, message));
+    } else if (!frame || typeof frame.op !== 'string' || frame.op === 'disconnect') {
+      await deliver(connectionId, { op: 'error', code: 'invalid' });
     } else {
-      const frame = parseFrame(event);
-      if (!frame || typeof frame.op !== 'string' || frame.op === 'disconnect') {
-        await deliver(connectionId, { op: 'error', code: 'invalid' });
-      } else {
-        await relay(connectionId, frame);
-      }
+      await relay(connectionId, frame);
     }
   } catch {
     // Never send events, bearer credentials or SDK exception details to logs.
-    await deliver(connectionId, { op: 'error', code: 'limit' });
+    if (routeKey !== '$disconnect') await deliver(connectionId, relayError(frame ?? {}, 'service'));
   }
   return { statusCode: 200 };
 }

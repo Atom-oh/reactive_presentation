@@ -314,3 +314,30 @@ messages (plus one acknowledgement for phone data), one Lambda invocation, two c
 write (larger items and races cost more). Six thumbnail chunks at 100 slide
 changes add 1,200 messages per phone. Budget separately for data transfer,
 page requests, retries, and unauthenticated connections before first-frame auth.
+
+#### Relay error handling
+
+Keep the v1 `op: "error"` and `code` fallback. New errors add `request` (original
+operation), `reason`, and the caller's valid `device` for invite/revoke/data and
+`seq` for data. Malformed input can still produce only `code: "invalid"`.
+Match responses to the outstanding request before changing a QR or releasing a
+command. Never infer pairing capacity from a bare `limit`.
+
+- `denied/auth` covers failed login, expiry and stale senders, even at saturation.
+  `denied/collision` means the authenticated host requested an occupied ID.
+  Regenerate only the matching pending QR with a fresh ID, secret and key.
+  Repeating the same live ID and hash is idempotent.
+- `limit/capacity` includes unused invitations. With three paired phones wait
+  for the old invitation's `revoked` before renewing to avoid a race.
+- `limit/rate`, `limit/contention` and `limit/service` indicate a busy UTC second,
+  exhausted conditional-write retries and a backend failure respectively.
+  Back off with jitter and a retry cap. Reopen a fresh socket for login, reuse
+  the matching invite on retry and send only the latest state with a fresh
+  sequence. A command may already have reached the Mac. Never replay it.
+- `offline/offline` targets a disconnected or revoked peer. Other pairings and
+  pending invitations remain usable. The sender stays authenticated.
+
+For example, 16 Mac data frames, four disconnects, four resumes and 16 phone
+data frames (including hello) consume 40 writes. ACKs and heartbeats consume
+none. Additional controls need the next window. The shared gateway and Lambda
+can throttle earlier, including under unauthenticated connection floods.

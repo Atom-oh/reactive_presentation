@@ -112,7 +112,10 @@
       if (pending?.seq === m.seq) settle();
       return;
     }
-    if (m.op === 'error') settle();
+    // A heartbeat failure or a late response cannot release another command.
+    if (m.op === 'error' && (!m.request || (m.request === 'data' && m.device === device && m.seq === pending?.seq))) {
+      settle();
+    }
     if (m.op === 'ended') return end('발표가 끝났습니다.');
     if (m.op === 'replaced') return end('다른 탭에서 이 리모컨을 열었습니다.');
     if (m.op === 'revoked') return end('Mac에서 이 기기의 연결을 끊었습니다.');

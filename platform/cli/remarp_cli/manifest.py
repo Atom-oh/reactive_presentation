@@ -147,38 +147,6 @@ class _DeckHeader(HTMLParser):
                 self.version = attributes.get('data-rp-fw') or ''
 
 
-VIEWER_PATHS = ('common/slide-framework.js', '_fw/4.0/remarp.js')
-_VIEWER_MARKER = b'\n/* remarp mobile viewer sha256: '
-
-
-def _framework_source(file: ScannedFile) -> bytes:
-    """A pulled runtime can already have a generated tail. Keep hand edits safe."""
-    data = file.read()
-    source, marker, tail = data.rpartition(_VIEWER_MARKER)
-    if not marker:
-        return data
-    digest, _, viewer = tail.partition(b' */\n')
-    if hashlib.sha256(viewer).hexdigest().encode() != digest:
-        raise CliError('modified mobile viewer in %s; reconcile edits before publishing' % file.path)
-    return source
-
-
-def include_mobile_viewer(files: List[ScannedFile]) -> None:
-    """Bundle at the existing, versioned JS URL, including behind customer gates."""
-    for index, file in enumerate(files):
-        if file.path not in VIEWER_PATHS:
-            continue
-        source = _framework_source(file)
-        if b'class SlideFramework' not in source:
-            continue
-        try:
-            viewer = Path(__file__).with_name('mobile-viewer.js').read_bytes()
-        except OSError as error:
-            raise CliError('cannot read mobile-viewer.js: %s' % error) from error
-        digest = hashlib.sha256(viewer).hexdigest().encode()
-        files[index] = ScannedFile.from_bytes(file.path, source + _VIEWER_MARKER + digest + b' */\n' + viewer)
-
-
 def include_framework(files: List[ScannedFile], root: Optional[Path]) -> None:
     """Bundle the shared HTML v1 runtime without changing the local deck."""
     entries = {f.path: f for f in files}
@@ -210,8 +178,7 @@ def include_framework(files: List[ScannedFile], root: Optional[Path]) -> None:
                 raise CliError('cannot read %s: %s' % (source, error)) from error
             path = prefix + name
             if path in entries and entries[path].sha256 != digest:
-                if name != 'remarp.js' or hashlib.sha256(_framework_source(entries[path])).hexdigest() != digest:
-                    raise CliError('local %s differs from the shared framework' % path)
+                raise CliError('local %s differs from the shared framework' % path)
             entries[path] = ScannedFile(path, digest, size, source=source)
     for name in ('remarp.js', 'theme.css'):
         if prefix + name not in entries or not entries[prefix + name].size:

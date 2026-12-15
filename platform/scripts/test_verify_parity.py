@@ -253,9 +253,7 @@ class Classifications(unittest.TestCase):
         source = b'class SlideFramework {}'
         for path in ('common/slide-framework.js', '_fw/4.0/remarp.js'):
             url = '/deck-a/' + path
-            files = [vp.manifest.ScannedFile.from_bytes(path, source)]
-            vp.manifest.include_mobile_viewer(files)
-            bundled = files[0].read()
+            bundled = vp.with_mobile_viewer(source)
             old = {url: ok(source, 'text/javascript')}
             result = self.run_plan(old, {url: ok(bundled, 'text/javascript')}, [url[1:]])
             self.assertEqual(result.failures, [])

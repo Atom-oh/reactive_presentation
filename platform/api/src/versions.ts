@@ -13,6 +13,7 @@ import { publishListings } from './listings.js';
 import { manifestKey, readManifest, readManifestText, type ManifestEntry } from './manifest.js';
 import { mapLimit } from './map-limit.js';
 import { parsePresentationMd } from './metadata.js';
+import { isSlideRuntime, withMobileViewer } from './mobile-viewer.js';
 import { badRequest, objectBody, type Deps, type RouteContext, type RouteResult } from './route.js';
 import { STATIC_PREFIXES } from './slug.js';
 import {
@@ -187,18 +188,27 @@ async function storedEntries(files: FileRef[]): Promise<ManifestEntry[]> {
 
 function copyBlobs(entries: ManifestEntry[], keyPrefix: string, cacheControl: string): Promise<unknown[]> {
   const bucket = requiredEnv('BUCKET');
-  return mapLimit(entries, S3_CONCURRENCY, (e) =>
-    s3().send(
+  return mapLimit(entries, S3_CONCURRENCY, async (e) => {
+    const destination = {
+      Bucket: bucket,
+      Key: `${keyPrefix}${e.path}`,
+      ContentType: contentTypeFor(e.path),
+      CacheControl: cacheControl,
+    };
+    if (keyPrefix.startsWith('decks/') && isSlideRuntime(e.path)) {
+      const object = await s3().send(new GetObjectCommand({ Bucket: bucket, Key: blobKey(e.sha256) }));
+      if (!object.Body) throw new Error('missing slide runtime body');
+      const source = Buffer.from(await object.Body.transformToByteArray());
+      return s3().send(new PutObjectCommand({ ...destination, Body: withMobileViewer(source) }));
+    }
+    return s3().send(
       new CopyObjectCommand({
-        Bucket: bucket,
-        Key: `${keyPrefix}${e.path}`,
+        ...destination,
         CopySource: `${bucket}/${blobKey(e.sha256).split('/').map(encodeURIComponent).join('/')}`,
         MetadataDirective: 'REPLACE',
-        ContentType: contentTypeFor(e.path),
-        CacheControl: cacheControl,
       }),
-    ),
-  );
+    );
+  });
 }
 
 const OPTIONAL_META = ['description', 'duration', 'level', 'event', 'date', 'lang'] as const;

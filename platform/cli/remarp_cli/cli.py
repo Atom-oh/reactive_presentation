@@ -78,7 +78,8 @@ def _publish(session: Session, args: argparse.Namespace) -> int:
     state = publish.read_state(folder)
     slug = args.slug or (state['slug'] if state else folder.resolve().name)
     publish.publish(Api(session), folder, slug, allow_common_changes=args.allow_common_changes,
-                    overwrite=args.overwrite, customer=args.customer, framework_root=args.framework_root)
+                    overwrite=args.overwrite, customer=args.customer, framework_root=args.framework_root,
+                    refresh_viewer=args.refresh_viewer)
     return 0
 
 
@@ -182,6 +183,8 @@ def _parser() -> argparse.ArgumentParser:
     pub.add_argument('dir', help='deck folder')
     pub.add_argument('--framework-root', type=Path, help='shared framework directory containing 4.0/ for HTML v1')
     pub.add_argument('--slug', help='deck slug (default: the pulled slug, else the folder name)')
+    pub.add_argument('--refresh-viewer', action='store_true',
+                     help='create a new version even with identical sources to apply the deployed viewer')
     pub.add_argument('--allow-common-changes', action='store_true',
                      help='publish even when common/ files differ from the head version')
     pub.add_argument('--overwrite', action='store_true',

@@ -294,22 +294,6 @@ class ImportStateTest(Base):
     def local(slug):
         return {p[len(slug) + 1:]: data for p, data in TREE.items() if p.startswith(slug + '/')}
 
-    def test_adopts_legacy_and_bundled_heads_without_bypassing_common_guard(self):
-        api = FakePlatform()
-        path = 'common/slide-framework.js'
-        source = b'class SlideFramework {}'
-        (self.root / 'deck-one' / path).write_bytes(source)
-        self.commit()
-        api.seed('deck-one', {**self.local('deck-one'), path: source})
-        self.assertEqual(self.run_import(api).exit_code, publish.EXIT_COMMON_CHANGED)
-        self.assertNotIn('deck-one: unchanged', self.out.getvalue())
-        self.assertEqual(api.commits('deck-one'), [])
-        upgraded = self.run_import(api, allow_common_changes=True)
-        self.assertEqual(upgraded.published, {'deck-one': 2})
-        (self.xdg / 'remarp' / 'import-state.json').unlink()
-        self.assertIn('deck-one', self.run_import(api).unchanged)
-        self.assertEqual(len(api.commits('deck-one')), 1)
-
     def test_adopts_an_unrecorded_head_equal_to_the_local_folder(self):
         api = FakePlatform()
         api.seed('deck-one', self.local('deck-one'))
@@ -317,7 +301,7 @@ class ImportStateTest(Base):
         self.assertEqual(report.exit_code, 0, report.failed)
         self.assertIn('deck-one', report.unchanged)
         self.assertEqual(api.commits('deck-one'), [])
-        self.assertIn('deck-one: adopting rev 1 as base', self.out.getvalue())
+        self.assertIn('deck-one: unchanged (adopted rev 1)', self.out.getvalue())
         self.assertEqual(self.state(), {'https://fake.test': {'deck-one': 1, 'vllm-style': 1}})
         # Metadata from the card still applies to an adopted deck.
         self.assertEqual(api.decks['deck-one']['duration'], 150)
@@ -362,7 +346,7 @@ class ImportStateTest(Base):
         api.session.base_url = 'https://other.test/'
         report = self.run_import(api)
         self.assertEqual(sorted(report.unchanged), ['deck-one', 'vllm-style'])
-        self.assertIn('adopting rev 1 as base', self.out.getvalue())
+        self.assertIn('unchanged (adopted rev 1)', self.out.getvalue())
         self.assertEqual(self.state(), {'https://fake.test': {'deck-one': 1, 'vllm-style': 1},
                                         'https://other.test': {'deck-one': 1, 'vllm-style': 1}})
 

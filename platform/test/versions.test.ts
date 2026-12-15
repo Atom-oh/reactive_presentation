@@ -136,7 +136,7 @@ function installFakes() {
   s3.on(GetObjectCommand).callsFake(async (input) => {
     const o = objects.get(input.Key);
     if (!o) throw Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' });
-    return { Body: { transformToString: async () => o.body } };
+    return { Body: { transformToString: async () => o.body, transformToByteArray: async () => Buffer.from(o.body) } };
   });
 }
 
@@ -309,6 +309,57 @@ describe('POST /api/v1/decks/{slug}/uploads', () => {
 });
 
 describe('POST /api/v1/decks/{slug}/versions', () => {
+  it.each(['common/slide-framework.js', '_fw/4.0/remarp.js'])(
+    'adds the viewer only to the serving copy of %s on direct publication and restore',
+    async (path) => {
+      seedDeck({ slug: 'deck-a', customer: 'acme' });
+      vi.mocked(edgeMap.list).mockResolvedValue([{ key: 'acme', value: 'c:hash-a' }]);
+      const source = 'class SlideFramework {}';
+      const file = { path, sha256: sha(source) };
+      const pending = await uploads({ files: [{ ...file, size: source.length }] });
+      expect(pending.json.uploads[0].sha256).toBe(file.sha256);
+      putBlob(source);
+      const request = { baseRev: 0, requestId: RID_A, files: [file] };
+      const first = await commit(request);
+      expect(first.statusCode).toBe(201);
+      const key = `decks/deck-a/${first.json.vid}/${path}`;
+      const viewer = readFileSync(new URL('../api/src/mobile-viewer.js.txt', import.meta.url), 'utf8');
+      const served = source + '\n/* remarp mobile viewer sha256: ' + sha(viewer) + ' */\n' + viewer;
+      expect(objects.get(key)?.body).toBe(served);
+      expect(puts(key)[0].args[0].input).toMatchObject({
+        CacheControl: 'private, no-store', ContentType: 'application/javascript; charset=utf-8',
+      });
+      const manifest = objects.get(`manifests/deck-a/${first.json.vid}.json`)!.body;
+      expect(JSON.parse(manifest)).toEqual([{ ...file, size: source.length }]);
+      expect(versions[0]).toMatchObject({ bytes: source.length, contentHash: sha(manifest) });
+      const download = await handle(req('GET', '/api/v1/decks/deck-a/files', 'owner', undefined));
+      const [pulled] = JSON.parse(download.body!).files;
+      expect(new URL(pulled.url).pathname).toBe('/blobs/' + file.sha256);
+      expect(objects.get('blobs/' + pulled.sha256)?.body).toBe(source);
+      expect((await commit(request)).statusCode).toBe(200);
+      expect(puts(key)).toHaveLength(1);
+      const restored = await commit({ baseRev: 1, requestId: RID_B, files: JSON.parse(manifest) });
+      expect(restored.json.rev).toBe(2);
+      expect(objects.get(`decks/deck-a/${restored.json.vid}/${path}`)?.body).toBe(served);
+      expect(kvs.get('deck-a')).toBe('p:acme:' + restored.json.vid);
+    },
+  );
+
+  it('avoids duplicate viewers and passes the dashboard HTML through byte for byte', async () => {
+    seedDeck({ slug: 'deck-a' });
+    const html = '<html data-rp-web-slides="1"><section>Text</section></html>';
+    const page = { path: 'index.html', sha256: putBlob(html) };
+    const path = 'common/slide-framework.js';
+    const first = await commit({ baseRev: 0, requestId: RID_A, files: [page] });
+    expect(objects.get(`decks/deck-a/${first.json.vid}/index.html`)?.body).toBe(html);
+    const previous = 'class SlideFramework {}\n/* remarp mobile viewer sha256: ' + sha('old') + ' */\nold';
+    const result = await commit({ baseRev: 1, requestId: RID_B, files: [{ path, sha256: putBlob(previous) }] });
+    const runtime = objects.get(`decks/deck-a/${result.json.vid}/${path}`)!.body;
+    expect(runtime.match(/remarp mobile viewer sha256:/g)).toHaveLength(1);
+    expect(runtime).toContain('--mobile-scale');
+    expect(objects.get('blobs/' + sha(previous))?.body).toBe(previous);
+  });
+
   it('commits a version: copies, manifest, records, route, sitemap and catalog', async () => {
     seedDeck({ slug: 'deck-a' });
     seedDeck({ slug: 'other', headRev: 1, headVid: 'v1-00000000' });
@@ -894,7 +945,8 @@ it('publishes and replaces legacy and HTML v1 decks through the CLI, API and vie
   try {
     const framework = cli.root + '/framework';
     mkdirSync(framework + '/4.0', { recursive: true });
-    writeFileSync(framework + '/4.0/remarp.js', '// sample runtime');
+    const runtime = 'class SlideFramework {}';
+    writeFileSync(framework + '/4.0/remarp.js', runtime);
     writeFileSync(framework + '/4.0/theme.css', 'body{}');
     for (const customer of [undefined, 'acme', 'beta']) {
       for (const format of ['legacy', 'v1']) {
@@ -912,7 +964,7 @@ it('publishes and replaces legacy and HTML v1 decks through the CLI, API and vie
         if (format === 'v1') args.push('--framework-root', framework);
         else {
           mkdirSync(folder + '/common');
-          writeFileSync(folder + '/' + script, '// sample runtime');
+          writeFileSync(folder + '/' + script, runtime);
         }
         expect(await read(url, customer)).toBeUndefined();
         for (const rev of [1, 2]) {
@@ -922,7 +974,8 @@ it('publishes and replaces legacy and HTML v1 decks through the CLI, API and vie
           expect(result.stdout).toContain('URL: ' + cli.base + url);
           expect(decks.get(slug)?.headRev).toBe(rev);
           expect(await read(url, customer)).toBe(html);
-          expect(await read(url + script, customer)).toBe('// sample runtime');
+          expect((await read(url + script, customer))?.match(/remarp mobile viewer sha256:/g)).toHaveLength(1);
+          expect(objects.get('blobs/' + sha(runtime))?.body).toBe(runtime);
           expect(await read(url + 'images/logo.svg', customer)).toBe(logo);
           if (customer) {
             const other = customer === 'acme' ? 'beta' : 'acme';

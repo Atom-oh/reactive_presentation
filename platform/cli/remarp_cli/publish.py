@@ -163,8 +163,9 @@ def deck_url(api: Any, slug: str, customer: Optional[str]) -> str:
 
 def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = False,
             request_id: Optional[str] = None, base_rev: Optional[int] = None, write_state: bool = True,
-            overwrite: bool = False, customer: Optional[str] = None, framework_root: Optional[Path] = None) -> int:
-    """Publishes the folder with its viewer runtime and returns the resulting head rev.
+            overwrite: bool = False, customer: Optional[str] = None, framework_root: Optional[Path] = None,
+            refresh_viewer: bool = False) -> int:
+    """Publishes the folder byte for byte as the deck's next version; returns the head rev afterwards.
 
     The base is `base_rev`, else the folder's pulled rev, else the head only when the deck has none yet
     or `overwrite` is set; any other base than the head is refused, so no one's version is lost unseen.
@@ -173,7 +174,6 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
     folder = Path(folder)
     files = manifest.scan_files(folder)
     manifest.include_framework(files, framework_root)
-    manifest.include_mobile_viewer(files)
     if not files:
         raise CliError('%s has no files to publish' % folder)
     try:
@@ -211,7 +211,7 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
     if head_rev > 0:
         head, head_vid = head_files(api, slug, head_rev)
         local = local_files(files)
-        if local == head:
+        if local == head and not refresh_viewer:
             print('%s: no changes (rev %d)' % (slug, head_rev))
             print('URL: %s' % url)
             if write_state:

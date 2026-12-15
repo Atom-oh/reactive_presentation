@@ -11,6 +11,7 @@ import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
 import { publishListings } from './listings.js';
 import { readManifest } from './manifest.js';
+import { isSlideRuntime } from './mobile-viewer.js';
 import { badRequest, isStringArray, objectBody, type RouteContext, type RouteResult } from './route.js';
 import { validateSlug } from './slug.js';
 import {
@@ -113,7 +114,11 @@ export async function getDeckFiles({ caller, params, query }: RouteContext): Pro
       path,
       sha256,
       size,
-      url: await getSignedUrl(s3(), new GetObjectCommand({ Bucket: bucket, Key: `decks/${deck.slug}/${version.vid}/${path}` }), {
+      // Runtime objects in decks/ carry the viewer. Pull the exact bytes in this authorised manifest.
+      url: await getSignedUrl(s3(), new GetObjectCommand({
+        Bucket: bucket,
+        Key: isSlideRuntime(path) ? `blobs/${sha256}` : `decks/${deck.slug}/${version.vid}/${path}`,
+      }), {
         expiresIn: PRESIGN_SECONDS,
       }),
     })),

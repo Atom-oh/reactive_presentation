@@ -29,6 +29,15 @@
   h1 { margin: 0 0 32px; font-size: 1.8rem; }
   #logo, #motion { max-height:64px; max-width:min(100%, 200px); margin-bottom:20px; }
   #logo.motion-poster, #motion { max-width:min(100%, 240px); max-height:135px; }
+  #stopMotion {
+    vertical-align:top;
+    background:var(--bg-secondary);
+    color:var(--text-primary);
+    padding:10px 14px;
+    border:1px solid var(--border-focus);
+    border-radius:8px;
+    font:inherit;
+  }
   #status { color: var(--text-secondary); }
   #decks {
     display: grid;
@@ -58,6 +67,7 @@
 <main>
   <img id="logo" alt="고객 로고" hidden>
   <video id="motion" aria-label="고객 로고" muted playsinline hidden></video>
+  <button id="stopMotion" type="button" aria-label="로고 영상 정지" hidden>정지</button>
   <h1>장표 목록</h1>
   <p id="status">불러오는 중입니다</p>
   <div id="decks"></div>
@@ -122,6 +132,7 @@
     var poster = typeof logo === 'string' ? logo : logo && logo.poster;
     if (typeof poster !== 'string' || !poster.startsWith('data:image/png;base64,')) return;
     var image = document.getElementById('logo');
+    image.alt = customerFromPath(location.pathname) + ' 로고';
     image.src = poster;
     image.hidden = false;
     if (typeof logo.video !== 'string' || !logo.video.startsWith('data:video/mp4;base64,')) return;
@@ -129,7 +140,14 @@
     var reduced = matchMedia('(prefers-reduced-motion: reduce)');
     if (reduced.matches) return;
     var video = document.getElementById('motion');
+    var stop = document.getElementById('stopMotion');
+    video.setAttribute('aria-label', image.alt);
+    image.style.visibility = 'hidden';
+    var timeout = setTimeout(fallback, 5000);
     function fallback() {
+      clearTimeout(timeout);
+      stop.hidden = true;
+      image.style.visibility = '';
       video.onplaying = null;
       video.pause();
       video.hidden = true;
@@ -137,14 +155,21 @@
       reduced.removeEventListener('change', fallback);
     }
     reduced.addEventListener('change', fallback);
+    stop.onclick = fallback;
     video.onended = video.onerror = fallback;
     video.onplaying = function () {
+      clearTimeout(timeout);
+      stop.hidden = video.duration <= 5;
       image.hidden = true;
       video.hidden = false;
     };
     video.muted = true;
     video.src = logo.video;
-    video.play().catch(fallback);
+    try {
+      video.play().catch(fallback);
+    } catch (e) {
+      fallback();
+    }
   }
 
   async function init() {

@@ -318,7 +318,7 @@ async function logoChange(logo) {
   if (!customer || !confirm('/' + customer + '/ 로고를 ' + (logo ? '변경' : '삭제') + '할까요?')) return;
   await api('admin/customers/' + customer + '/logo', 'PUT', { logo });
   clearMotion();
-  message('고객 로고를 저장했습니다.');
+  message(logo ? '고객 로고를 저장했습니다.' : '고객 로고를 삭제했습니다.');
 }
 
 on('login', () => {
@@ -448,17 +448,32 @@ on('motion', async () => {
   }
   try {
     $('poster').src = await capturePoster($('previewVideo'), await readData(file));
+    $('motionTime').max = $('previewVideo').duration;
+    $('motionTime').value = 0;
     $('motionPreview').hidden = false;
   } catch (error) {
     clearMotion();
     throw error;
   }
 }, 'change');
+const preview = $('previewVideo');
+on('playMotion', async () => {
+  if (preview.paused) await preview.play();
+  else preview.pause();
+});
+preview.onplay = () => { $('playMotion').textContent = '일시 정지'; };
+preview.onpause = preview.onemptied = () => { $('playMotion').textContent = '재생'; };
+preview.ontimeupdate = () => { $('motionTime').value = preview.currentTime; };
+$('motionTime').oninput = () => {
+  preview.pause();
+  preview.currentTime = $('motionTime').valueAsNumber;
+};
 on('selectPoster', () => {
   const video = $('previewVideo');
   video.pause();
   if (video.readyState < 2 || video.seeking) throw new Error('영상이 준비되면 다시 선택하세요.');
   $('poster').src = currentFrame(video);
+  message('선택한 장면을 정적 로고 미리보기에 반영했습니다.');
 });
 on('saveMotion', () => {
   if (!$('motionPreview').hidden) return logoChange({ video: $('previewVideo').src, poster: $('poster').src });

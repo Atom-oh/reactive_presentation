@@ -196,7 +196,7 @@
     if (!state) return;
     var s = baseElapsed + (state.paused ? 0 : Math.floor((Date.now() - receivedAt) / 1000));
     var h = Math.floor(s / 3600), text = (h ? h + ':' : '') + pad(Math.floor(s / 60) % 60) + ':' + pad(s % 60);
-    const label = state.paused ? text + ' · 정지됨 · 재개' : text;
+    const label = state.paused ? text + ' 정지됨, 재개' : text;
     if ($('timer').textContent !== label) {
       $('timer').textContent = label;
       const action = state.paused ? '일시정지됨, 눌러서 재개' : '진행 중, 눌러서 일시정지';

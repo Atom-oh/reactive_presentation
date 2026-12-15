@@ -288,6 +288,7 @@ export class PlatformStack extends Stack {
           userPoolId,
           clientId: client.userPoolClientId,
           authDomain,
+          // Mac opens /#customers on the isolated dashboard origin for this environment.
           dashboardUrl: webOrigin,
           apiVersion: 1,
         }),

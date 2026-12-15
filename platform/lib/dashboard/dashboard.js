@@ -208,7 +208,7 @@ function renderBrowser() {
   $('confirmation').hidden = true;
   $('browser').hidden = false;
   $('operation').textContent = rev ? '버전 ' + rev + ' 복원' : existing ? '기존 자료 갱신' : '새 자료 게시';
-  $('draftSummary').textContent = (rev ? existing?.title || slug : $('title').value) + ' · /' + slug + '/';
+  $('draftSummary').textContent = (rev ? existing?.title || slug : $('title').value) + ' /' + slug + '/';
   $('crumbs').textContent = root ? '전체 폴더' : '전체 폴더 / ' + audience(folder);
   $('back').hidden = root || !!rev;
   $('settings').hidden = !me.isAdmin || !!rev;
@@ -249,10 +249,10 @@ function renderBrowser() {
       row.rel = 'noopener noreferrer';
     }
     const state = deck.takenDown ? '게시 중단' : live ? '버전 ' + deck.headRev + ' ↗' : '게시 대기';
-    row.textContent = (deck.slug === slug ? '갱신 대상 · ' : '') + deck.title + ' · /' + deck.slug + '/ · ' + state;
+    row.textContent = (deck.slug === slug ? '갱신 대상 / ' : '') + deck.title + ' / ' + deck.slug + ' / ' + state;
     entries.append(row);
   }
-  if (!entries.childElementCount) entries.textContent = '열람 가능한 자료가 없습니다.';
+  if (!entries.childElementCount) entries.textContent = '표시할 발표자료가 없습니다.';
 }
 
 function confirmPublish(slug, customer, existing, rev) {

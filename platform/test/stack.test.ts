@@ -1,9 +1,12 @@
+import childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { App } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { fetchMacInstaller } from '../lib/mac-installer.js';
 import { PlatformStack } from '../lib/platform-stack.js';
 
 const CONTEXT = { userPoolId: 'ap-northeast-2_TEST', authDomain: 'example-auth' };
@@ -421,4 +424,66 @@ describe('isolated web publisher', () => {
     const grants = ofType('AWS::IAM::Policy').filter(([, policy]) => JSON.stringify(policy.Properties.Roles).includes(role));
     expect(JSON.stringify(grants)).not.toContain(assets);
   });
+});
+
+describe('Mac installer', () => {
+  const commit = 'a'.repeat(40);
+  const bytes = Buffer.from('#!/bin/sh\n# harmless synthetic fixture\r\nexit 0');
+  const digest = createHash('sha256').update(bytes).digest('hex');
+
+  it('defaults to the router 404 and rejects incomplete pins before downloading', () => {
+    expect(JSON.stringify(resources)).not.toContain('MacInstaller');
+    const download = vi.spyOn(childProcess, 'execFileSync');
+    try {
+      for (const [ref, hash] of [['main', digest], [commit, ''], ['', digest], [commit, 'x'.repeat(64)]]) {
+        expect(() => fetchMacInstaller(ref, hash)).toThrow(/macInstallerCommit/);
+      }
+      expect(download).not.toHaveBeenCalled();
+      download.mockReturnValueOnce(bytes);
+      expect(() => fetchMacInstaller(commit, '0'.repeat(64))).toThrow(/mismatch/);
+      download.mockReturnValueOnce(Buffer.alloc(0));
+      expect(() => fetchMacInstaller(commit, createHash('sha256').digest('hex'))).toThrow(/Empty/);
+      download.mockImplementationOnce(() => { throw new Error('404'); });
+      expect(() => fetchMacInstaller(commit, digest)).toThrow(/404/);
+    } finally {
+      download.mockRestore();
+    }
+  });
+
+  it('stages the exact bytes and selects an isolated uncached origin after upload', () => {
+    const exec = childProcess.execFileSync;
+    const download = vi.spyOn(childProcess, 'execFileSync').mockImplementation((file, ...args: any[]) => {
+      if (file === 'curl') return bytes;
+      return exec(file, ...args);
+    });
+    try {
+      const result = synth({ ...CONTEXT, remoteRelay: 'true', macInstallerCommit: commit, macInstallerSha256: digest });
+      expect(download).toHaveBeenCalledWith('curl', expect.arrayContaining([
+        `https://raw.githubusercontent.com/Atom-oh/oh-my-cloud-skills/${commit}/tools/remarp-mac/scripts/install-personal.sh`,
+      ]));
+      const asset = readdirSync(result.app.outdir).map(d => join(result.app.outdir, d, 'install.sh')).find(existsSync);
+      expect(readFileSync(asset!)).toEqual(bytes);
+      const all = result.template.toJSON().Resources;
+      const find = (prefix: string, type: string) =>
+        all[Object.keys(all).find(k => k.startsWith(prefix) && all[k].Type === type)!];
+      const upload = find('MacInstallerUpload', 'Custom::CDKBucketDeployment').Properties;
+      expect(upload.DestinationBucketKeyPrefix).toBe(digest);
+      expect(upload.DestinationBucketName.Ref).toMatch(/^MacInstallers/);
+      expect(upload.SystemMetadata).toEqual({ 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' });
+      const cdn = find('Cdn', 'AWS::CloudFront::Distribution');
+      expect(cdn.DependsOn).toContainEqual(expect.stringMatching(/^MacInstallerUpload/));
+      const config = cdn.Properties.DistributionConfig;
+      const behavior = config.CacheBehaviors.find((b: any) => b.PathPattern === '/mac/install.sh');
+      expect(behavior.CachePolicyId).toBe(config.CacheBehaviors.find((b: any) => b.PathPattern === '/api/*').CachePolicyId);
+      expect(behavior.Compress).toBe(false);
+      const origin = config.Origins.find((o: any) => o.Id === behavior.TargetOriginId);
+      expect(origin.OriginPath).toBe('/' + digest);
+      expect(origin.DomainName['Fn::GetAtt'][0]).toBe(upload.DestinationBucketName.Ref);
+      const guard = new Function(find('MacInstallerRoute', 'AWS::CloudFront::Function').Properties.FunctionCode + '\nreturn handler;')();
+      expect(guard({ request: { uri: '/mac/install.sh' } }).uri).toBe('/install.sh');
+      expect(guard({ request: { uri: '/deck/../mac/install.sh' } }).statusCode).toBe(404);
+    } finally {
+      download.mockRestore();
+    }
+  }, 180_000);
 });

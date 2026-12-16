@@ -5,6 +5,7 @@ const source = readFileSync(new URL('../lib/edge/router.js', import.meta.url), '
 
 const KVS = new Map<string, string>([
   ['common', 's'],
+  ['mac', 'd:untrusted'],
   ['CallOps', 's'],
   ['favicon.png', 's'],
   ['sitemap.xml', 'm'],
@@ -46,6 +47,11 @@ const redirect = async (u: string, qs?: Record<string, unknown>) => {
 const status = async (u: string) => (await run(u)).statusCode;
 
 describe('router', () => {
+  it.each(['/mac', '/mac/', '/mac/install.sh', '/mac/other.sh', '/%6dac/install.sh', '/mac%2finstall.sh'])(
+    'refuses %s even with a stale deck mapping', async (path) => {
+      expect(await status(path)).toBe(404);
+    },
+  );
   it('routes deck paths to the pinned version', async () => {
     expect(await uri('/claude-code-fsi/01-regulation.html')).toBe('/decks/claude-code-fsi/v3-0a1b2c3d/01-regulation.html');
     expect(await uri('/claude-code-fsi/')).toBe('/decks/claude-code-fsi/v3-0a1b2c3d/index.html');

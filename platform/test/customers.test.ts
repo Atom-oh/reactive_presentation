@@ -174,6 +174,7 @@ describe('PUT /api/v1/admin/customers/{customer}', () => {
   it.each([
     ['Bad_Name', 'invalid_slug'],
     ['api', 'reserved'],
+    ['mac', 'reserved'],
   ])('rejects the name %s with 400 %s', async (name, code) => {
     const r = await call('PUT', `/api/v1/admin/customers/${name}`, 'admin', { password: PASSWORD });
     expect(r.statusCode).toBe(400);

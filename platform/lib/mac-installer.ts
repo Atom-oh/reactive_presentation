@@ -1,13 +1,13 @@
 import childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Annotations, AssetHashType } from 'aws-cdk-lib';
+import { Annotations, AssetHashType, Stage } from 'aws-cdk-lib';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
+import { DISABLE_ASSET_STAGING_CONTEXT } from 'aws-cdk-lib/cx-api';
 import type { Construct } from 'constructs';
 
 const route = '/mac/install.sh';
@@ -36,7 +36,7 @@ export function addMacInstaller(scope: Construct, cdn: cloudfront.Distribution, 
     encryption: s3.BucketEncryption.S3_MANAGED,
     enforceSSL: true,
   });
-  const dir = mkdtempSync(join(tmpdir(), 'remarp-mac-'));
+  const dir = mkdtempSync(join(Stage.of(scope)!.outdir, 'remarp-mac-'));
   try {
     writeFileSync(join(dir, 'install.sh'), bytes);
     const upload = new s3deploy.BucketDeployment(scope, 'MacInstallerUpload', {
@@ -50,7 +50,10 @@ export function addMacInstaller(scope: Construct, cdn: cloudfront.Distribution, 
     });
     cdn.node.addDependency(upload);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    // Without staging the assembly references this directory directly.
+    if (!scope.node.tryGetContext(DISABLE_ASSET_STAGING_CONTEXT)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   // CloudFront selects behaviors by normalized path but forwards the raw URI.
@@ -69,6 +72,9 @@ export function addMacInstaller(scope: Construct, cdn: cloudfront.Distribution, 
     viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
     cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
     compress: false,
+    responseHeadersPolicy: new cloudfront.ResponseHeadersPolicy(scope, 'MacInstallerHeaders', {
+      securityHeadersBehavior: { contentTypeOptions: { override: true } },
+    }),
     functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: guard }],
   });
   Annotations.of(cdn).acknowledgeWarning('@aws-cdk/aws-cloudfront-origins:listBucketSecurityRisk',

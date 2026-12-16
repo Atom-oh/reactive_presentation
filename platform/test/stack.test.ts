@@ -450,14 +450,17 @@ describe('Mac installer', () => {
     }
   });
 
-  it('stages the exact bytes and selects an isolated uncached origin after upload', () => {
+  it.each(['', 'true'])('keeps exact bytes on an isolated origin (disable staging: %s)', (disabled) => {
     const exec = childProcess.execFileSync;
     const download = vi.spyOn(childProcess, 'execFileSync').mockImplementation((file, ...args: any[]) => {
       if (file === 'curl') return bytes;
       return exec(file, ...args);
     });
     try {
-      const result = synth({ ...CONTEXT, remoteRelay: 'true', macInstallerCommit: commit, macInstallerSha256: digest });
+      const result = synth({
+        ...CONTEXT, remoteRelay: 'true', macInstallerCommit: commit, macInstallerSha256: digest,
+        'aws:cdk:disable-asset-staging': disabled,
+      });
       expect(download).toHaveBeenCalledWith('curl', expect.arrayContaining([
         `https://raw.githubusercontent.com/Atom-oh/oh-my-cloud-skills/${commit}/tools/remarp-mac/scripts/install-personal.sh`,
       ]));
@@ -476,6 +479,8 @@ describe('Mac installer', () => {
       const behavior = config.CacheBehaviors.find((b: any) => b.PathPattern === '/mac/install.sh');
       expect(behavior.CachePolicyId).toBe(config.CacheBehaviors.find((b: any) => b.PathPattern === '/api/*').CachePolicyId);
       expect(behavior.Compress).toBe(false);
+      const headers = all[behavior.ResponseHeadersPolicyId.Ref].Properties.ResponseHeadersPolicyConfig;
+      expect(headers.SecurityHeadersConfig.ContentTypeOptions.Override).toBe(true);
       const origin = config.Origins.find((o: any) => o.Id === behavior.TargetOriginId);
       expect(origin.OriginPath).toBe('/' + digest);
       expect(origin.DomainName['Fn::GetAtt'][0]).toBe(upload.DestinationBucketName.Ref);

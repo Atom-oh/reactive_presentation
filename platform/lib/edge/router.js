@@ -102,6 +102,8 @@ async function customerRequest(request, customer, hash, rest) {
 async function handler(event) {
   const request = event.request;
   const uri = request.uri;
+  // Only a separate, admin-configured behavior may serve the installer.
+  if (/^\/+mac(?:\/|$)/.test(decodedUri(uri))) return NOT_FOUND;
   if (hasDotDotSegment(uri)) return NOT_FOUND;
 
   const last = uri.slice(uri.lastIndexOf('/') + 1);

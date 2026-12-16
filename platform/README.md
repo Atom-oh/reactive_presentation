@@ -63,6 +63,33 @@ Keep the logs outside the repository (they hold the pool id). Do not create `cdk
 
 The stack outputs `DistributionDomainName`; that `https://<id>.cloudfront.net` host is the temporary domain used below as `<base>`.
 
+## Remarp Mac installer
+
+Only the platform deployment administrator can enable `https://presentation.atomai.click/mac/install.sh`. Before rollout, check that no existing deck, customer or CloudFront key uses the newly reserved slug `mac`. Resolve any collision before deploying. The default router returns 404 for this namespace, including stale deck mappings.
+
+Review `tools/remarp-mac/scripts/install-personal.sh` in Atom-oh/oh-my-cloud-skills at a specific commit. Obtain the SHA-256 of the reviewed bytes independently from the release owner. Record both values for rollback. Insert these arguments immediately after the authDomain argument and before output redirection in **every** production synth, diff and deploy command above. Retain the pool, domain, publisher group and other existing context.
+
+```bash
+-c productionCertificateArn="${CERT_ARN:?}" -c remoteRelay=true \
+-c macInstallerCommit="${REVIEWED_COMMIT:?}" -c macInstallerSha256="${REVIEWED_SHA256:?}"
+```
+
+Synthesis uses curl to fetch the fixed raw GitHub path at the full 40-character commit. Both pins use lowercase hex. A partial pair, failed download, empty file or SHA-256 mismatch stops synthesis before deployment. The verified bytes go to a private S3 bucket under a digest prefix before CloudFront switches origins. The exact HTTPS path serves plain text directly with caching disabled and `Cache-Control: no-store`. A missing object returns 404.
+
+After an authorized deployment, verify the response without executing it. Repeat after each update or rollback. Check for HTTP 200, the headers above and the approved digest.
+
+```bash
+(
+  set -eu
+  file=$(mktemp)
+  trap 'rm -f "$file"' EXIT
+  curl -fsS -D - -o "$file" https://presentation.atomai.click/mac/install.sh
+  printf '%s  %s\n' "${REVIEWED_SHA256:?}" "$file" | shasum -a 256 -c -
+)
+```
+
+Redeploy with the previous reviewed pair to roll back. Omit **both** installer arguments to disable the endpoint and verify HTTP 404 with `curl -sSI https://presentation.atomai.click/mac/install.sh`. Keep the production alias and `remoteRelay=true` in either case. Once verified and enabled, the end-user command is `curl -fsSL https://presentation.atomai.click/mac/install.sh | sh`.
+
 ## Web dashboard rollout
 
 Run the content-review-agent gate (minimum 85) before deployment. Use the existing RemarpPlatform

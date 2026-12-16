@@ -19,6 +19,7 @@ export const RESERVED_SLUGS: ReadonlySet<string> = new Set([
   'blobs',
   'login',
   'admin',
+  'mac',
   ...STATIC_PREFIXES,
 ]);
 

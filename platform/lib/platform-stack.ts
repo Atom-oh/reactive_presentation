@@ -1,3 +1,4 @@
+import { addMacInstaller } from './mac-installer.js';
 import { addRemote } from './remote.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -273,6 +274,8 @@ export class PlatformStack extends Stack {
         { httpStatus: 404, responseHttpStatus: 404, responsePagePath: '/hub/404.html', ttl: Duration.seconds(0) },
       ],
     });
+
+    addMacInstaller(this, distribution, this.optionalContext('macInstallerCommit'), this.optionalContext('macInstallerSha256'));
 
     Annotations.of(distribution).acknowledgeWarning(
       '@aws-cdk/aws-cloudfront-origins:listBucketSecurityRisk',

@@ -97,9 +97,12 @@ describe('publishListings', () => {
   });
 
   it('reports a retryable catalog failure when contention persists', async () => {
-    s3.on(PutObjectCommand).rejects({ name: 'PreconditionFailed' });
-    await expect(publishPublicCatalog()).rejects.toMatchObject({ status: 503, code: 'catalog_pending' });
-    expect(s3.commandCalls(PutObjectCommand)).toHaveLength(4);
+    const catalog = { Key: 'meta/catalog.json' };
+    s3.on(PutObjectCommand, catalog).rejects({ name: 'PreconditionFailed' });
+    await expect(publishListings(edgeMap)).rejects.toMatchObject({ status: 503, code: 'catalog_pending' });
+    expect(s3.commandCalls(PutObjectCommand, catalog)).toHaveLength(4);
+    expect(slugs('meta/customers/acme/catalog.json')).toEqual(['cust-a']);
+    expect(slugs('meta/customers/beta/catalog.json')).toEqual([]);
   });
 
   it('keeps customer decks and names out of the public catalog and sitemap', async () => {

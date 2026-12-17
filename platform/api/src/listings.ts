@@ -75,13 +75,17 @@ export async function publishListings(edgeMap: EdgeMap): Promise<void> {
     'application/xml',
     'public, max-age=300',
   );
-  await publishPublicCatalog(etag, pub);
-  for (const customer of customers) {
-    await putMeta(
-      `meta/customers/${customer}/catalog.json`,
-      JSON.stringify(catalogEntries(decks, customer)),
-      'application/json',
-      'private, no-store',
-    );
+  try {
+    await publishPublicCatalog(etag, pub);
+  } finally {
+    // Public topic contention must not suppress updates to independent customer catalogs.
+    for (const customer of customers) {
+      await putMeta(
+        `meta/customers/${customer}/catalog.json`,
+        JSON.stringify(catalogEntries(decks, customer)),
+        'application/json',
+        'private, no-store',
+      );
+    }
   }
 }

@@ -59,7 +59,7 @@ async function knownCustomer(v: unknown, edgeMap: EdgeMap): Promise<string> {
   return v;
 }
 
-export async function createDeck({ caller, body, deps }: RouteContext): Promise<RouteResult> {
+export async function prepareDeck({ caller, body, deps }: RouteContext): Promise<DeckItem> {
   if (!canPublishAtAll(caller, process.env.PUBLISHER_GROUP)) throw forbidden();
   const b = objectBody(body);
   if (typeof b.slug !== 'string') throw badRequest('slug is required');
@@ -85,6 +85,11 @@ export async function createDeck({ caller, body, deps }: RouteContext): Promise<
     updatedAt: now,
     ...(customer === undefined ? {} : { customer }),
   };
+  return item;
+}
+
+export async function createDeck(ctx: RouteContext): Promise<RouteResult> {
+  const item = await prepareDeck(ctx);
   await putNewDeck(item);
   return { status: 201, body: deckView(item, true) };
 }

@@ -19,7 +19,9 @@ import { badRequest, objectBody, type Deps, type RouteContext, type RouteResult 
 import { STATIC_PREFIXES } from './slug.js';
 import {
   allOf,
+  commitFirst,
   commitHead,
+  type FirstPublication,
   DECK_NOT_DELETED,
   findVersionByRequestId,
   getDeck,
@@ -268,17 +270,19 @@ async function claimVid(slug: string, vid: string, manifestJson: string): Promis
   }
 }
 
-export async function commitVersion({ caller, params, body, deps }: RouteContext, titleOverride?: string): Promise<RouteResult> {
+export async function commitVersion(
+  { caller, params, body, deps }: RouteContext, titleOverride?: string, initial?: FirstPublication,
+): Promise<RouteResult> {
   const b = objectBody(body);
   const baseRev = b.baseRev;
   if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 0) throw badRequest('invalid baseRev');
   if (typeof b.requestId !== 'string' || !UUID_V4.test(b.requestId)) throw badRequest('requestId must be a v4 UUID');
   const requestId = b.requestId.toLowerCase();
   const files = parseFiles(b.files, false);
-  const deck = await loadWritableDeck(params.slug, caller);
+  const deck = initial?.deck ?? await loadWritableDeck(params.slug, caller);
   const slug = deck.slug;
 
-  const prior = await findVersionByRequestId(slug, requestId);
+  const prior = initial ? null : await findVersionByRequestId(slug, requestId);
   if (prior) return repeatCommit(prior, deps);
   // Early check only; the transaction below is the real guard.
   if (baseRev !== deck.headRev) throw staleBase(deck.headRev);
@@ -305,9 +309,14 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
     titleAtCommit: titleOverride ?? deck.title,
     bytes: manifest.reduce((a, e) => a + e.size, 0),
   };
-  if (!(await commitHead(version, titleOverride, change))) {
+  const committed = initial ? await commitFirst(version, initial) : await commitHead(version, titleOverride, change);
+  if (!committed) {
     // A duplicate of this same request may have won.
     const raced = await findVersionByRequestId(slug, requestId);
+    if (initial) {
+      if (!raced || raced.createdBy !== caller.sub) throw new HttpError(409, 'conflict');
+      await loadWritableDeck(slug, caller);
+    }
     if (raced) return repeatCommit(raced, deps);
     const latest = await getDeck(slug);
     if (change && (!latest || latest.deleted)) throw notFound();

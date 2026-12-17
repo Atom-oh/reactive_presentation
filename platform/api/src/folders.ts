@@ -52,34 +52,53 @@ export async function lookupFolder(id: unknown): Promise<Folder> {
   return { id, name: Item.title };
 }
 
-export async function createFolder(ctx: RouteContext): Promise<RouteResult> {
-  requirePublisher(ctx);
-  const raw = objectBody(ctx.body).name;
+export function normalizeFolderName(raw: unknown): string {
   const name = typeof raw === 'string' ? raw.normalize('NFKC').trim().replace(/ +/g, ' ') : '';
   if (!/^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._+-]{0,59}$/u.test(name)) throw new HttpError(400, 'invalid_folder');
+  return name;
+}
+
+function newFolder(name: string): Folder {
   if (['전체', '미분류'].includes(name)) throw new HttpError(409, 'folder_taken');
   const key = name.toLowerCase();
   // Keep literal ASCII names out of the generated Unicode ID namespace.
   if (/^topic-[0-9a-f]{24}$/.test(key)) throw new HttpError(409, 'folder_taken');
   const id = /^[a-z0-9-]+$/.test(key) ? key : 'topic-' + createHash('sha256').update(key).digest('hex').slice(0, 24);
   if (id === 'claude' && name !== 'Claude') throw new HttpError(409, 'folder_taken');
+  return { id, name };
+}
+
+export function folderWrites({ id, name }: Folder) {
+  return [
+    { Put: {
+      TableName: table(), Item: { ownerSub, slug: id, title: name },
+      ConditionExpression: 'attribute_not_exists(slug)',
+    } },
+    { Update: {
+      TableName: table(), Key: { ownerSub: '#limits', slug: 'public-folders' },
+      UpdateExpression: 'ADD #count :one',
+      ConditionExpression: 'attribute_not_exists(#count) OR #count < :limit',
+      ExpressionAttributeNames: { '#count': 'count' },
+      ExpressionAttributeValues: { ':one': 1, ':limit': folderLimit },
+    } },
+  ];
+}
+
+export async function resolvePublicFolder(ctx: RouteContext, name: string) {
+  const key = name.toLowerCase();
+  const matches = (await listFolders()).filter(f => f.id === key || f.name.toLowerCase() === key);
+  if (matches.length > 1) throw new HttpError(409, 'folder_taken');
+  const folder = matches[0] ?? newFolder(key === 'claude' ? 'Claude' : name);
+  if (isCustomerValue(await ctx.deps.edgeMap.get(folder.id))) throw new HttpError(409, 'folder_taken');
+  return { folder, create: matches.length === 0 };
+}
+
+export async function createFolder(ctx: RouteContext): Promise<RouteResult> {
+  requirePublisher(ctx);
+  const { id, name } = newFolder(normalizeFolderName(objectBody(ctx.body).name));
   if (isCustomerValue(await ctx.deps.edgeMap.get(id))) throw new HttpError(409, 'folder_taken');
   try {
-    await dynamo().send(new TransactWriteCommand({
-      TransactItems: [
-        { Put: {
-          TableName: table(), Item: { ownerSub, slug: id, title: name },
-          ConditionExpression: 'attribute_not_exists(slug)',
-        } },
-        { Update: {
-          TableName: table(), Key: { ownerSub: '#limits', slug: 'public-folders' },
-          UpdateExpression: 'ADD #count :one',
-          ConditionExpression: 'attribute_not_exists(#count) OR #count < :limit',
-          ExpressionAttributeNames: { '#count': 'count' },
-          ExpressionAttributeValues: { ':one': 1, ':limit': folderLimit },
-        } },
-      ],
-    }));
+    await dynamo().send(new TransactWriteCommand({ TransactItems: folderWrites({ id, name }) }));
     return { status: 201, body: { id, name } };
   } catch (error) {
     if (!(error instanceof TransactionCanceledException)) throw error;

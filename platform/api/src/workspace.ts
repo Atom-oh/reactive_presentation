@@ -1,18 +1,18 @@
-import { listFolders, lookupFolder } from './folders.js';
-import { createHash } from 'node:crypto';
+import { folderWrites, listFolders, lookupFolder, normalizeFolderName, resolvePublicFolder } from './folders.js';
+import { createHash, randomUUID } from 'node:crypto';
 import { GetCommand, PutCommand, QueryCommand, type QueryCommandOutput } from '@aws-sdk/lib-dynamodb';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { canPublishAtAll } from './auth.js';
 import { dynamo, s3 } from './aws-clients.js';
 import { isCustomerValue } from './customer.js';
 import { canEdit, forbidden, loadVisibleDeck, notFound } from './deck-access.js';
-import { createDeck } from './decks.js';
+import { createDeck, prepareDeck } from './decks.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
 import { readManifest } from './manifest.js';
 import { badRequest, objectBody, type RouteContext, type RouteResult } from './route.js';
 import { validateSlug } from './slug.js';
-import { getDeck, getVersion, listUndeletedDecks } from './store.js';
+import { getDeck, getVersion, listUndeletedDecks, type FirstPublication } from './store.js';
 import { commitVersion } from './versions.js';
 
 type Draft = {
@@ -23,6 +23,8 @@ type Draft = {
   notes: string;
   updatedAt: string;
   revision: number;
+  publicPath?: string;
+  pathRequestId?: string;
 };
 
 const table = () => requiredEnv('TABLE_DRAFTS');
@@ -64,19 +66,50 @@ export async function workspace({ caller }: RouteContext): Promise<RouteResult> 
 }
 
 export async function getDraft(ctx: RouteContext): Promise<RouteResult> {
-  return { status: 200, body: await readDraft(ctx) };
+  const { pathRequestId: _request, ...draft } = await readDraft(ctx);
+  return { status: 200, body: draft };
 }
 
-export async function saveDraft(ctx: RouteContext): Promise<RouteResult> {
-  const { title, text, notes, revision } = objectBody(ctx.body);
+function pathFolder(slug: string, raw: string) {
+  if (raw.length > 256) throw badRequest();
+  const parts = raw.split('/');
+  if (parts.length !== 2 || !parts[0].trim() || parts[1].replaceAll('_', '-') !== slug) {
+    throw new HttpError(400, 'invalid_public_path');
+  }
+  return normalizeFolderName(parts[0]);
+}
+
+async function resolvePath(ctx: RouteContext, slug: string, raw: string) {
+  if (!canPublishAtAll(ctx.caller, process.env.PUBLISHER_GROUP)) throw forbidden();
+  const name = pathFolder(slug, raw);
+  if (await getDeck(slug)) throw new HttpError(409, 'slug_taken');
+  if (isCustomerValue(await ctx.deps.edgeMap.get(slug))) throw new HttpError(409, 'reserved');
+  return resolvePublicFolder(ctx, name);
+}
+
+export async function savePathDraft(ctx: RouteContext): Promise<RouteResult> {
+  const { publicPath, revision } = objectBody(ctx.body);
+  if (typeof publicPath !== 'string') throw badRequest();
+  const { slug } = key(ctx);
+  // A later route collision must not prevent saving edits to a private draft.
+  if (revision === 0) await resolvePath(ctx, slug, publicPath);
+  else pathFolder(slug, publicPath);
+  return saveDraft(ctx, publicPath);
+}
+
+export async function saveDraft(ctx: RouteContext, publicPath?: string): Promise<RouteResult> {
+  const body = objectBody(ctx.body);
+  if (body.publicPath !== publicPath) throw new HttpError(400, 'invalid_public_path');
+  const { title, text, notes, revision } = body;
   if (typeof title !== 'string' || !title.trim() || title.length > 160 ||
       typeof text !== 'string' || typeof notes !== 'string' ||
       typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) throw badRequest();
   if (Buffer.byteLength(text) + Buffer.byteLength(notes) > 350_000) throw new HttpError(413, 'too_large');
   const item: Draft = {
+    ...(publicPath && { publicPath, pathRequestId: randomUUID() }),
     ...key(ctx), title: title.trim(), text, notes, revision: revision + 1, updatedAt: new Date().toISOString(),
   };
-  if (!revision) {
+  if (!revision && !publicPath) {
     const existing = await getDeck(item.slug);
     if (existing && (existing.deleted || !canEdit(existing, ctx.caller) || existing.entry !== 'index.html')) {
       throw new HttpError(409, 'wrong_target');
@@ -86,7 +119,9 @@ export async function saveDraft(ctx: RouteContext): Promise<RouteResult> {
   try {
     await dynamo().send(new PutCommand({
       TableName: table(), Item: item,
-      ConditionExpression: revision ? 'revision = :prior' : 'attribute_not_exists(slug)',
+      ConditionExpression: revision
+        ? 'revision = :prior AND ' + (publicPath ? 'attribute_exists(publicPath)' : 'attribute_not_exists(publicPath)')
+        : 'attribute_not_exists(slug)',
       ExpressionAttributeValues: revision ? { ':prior': revision } : undefined,
     }));
   } catch (error) {
@@ -95,7 +130,8 @@ export async function saveDraft(ctx: RouteContext): Promise<RouteResult> {
     }
     throw error;
   }
-  return { status: 200, body: item };
+  const { pathRequestId: _request, ...draft } = item;
+  return { status: 200, body: draft };
 }
 
 const escapeText = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -166,9 +202,61 @@ function target(ctx: RouteContext) {
   return { customer: customer ?? undefined, baseRev, requestId, folderId, folderRevision };
 }
 
+export async function previewPath(ctx: RouteContext): Promise<RouteResult> {
+  if (!canPublishAtAll(ctx.caller, process.env.PUBLISHER_GROUP)) throw forbidden();
+  const draft = await readDraft(ctx);
+  if (draft.revision !== objectBody(ctx.body).revision) throw conflict();
+  if (!draft.publicPath) {
+    // The transaction may have finished in another tab or before a lost response.
+    if (!draft.pathRequestId) throw conflict();
+    const first = await getVersion(draft.slug, 1);
+    if (first?.requestId !== draft.pathRequestId || first.createdBy !== ctx.caller.sub) throw conflict();
+    const deck = await loadVisibleDeck(draft.slug, ctx.caller);
+    if (!canEdit(deck, ctx.caller) || deck.customer || deck.takenDown) throw conflict();
+    return { status: 200, body: { slug: draft.slug, alreadyPublished: true } };
+  }
+  renderSlides(draft);
+  const plan = await resolvePath(ctx, draft.slug, draft.publicPath);
+  return { status: 200, body: { ...plan, slug: draft.slug, publicPath: draft.publicPath, requestId: draft.pathRequestId } };
+}
+
+async function commitSlides(ctx: RouteContext, draft: Draft, html: string, destination: object, initial?: FirstPublication) {
+  const sha256 = createHash('sha256').update(html).digest('hex');
+  await s3().send(new PutObjectCommand({ Bucket: requiredEnv('BUCKET'), Key: `blobs/${sha256}`, Body: html }));
+  const files = [{ path: 'index.html', sha256 }];
+  return commitVersion({ ...ctx, body: { ...destination, files } }, draft.title, initial);
+}
+
+export async function publishPath(ctx: RouteContext): Promise<RouteResult> {
+  const destination = target(ctx);
+  const body = objectBody(ctx.body);
+  if (destination.customer || destination.baseRev !== 0 || destination.folderId !== undefined ||
+      destination.folderRevision !== undefined) throw badRequest();
+  const draft = await readDraft(ctx);
+  if (draft.revision !== body.revision || draft.pathRequestId !== destination.requestId) throw conflict();
+  const html = renderSlides(draft);
+  if (!draft.publicPath) {
+    // A response may have been lost after the transaction cleared the pending path.
+    const version = await getVersion(draft.slug, 1);
+    if (version?.requestId !== destination.requestId || version.createdBy !== ctx.caller.sub) throw conflict();
+    return commitSlides(ctx, draft, html, destination);
+  }
+  const { folder, create } = await resolvePath(ctx, draft.slug, draft.publicPath);
+  if (body.publicPath !== draft.publicPath || body.expectedId !== folder.id || body.create !== create) {
+    throw new HttpError(409, 'folder_changed');
+  }
+  const deck = await prepareDeck({ ...ctx, body: { slug: draft.slug, title: draft.title } });
+  return commitSlides(ctx, draft, html, destination, {
+    deck: { ...deck, folderId: folder.id, folderName: folder.name },
+    revision: draft.revision,
+    folderWrites: create ? folderWrites(folder) : [],
+  });
+}
+
 export async function publishDraft(ctx: RouteContext): Promise<RouteResult> {
   const destination = target(ctx);
   const draft = await readDraft(ctx);
+  if (draft.publicPath || objectBody(ctx.body).publicPath !== undefined) throw new HttpError(409, 'wrong_target');
   if (draft.revision !== objectBody(ctx.body).revision) throw conflict();
   const html = renderSlides(draft);
   const { slug, title } = draft;
@@ -184,9 +272,7 @@ export async function publishDraft(ctx: RouteContext): Promise<RouteResult> {
     if (!canEdit(deck, ctx.caller) || deck.deleted || deck.takenDown) throw forbidden();
     if (deck.customer !== destination.customer || deck.entry !== 'index.html') throw new HttpError(409, 'wrong_target');
   }
-  const sha256 = createHash('sha256').update(html).digest('hex');
-  await s3().send(new PutObjectCommand({ Bucket: requiredEnv('BUCKET'), Key: `blobs/${sha256}`, Body: html }));
-  return commitVersion({ ...ctx, body: { ...destination, files: [{ path: 'index.html', sha256 }] } }, title);
+  return commitSlides(ctx, draft, html, destination);
 }
 
 export async function restoreVersion(ctx: RouteContext): Promise<RouteResult> {

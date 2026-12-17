@@ -153,7 +153,9 @@ function edit(draft = {}) {
   revision = draft.revision || 0;
   dirty = !revision && !!draft.text;
   for (const field of ['slug', 'title', 'text', 'notes']) $(field).value = draft[field] || '';
+  if (draft.publicPath) $('slug').value = draft.publicPath;
   $('slug').readOnly = !!revision;
+  pathHint();
   $('saved').textContent = revision ? '서버에 저장됨' : '저장 전';
   show('editor');
   $('title').focus();
@@ -163,10 +165,42 @@ function draftFields() {
   return { title: $('title').value.trim(), text: $('text').value, notes: $('notes').value, slug: $('slug').value, revision };
 }
 
+function pathHint() {
+  const value = $('slug').value;
+  const parts = value.split('/');
+  const hint = $('pathHint');
+  if (parts.length === 1) {
+    hint.textContent = workspace.canPublish ? '새 공개 자료는 폴더/덱으로 입력할 수 있습니다. 고객용은 덱 이름만 입력하세요.' : '';
+    return;
+  }
+  const slug = parts[1].replaceAll('_', '-');
+  hint.textContent = parts.length === 2 && parts[0].trim() && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug)
+    ? '공개 주소 /' + slug + '/ (새 폴더는 최종 게시 확인 후 생성됩니다.)'
+    : '공개 경로는 claude-code/ch2_bedrock처럼 폴더/덱 한 단계로 입력하세요.';
+}
+
+$('slug').addEventListener('input', pathHint);
+
+function publicationFields() {
+  const draft = draftFields();
+  const parts = draft.slug.split('/');
+  if (parts.length > 1) {
+    if (!workspace.canPublish || parts.length !== 2 || !parts[0].trim()) {
+      throw new Error('새 공개 자료는 폴더/덱 한 단계로 입력하세요.');
+    }
+    draft.publicPath = draft.slug;
+    draft.slug = parts[1].replaceAll('_', '-');
+  }
+  if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(draft.slug)) {
+    throw new Error('덱 이름은 소문자나 숫자로 시작하는 2~63자입니다. 하이픈을 사용할 수 있습니다.');
+  }
+  return draft;
+}
+
 async function save() {
   if (!$('draft').reportValidity()) return false;
-  const draft = draftFields();
-  const result = await api('drafts/' + draft.slug, 'PUT', draft);
+  const draft = publicationFields();
+  const result = await api('drafts/' + draft.slug + (draft.publicPath ? '/path' : ''), 'PUT', draft);
   revision = result.revision;
   dirty = false;
   $('slug').readOnly = true;
@@ -347,8 +381,40 @@ function confirmPublish(slug, customer, existing, rev) {
     request.folderRevision = existing?.folderRevision ?? 0;
   }
   $('accept').textContent = rev ? '확인 후 복원' : existing ? '확인 후 갱신' : '확인 후 게시';
+  bindPublish(slug, path, request);
+}
+
+async function confirmPublicPath({ slug, publicPath }) {
+  const plan = await api('drafts/' + slug + '/path-preview', 'POST', { revision });
+  if (plan.slug !== slug || plan.publicPath !== publicPath || !plan.folder?.id ||
+      !plan.folder.name || !plan.requestId || typeof plan.create !== 'boolean') {
+    throw new Error('공개 경로를 확인하지 못했습니다. 초안을 다시 열어 주세요.');
+  }
+  publishing = { slug, publicPath };
+  show('destination');
+  $('operation').textContent = '새 자료 게시';
+  $('draftSummary').textContent = $('title').value + ' / ' + publicPath;
+  $('browser').hidden = true;
+  $('confirmation').hidden = false;
+  $('scope').textContent = '전체 공개 / ' + plan.folder.name + (plan.create ? ' (새 폴더 생성)' : ' (기존 폴더 사용)');
+  $('path').textContent = deckPath(slug);
+  const renamed = publicPath.split('/')[1] !== slug;
+  $('warning').textContent = (renamed ? '주소에서 밑줄(_)을 하이픈(-)으로 바꿉니다. ' : '') +
+    '누구나 열람할 수 있습니다. 폴더 이름은 덱 주소에 포함되지 않습니다.';
+  $('accept').textContent = plan.create ? '폴더 만들고 게시' : '확인 후 게시';
+  bindPublish(slug, 'drafts/' + slug + '/publish-path', {
+    publicPath, expectedId: plan.folder.id, create: plan.create,
+    customer: null, revision, baseRev: 0, requestId: plan.requestId,
+  });
+}
+
+function bindPublish(slug, path, request) {
   $('accept').onclick = () => run(async () => {
     const result = await api(path, 'POST', request);
+    if (publishing.publicPath) {
+      $('slug').value = slug;
+      pathHint();
+    }
     endPublish();
     try {
       await refreshList();
@@ -385,7 +451,7 @@ $('publishTopic').onchange = () => {
 $('filter').oninput = renderFolders;
 $('publicFolder').onclick = () => openFolder(null);
 $('back').onclick = () => openFolder(undefined);
-on('change', renderBrowser);
+on('change', () => publishing.publicPath ? endPublish() : renderBrowser());
 on('cancel', endPublish);
 on('reload', reloadBrowser);
 on('settings', () => {
@@ -441,7 +507,9 @@ on('publish', async () => {
   if ((dirty || !revision) && !await save()) return;
   await refreshList();
   if (!workspace.canPublish) throw new Error('게시 권한이 없습니다.');
-  beginPublish($('slug').value);
+  const draft = publicationFields();
+  if (draft.publicPath) return confirmPublicPath(draft);
+  beginPublish(draft.slug);
 });
 on('preview', async () => {
   const { title, text } = draftFields();

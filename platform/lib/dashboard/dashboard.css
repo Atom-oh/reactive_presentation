@@ -43,6 +43,7 @@ dialog::backdrop { background:#080910cc; }
 dialog h2 { margin:0 0 12px; }
 #viewer { width:min(1180px,96%); }
 iframe { width:100%; height:70svh; border:0; }
+#scope,#path { overflow-wrap:anywhere; }
 #path { color:#c8c3ff; margin:16px 0; }
 @media(max-width:600px) {
   form { grid-template-columns:1fr; }

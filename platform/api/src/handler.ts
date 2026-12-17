@@ -2,7 +2,7 @@ import { createFolder, getFolders, moveDeck } from './folders.js';
 import type { LambdaFunctionURLEvent, LambdaFunctionURLResult } from 'aws-lambda';
 import { createSession, deleteSession } from './remote.js';
 import { requireCaller } from './auth.js';
-import { getDraft, preview, publishDraft, restoreVersion, saveDraft, workspace } from './workspace.js';
+import { getDraft, preview, previewPath, publishDraft, publishPath, restoreVersion, saveDraft, savePathDraft, workspace } from './workspace.js';
 import { putLogo, deleteCustomer, getCustomerCatalog, getCustomers, putCustomer } from './customers.js';
 import {
   createDeck,
@@ -41,6 +41,9 @@ export const routes: Route[] = [
   { method: 'GET', path: '/api/v1/workspace', run: workspace },
   { method: 'GET', path: '/api/v1/drafts/{slug}', run: getDraft },
   { method: 'PUT', path: '/api/v1/drafts/{slug}', run: saveDraft },
+  { method: 'PUT', path: '/api/v1/drafts/{slug}/path', run: savePathDraft },
+  { method: 'POST', path: '/api/v1/drafts/{slug}/path-preview', run: previewPath },
+  { method: 'POST', path: '/api/v1/drafts/{slug}/publish-path', run: publishPath },
   { method: 'POST', path: '/api/v1/preview', run: preview },
   { method: 'POST', path: '/api/v1/drafts/{slug}/publish', run: publishDraft },
   { method: 'POST', path: '/api/v1/decks/{slug}/restore', run: restoreVersion },

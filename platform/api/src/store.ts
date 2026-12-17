@@ -4,6 +4,7 @@ import {
   QueryCommand,
   ScanCommand,
   TransactWriteCommand,
+  type TransactWriteCommandInput,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { dynamo } from './aws-clients.js';
@@ -251,6 +252,47 @@ export async function findVersionByRequestId(slug: string, requestId: string): P
 
 // Condition failures, or two transactions on the same items colliding, mean another writer got there first.
 const LOST_RACE = new Set(['ConditionalCheckFailed', 'TransactionConflict']);
+
+export type FirstPublication = {
+  deck: DeckItem;
+  revision: number;
+  folderWrites: NonNullable<TransactWriteCommandInput['TransactItems']>;
+};
+
+// The private draft, optional new folder, deck and first version change together.
+// No intermediate empty deck can be mistaken for a retry or an update target.
+export async function commitFirst(version: VersionItem, initial: FirstPublication): Promise<boolean> {
+  const { deck, revision, folderWrites } = initial;
+  try {
+    await dynamo().send(new TransactWriteCommand({
+      TransactItems: [
+        { Put: {
+          TableName: versionsTable(), Item: version, ConditionExpression: 'attribute_not_exists(#rev)',
+          ExpressionAttributeNames: { '#rev': 'rev' },
+        } },
+        { Put: {
+          TableName: decksTable(), Item: { ...deck, headRev: 1, headVid: version.vid, updatedAt: version.createdAt },
+          ConditionExpression: 'attribute_not_exists(slug)',
+        } },
+        { Update: {
+          TableName: requiredEnv('TABLE_DRAFTS'), Key: { ownerSub: deck.ownerSub, slug: deck.slug },
+          ConditionExpression: 'revision = :revision AND pathRequestId = :request AND attribute_exists(publicPath)',
+          ExpressionAttributeValues: { ':revision': revision, ':request': version.requestId },
+          UpdateExpression: 'REMOVE publicPath',
+        } },
+        ...folderWrites,
+      ],
+    }));
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.name === 'TransactionCanceledException' && 'CancellationReasons' in error) {
+      const reasons = Array.isArray(error.CancellationReasons) ? error.CancellationReasons : [];
+      if (reasons[4]?.Code === 'ConditionalCheckFailed') throw new HttpError(409, 'folder_limit');
+      if (reasons.some(r => LOST_RACE.has(r.Code))) return false;
+    }
+    throw error;
+  }
+}
 
 /**
  * Records `version` and moves the deck head to it in one transaction, only if the head is still

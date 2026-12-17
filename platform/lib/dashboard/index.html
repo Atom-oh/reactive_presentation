@@ -43,7 +43,8 @@
         <div class="row"><h1>비공개 초안</h1><button id="preview">미리보기</button><button id="save" class="primary">저장</button></div>
         <form id="draft">
           <label>제목<input required maxlength="160" id="title" placeholder="발표 제목"></label>
-          <label>게시 경로<input required pattern="[a-z0-9][a-z0-9\-]{1,62}" id="slug" placeholder="my-deck"></label>
+          <label>게시 경로<input required maxlength="256" id="slug" placeholder="my-deck 또는 claude-code/ch2_bedrock" aria-describedby="pathHint"></label>
+          <small class="wide" id="pathHint" aria-live="polite"></small>
           <label class="wide">슬라이드 / 첫 줄은 제목, 새 장은 --- 한 줄로 구분합니다
             <textarea id="text" rows="12" placeholder="첫 장 제목&#10;발표 내용&#10;---&#10;다음 장 제목"></textarea></label>
           <label class="wide">발표자 노트 / 본인에게만 표시됩니다<textarea id="notes" rows="3"></textarea></label>

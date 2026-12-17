@@ -84,7 +84,7 @@ function installFakes() {
     const id = draftId(input.Item);
     const previous = drafts.get(id);
     if (previous?.revision !== input.ExpressionAttributeValues?.[':prior'] ||
-        previous?.publicPath !== input.ExpressionAttributeValues?.[':path']) {
+        (previous && Boolean(previous.publicPath) !== Boolean(input.Item.publicPath))) {
       throw Object.assign(new Error('conflict'), { name: 'ConditionalCheckFailedException' });
     }
     drafts.set(id, input.Item);
@@ -1328,6 +1328,22 @@ describe('new public folder/deck paths', () => {
     expect(decks.size).toBe(0);
     expect((await publish((await preview()).json)).statusCode).toBe(201);
     expect(decks.get('ch2-bedrock')?.folderName).toBe('Claude-Code');
+  });
+
+  it('keeps a colliding draft editable and rejects stale plans without exposing the replay marker', async () => {
+    await save();
+    const plan = (await preview()).json;
+    seedDeck({ slug: 'ch2-bedrock', headRev: 2, headVid: 'original' });
+    const edited = await handle(req('PUT', path + '/path', 'owner', {
+      ...draft, revision: 1, publicPath: 'other/ch2-bedrock', text: 'New private text',
+    }));
+    expect(edited.statusCode).toBe(200);
+    const result = JSON.parse((await handle(req('GET', path, 'owner', undefined))).body!);
+    expect(result).toMatchObject({ revision: 2, text: 'New private text' });
+    expect(result).not.toHaveProperty('pathRequestId');
+    expect((await publish(plan)).statusCode).toBe(409);
+    expect((await call(path + '/path-preview', 'owner', { revision: 2 })).json.code).toBe('slug_taken');
+    expect(await folders()).toEqual([]);
   });
 
   it('commits no folder if another writer claims the deck before the transaction', async () => {

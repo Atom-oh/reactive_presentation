@@ -84,8 +84,7 @@ export function folderWrites({ id, name }: Folder) {
   ];
 }
 
-export async function resolvePublicFolder(ctx: RouteContext, input: string) {
-  const name = normalizeFolderName(input);
+export async function resolvePublicFolder(ctx: RouteContext, name: string) {
   const key = name.toLowerCase();
   const matches = (await listFolders()).filter(f => f.id === key || f.name.toLowerCase() === key);
   if (matches.length > 1) throw new HttpError(409, 'folder_taken');

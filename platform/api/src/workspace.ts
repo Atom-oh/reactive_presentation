@@ -1,4 +1,4 @@
-import { folderWrites, listFolders, lookupFolder, resolvePublicFolder } from './folders.js';
+import { folderWrites, listFolders, lookupFolder, normalizeFolderName, resolvePublicFolder } from './folders.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { GetCommand, PutCommand, QueryCommand, type QueryCommandOutput } from '@aws-sdk/lib-dynamodb';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
@@ -66,25 +66,34 @@ export async function workspace({ caller }: RouteContext): Promise<RouteResult> 
 }
 
 export async function getDraft(ctx: RouteContext): Promise<RouteResult> {
-  return { status: 200, body: await readDraft(ctx) };
+  const { pathRequestId: _request, ...draft } = await readDraft(ctx);
+  return { status: 200, body: draft };
 }
 
-async function resolvePath(ctx: RouteContext, slug: string, raw: unknown) {
-  if (!canPublishAtAll(ctx.caller, process.env.PUBLISHER_GROUP)) throw forbidden();
-  if (typeof raw !== 'string' || raw.length > 256) throw badRequest();
+function pathFolder(slug: string, raw: string) {
+  if (raw.length > 256) throw badRequest();
   const parts = raw.split('/');
   if (parts.length !== 2 || !parts[0].trim() || parts[1].replaceAll('_', '-') !== slug) {
     throw new HttpError(400, 'invalid_public_path');
   }
+  return normalizeFolderName(parts[0]);
+}
+
+async function resolvePath(ctx: RouteContext, slug: string, raw: string) {
+  if (!canPublishAtAll(ctx.caller, process.env.PUBLISHER_GROUP)) throw forbidden();
+  const name = pathFolder(slug, raw);
   if (await getDeck(slug)) throw new HttpError(409, 'slug_taken');
   if (isCustomerValue(await ctx.deps.edgeMap.get(slug))) throw new HttpError(409, 'reserved');
-  return resolvePublicFolder(ctx, parts[0]);
+  return resolvePublicFolder(ctx, name);
 }
 
 export async function savePathDraft(ctx: RouteContext): Promise<RouteResult> {
-  const { publicPath } = objectBody(ctx.body);
+  const { publicPath, revision } = objectBody(ctx.body);
   if (typeof publicPath !== 'string') throw badRequest();
-  await resolvePath(ctx, key(ctx).slug, publicPath);
+  const { slug } = key(ctx);
+  // A later route collision must not prevent saving edits to a private draft.
+  if (revision === 0) await resolvePath(ctx, slug, publicPath);
+  else pathFolder(slug, publicPath);
   return saveDraft(ctx, publicPath);
 }
 
@@ -111,9 +120,9 @@ export async function saveDraft(ctx: RouteContext, publicPath?: string): Promise
     await dynamo().send(new PutCommand({
       TableName: table(), Item: item,
       ConditionExpression: revision
-        ? 'revision = :prior AND ' + (publicPath ? 'publicPath = :path' : 'attribute_not_exists(publicPath)')
+        ? 'revision = :prior AND ' + (publicPath ? 'attribute_exists(publicPath)' : 'attribute_not_exists(publicPath)')
         : 'attribute_not_exists(slug)',
-      ExpressionAttributeValues: revision ? { ':prior': revision, ...(publicPath && { ':path': publicPath }) } : undefined,
+      ExpressionAttributeValues: revision ? { ':prior': revision } : undefined,
     }));
   } catch (error) {
     if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
@@ -121,7 +130,8 @@ export async function saveDraft(ctx: RouteContext, publicPath?: string): Promise
     }
     throw error;
   }
-  return { status: 200, body: item };
+  const { pathRequestId: _request, ...draft } = item;
+  return { status: 200, body: draft };
 }
 
 const escapeText = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');

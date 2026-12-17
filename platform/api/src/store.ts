@@ -278,6 +278,7 @@ export async function commitFirst(version: VersionItem, initial: FirstPublicatio
           TableName: requiredEnv('TABLE_DRAFTS'), Key: { ownerSub: deck.ownerSub, slug: deck.slug },
           ConditionExpression: 'revision = :revision AND pathRequestId = :request AND attribute_exists(publicPath)',
           ExpressionAttributeValues: { ':revision': revision, ':request': version.requestId },
+          // Keep pathRequestId until the next edit to recognize a lost-response retry.
           UpdateExpression: 'REMOVE publicPath',
         } },
         ...folderWrites,

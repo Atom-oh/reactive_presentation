@@ -1283,6 +1283,7 @@ describe('new public folder/deck paths', () => {
     expect(decks.size).toBe(0);
     expect(objects.size).toBe(0);
     expect((await publish(plan)).statusCode).toBe(201);
+    expect((await preview()).json).toEqual({ slug: 'ch2-bedrock', alreadyPublished: true });
     expect((await publish(plan)).statusCode).toBe(200);
     expect(await folders()).toHaveLength(2);
     expect(versions).toHaveLength(1);

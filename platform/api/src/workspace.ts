@@ -203,8 +203,18 @@ function target(ctx: RouteContext) {
 }
 
 export async function previewPath(ctx: RouteContext): Promise<RouteResult> {
+  if (!canPublishAtAll(ctx.caller, process.env.PUBLISHER_GROUP)) throw forbidden();
   const draft = await readDraft(ctx);
-  if (draft.revision !== objectBody(ctx.body).revision || !draft.publicPath) throw conflict();
+  if (draft.revision !== objectBody(ctx.body).revision) throw conflict();
+  if (!draft.publicPath) {
+    // The transaction may have finished in another tab or before a lost response.
+    if (!draft.pathRequestId) throw conflict();
+    const first = await getVersion(draft.slug, 1);
+    if (first?.requestId !== draft.pathRequestId || first.createdBy !== ctx.caller.sub) throw conflict();
+    const deck = await loadVisibleDeck(draft.slug, ctx.caller);
+    if (!canEdit(deck, ctx.caller) || deck.customer || deck.takenDown) throw conflict();
+    return { status: 200, body: { slug: draft.slug, alreadyPublished: true } };
+  }
   renderSlides(draft);
   const plan = await resolvePath(ctx, draft.slug, draft.publicPath);
   return { status: 200, body: { ...plan, slug: draft.slug, publicPath: draft.publicPath, requestId: draft.pathRequestId } };

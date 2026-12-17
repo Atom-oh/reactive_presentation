@@ -389,8 +389,21 @@ function confirmPublish(slug, customer, existing, rev) {
   bindPublish(slug, path, request);
 }
 
+function usePublishedSlug(slug) {
+  savedPathSlug = undefined;
+  $('slug').value = slug;
+  $('slug').readOnly = true;
+  pathHint();
+}
+
 async function confirmPublicPath({ slug, publicPath }) {
   const plan = await api('drafts/' + slug + '/path-preview', 'POST', { revision });
+  if (plan.slug === slug && plan.alreadyPublished === true) {
+    usePublishedSlug(slug);
+    await historyView(slug);
+    message('이미 게시된 자료입니다. 버전 기록을 확인하세요.');
+    return;
+  }
   if (plan.slug !== slug || plan.publicPath !== publicPath || !plan.folder?.id ||
       !plan.folder.name || !plan.requestId || typeof plan.create !== 'boolean') {
     throw new Error('공개 경로를 확인하지 못했습니다. 초안을 다시 열어 주세요.');
@@ -416,12 +429,7 @@ async function confirmPublicPath({ slug, publicPath }) {
 function bindPublish(slug, path, request) {
   $('accept').onclick = () => run(async () => {
     const result = await api(path, 'POST', request);
-    if (publishing.publicPath) {
-      savedPathSlug = undefined;
-      $('slug').value = slug;
-      $('slug').readOnly = true;
-      pathHint();
-    }
+    if (publishing.publicPath) usePublishedSlug(slug);
     endPublish();
     try {
       await refreshList();

@@ -1,9 +1,9 @@
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { DynamoDBDocumentClient, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EdgeMap } from '../api/src/edge-map.js';
-import { publishListings } from '../api/src/listings.js';
+import { publishListings, publishPublicCatalog } from '../api/src/listings.js';
 import type { DeckItem } from '../api/src/store.js';
 import { conditionHolds } from './fake-condition.js';
 
@@ -79,6 +79,30 @@ describe('publishListings', () => {
       'meta/customers/acme/catalog.json',
       'meta/customers/beta/catalog.json',
     ]);
+  });
+
+  it.each([
+    { name: 'PreconditionFailed' }, { $metadata: { httpStatusCode: 412 } }, { $metadata: { httpStatusCode: 409 } },
+  ])('rescans after a concurrent catalog write (%j)', async failure => {
+    s3.on(HeadObjectCommand).resolvesOnce({ ETag: 'old' }).resolves({ ETag: 'latest' });
+    s3.on(PutObjectCommand).callsFakeOnce(async () => {
+      decks[0].folderId = 'claude';
+      decks[0].folderName = 'Claude';
+      throw Object.assign(new Error('stale'), failure);
+    }).resolves({});
+    await publishPublicCatalog();
+    const writes = s3.commandCalls(PutObjectCommand).map(c => c.args[0].input);
+    expect(writes.map(w => w.IfMatch)).toEqual(['old', 'latest']);
+    expect(JSON.parse(String(writes[1].Body))).toEqual([expect.objectContaining({ folderId: 'claude' })]);
+  });
+
+  it('reports a retryable catalog failure when contention persists', async () => {
+    const catalog = { Key: 'meta/catalog.json' };
+    s3.on(PutObjectCommand, catalog).rejects({ name: 'PreconditionFailed' });
+    await expect(publishListings(edgeMap)).rejects.toMatchObject({ status: 503, code: 'catalog_pending' });
+    expect(s3.commandCalls(PutObjectCommand, catalog)).toHaveLength(4);
+    expect(slugs('meta/customers/acme/catalog.json')).toEqual(['cust-a']);
+    expect(slugs('meta/customers/beta/catalog.json')).toEqual([]);
   });
 
   it('keeps customer decks and names out of the public catalog and sitemap', async () => {

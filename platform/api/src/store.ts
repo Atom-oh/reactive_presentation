@@ -26,6 +26,9 @@ export type DeckItem = {
   lang?: string;
   /** Set for a customer deck: served under `/<customer>/<slug>/`, never listed publicly. */
   customer?: string;
+  folderId?: string;
+  folderName?: string;
+  folderRevision?: number;
   headRev: number;
   headVid?: string;
   createdAt: string;
@@ -45,6 +48,12 @@ export type VersionItem = {
   fileCount: number;
   bytes: number;
   titleAtCommit?: string;
+};
+
+export type FolderChange = {
+  folder: { id: string; name: string } | null;
+  revision: number;
+  guard: DeckCondition;
 };
 
 export type DeckPatch = Partial<Omit<DeckItem, 'slug'>>;
@@ -247,12 +256,28 @@ const LOST_RACE = new Set(['ConditionalCheckFailed', 'TransactionConflict']);
  * Records `version` and moves the deck head to it in one transaction, only if the head is still
  * `version.rev - 1` and the deck is live. Returns false when that guard fails.
  */
-export async function commitHead(version: VersionItem, titleOverride?: string): Promise<boolean> {
+export async function commitHead(version: VersionItem, titleOverride?: string, change?: FolderChange): Promise<boolean> {
   const guard = allOf(
     { expression: '#cHeadRev = :cBaseRev', names: { '#cHeadRev': 'headRev' }, values: { ':cBaseRev': version.rev - 1 } },
     DECK_NOT_DELETED,
     DECK_NOT_TAKEN_DOWN,
+    ...(change ? [change.guard] : []),
   );
+  let folderUpdate = '';
+  if (change) {
+    folderUpdate = ', #folderRevision = :nextRevision';
+    guard.names['#folderRevision'] = 'folderRevision';
+    guard.names['#folderId'] = 'folderId';
+    guard.names['#folderName'] = 'folderName';
+    guard.values[':nextRevision'] = change.revision;
+    if (change.folder) {
+      folderUpdate += ', #folderId = :folderId, #folderName = :folderName';
+      guard.values[':folderId'] = change.folder.id;
+      guard.values[':folderName'] = change.folder.name;
+    } else {
+      folderUpdate += ' REMOVE #folderId, #folderName';
+    }
+  }
   try {
     await dynamo().send(
       new TransactWriteCommand({
@@ -270,7 +295,7 @@ export async function commitHead(version: VersionItem, titleOverride?: string): 
               TableName: decksTable(),
               Key: { slug: version.slug },
               UpdateExpression: 'SET #headRev = :rev, #headVid = :vid, #updatedAt = :now' +
-                (titleOverride ? ', #title = :title' : ''),
+                (titleOverride ? ', #title = :title' : '') + folderUpdate,
               ConditionExpression: `attribute_exists(#slug) AND ${guard.expression}`,
               ExpressionAttributeNames: {
                 '#slug': 'slug',

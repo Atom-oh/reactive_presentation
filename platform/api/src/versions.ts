@@ -1,10 +1,11 @@
+import { folderChange } from './folders.js';
 import { createHash } from 'node:crypto';
 import { CopyObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { canPublishAtAll, type Caller } from './auth.js';
-import { s3 } from './aws-clients.js';
+import { httpStatus, s3 } from './aws-clients.js';
 import { contentTypeFor } from './content-type.js';
-import { canEdit, forbidden, loadVisibleDeck } from './deck-access.js';
+import { canEdit, forbidden, loadVisibleDeck, notFound } from './deck-access.js';
 import { reconcileRoute } from './deck-route.js';
 import { isDeckRelativePath } from './decks.js';
 import { requiredEnv } from './env.js';
@@ -111,11 +112,6 @@ async function loadWritableDeck(slug: string, caller: Caller): Promise<DeckItem>
   if (!canEdit(deck, caller) || !canPublishAtAll(caller, process.env.PUBLISHER_GROUP)) throw forbidden();
   if (deck.takenDown) throw new HttpError(403, 'taken_down');
   return deck;
-}
-
-function httpStatus(e: Error): unknown {
-  const meta: unknown = '$metadata' in e ? e.$metadata : undefined;
-  return typeof meta === 'object' && meta !== null && 'httpStatusCode' in meta ? meta.httpStatusCode : undefined;
 }
 
 const isNotFound = (e: unknown) =>
@@ -286,6 +282,7 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
   if (prior) return repeatCommit(prior, deps);
   // Early check only; the transaction below is the real guard.
   if (baseRev !== deck.headRev) throw staleBase(deck.headRev);
+  const change = await folderChange(deck, b);
 
   const manifest = (await storedEntries(files)).sort((x, y) => byCodeUnit(x.path, y.path));
 
@@ -308,11 +305,17 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
     titleAtCommit: titleOverride ?? deck.title,
     bytes: manifest.reduce((a, e) => a + e.size, 0),
   };
-  if (!(await commitHead(version, titleOverride))) {
+  if (!(await commitHead(version, titleOverride, change))) {
     // A duplicate of this same request may have won.
     const raced = await findVersionByRequestId(slug, requestId);
     if (raced) return repeatCommit(raced, deps);
-    throw staleBase((await getDeck(slug))?.headRev ?? 0);
+    const latest = await getDeck(slug);
+    if (change && (!latest || latest.deleted)) throw notFound();
+    if (change && latest?.takenDown) throw new HttpError(403, 'taken_down');
+    if (change && latest?.headRev === baseRev) {
+      throw new HttpError(409, latest.folderRevision === deck.folderRevision ? 'conflict' : 'folder_changed');
+    }
+    throw staleBase(latest?.headRev ?? 0);
   }
   await finishCommit(slug, vid, manifest, deps);
   return { status: 201, body: { rev, vid } };

@@ -3,6 +3,11 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { S3Client } from '@aws-sdk/client-s3';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 
+export function httpStatus(e: Error): unknown {
+  const meta: unknown = '$metadata' in e ? e.$metadata : undefined;
+  return typeof meta === 'object' && meta !== null && 'httpStatusCode' in meta ? meta.httpStatusCode : undefined;
+}
+
 // Created on first use so the region comes from the environment at call time.
 let ddb: DynamoDBDocumentClient | undefined;
 let s3Client: S3Client | undefined;

@@ -118,11 +118,22 @@ function installFakes() {
     decks.set(cur.slug, next);
     return { Attributes: structuredClone(next) };
   });
+  let folderCount = 0;
   ddb.on(TransactWriteCommand).callsFake(async (input) => {
+    const [{ Put: put }, { Update: update }] = input.TransactItems;
+    if (put.TableName === 'Drafts') {
+      const id = draftId(put.Item);
+      const full = folderCount >= update.ExpressionAttributeValues[':limit'];
+      if (drafts.has(id) || full) {
+        throw canceled([drafts.has(id) ? 'ConditionalCheckFailed' : 'None', full ? 'ConditionalCheckFailed' : 'None']);
+      }
+      drafts.set(id, put.Item);
+      folderCount++;
+      return {};
+    }
     const race = beforeTransact;
     beforeTransact = undefined;
     await race?.();
-    const [{ Put: put }, { Update: update }] = input.TransactItems;
     const putOk = !versions.some((v) => v.slug === put.Item.slug && v.rev === put.Item.rev);
     const cur = decks.get(update.Key.slug);
     const updateOk = cur !== undefined && conditionHolds(cur, update);
@@ -136,7 +147,7 @@ function installFakes() {
   s3.on(HeadObjectCommand).callsFake(async (input) => {
     const o = objects.get(input.Key);
     if (!o) throw Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } });
-    return { ContentLength: o.size };
+    return { ContentLength: o.size, ETag: sha(o.body) };
   });
   s3.on(CopyObjectCommand).callsFake(async (input) => {
     const src = decodeURIComponent(String(input.CopySource).slice(BUCKET.length + 1));
@@ -1112,5 +1123,105 @@ describe('private web drafts through the authenticated handler', () => {
     expect((await put('admin', poster)).statusCode).toBe(204);
     expect((await put('admin', null)).statusCode).toBe(204);
     expect(puts('meta/customers/acme/logo.json')[0].args[0].input.CacheControl).toBe('private, no-store');
+  });
+});
+
+describe('public topic folders', () => {
+  const create = (name = 'Claude', actor = 'owner') => call('/api/v1/folders', actor, { name });
+  const target = { folderId: 'claude', folderRevision: 0 };
+  const move = (body: object, actor = 'owner') =>
+    handle(req('PUT', '/api/v1/decks/deck-a/folder', actor, { baseRev: 1, ...body }));
+
+  it('normalizes unique names, keeps folder records out of drafts, and separates customer paths', async () => {
+    expect((await create(' Claude ')).json).toEqual({ id: 'claude', name: 'Claude' });
+    expect((await create()).statusCode).toBe(200);
+    expect((await create('CLAUDE')).statusCode).toBe(409);
+    expect((await create('A/B')).statusCode).toBe(400);
+    expect((await create('topic-' + 'a'.repeat(24))).statusCode).toBe(409);
+    const korean = await create('교육');
+    expect(korean.json.id).toMatch(/^topic-[a-f0-9]{24}$/);
+    expect((await create('교육'.normalize('NFD'))).json).toEqual(korean.json);
+    vi.mocked(edgeMap.get).mockResolvedValue('c:hash');
+    expect((await create('Acme')).statusCode).toBe(409);
+    const workspace = await handle(req('GET', '/api/v1/workspace', 'owner', undefined));
+    expect(JSON.parse(workspace.body!).drafts).toEqual([]);
+    expect(JSON.parse(workspace.body!).folders).toHaveLength(2);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+    vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+    expect((await create('Restricted')).statusCode).toBe(403);
+    expect((await handle(req('GET', '/api/v1/folders', 'owner', undefined))).statusCode).toBe(403);
+  });
+
+  it('bounds folder growth and accepts retries at capacity', async () => {
+    expect((await create('claude')).statusCode).toBe(409);
+    for (let i = 0; i < 256; i++) expect((await create('topic-' + i)).statusCode).toBe(201);
+    expect((await create('extra')).json.code).toBe('folder_limit');
+    expect((await create('topic-0')).statusCode).toBe(200);
+  });
+
+  it('moves only editable live public decks without creating a version or changing their route', async () => {
+    await create();
+    const live = { slug: 'deck-a', headRev: 1, headVid: 'v1' };
+    for (const props of [{ customer: 'acme' }, { takenDown: true }, { headVid: undefined }]) {
+      seedDeck({ ...live, ...props });
+      expect((await move(target)).statusCode).toBe(403);
+    }
+    const original = seedDeck(live);
+    expect((await move(target, 'stranger')).statusCode).toBe(403);
+    expect((await move(target, 'admin')).statusCode).toBe(403);
+    vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+    expect((await move(target)).statusCode).toBe(403);
+    vi.stubEnv('PUBLISHER_GROUP', '');
+    expect((await move({ ...target, baseRev: 0 })).statusCode).toBe(409);
+    expect((await move({ ...target, folderId: 'unknown' })).statusCode).toBe(400);
+    expect((await move(target, 'editor')).statusCode).toBe(200);
+    expect((await move(target, 'editor')).statusCode).toBe(200);
+    expect(decks.get(live.slug)).toEqual({ ...original, folderId: 'claude', folderName: 'Claude', folderRevision: 1 });
+    expect(JSON.parse(objects.get('meta/catalog.json')!.body)[0]).toMatchObject({ folderId: 'claude', folderName: 'Claude' });
+    expect((await move({ folderId: null, folderRevision: 0 })).statusCode).toBe(409);
+    expect((await move({ folderId: null, folderRevision: 1 })).statusCode).toBe(200);
+    expect(decks.get(live.slug)).toEqual({ ...original, folderRevision: 2 });
+    expect(objects.get('meta/catalog.json')!.body).not.toContain('claude');
+    expect(versions).toHaveLength(0);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+  });
+
+  it('classifies atomically, replays request IDs and preserves the topic on legacy updates', async () => {
+    await create();
+    seedDeck({ slug: 'deck-a' });
+    const body = { ...target, files: deckFiles(), baseRev: 0, requestId: RID_A };
+    expect((await commit(body)).statusCode).toBe(201);
+    expect((await commit(body)).json.rev).toBe(1);
+    expect((await commit({ files: deckFiles(), baseRev: 1, requestId: RID_B })).statusCode).toBe(201);
+    expect(decks.get('deck-a')).toMatchObject({ headRev: 2, folderId: 'claude', folderRevision: 1 });
+  });
+
+  it('rejects a stale classification in the head transaction and forbids customer assignments', async () => {
+    await create();
+    const body = { ...target, files: deckFiles(), baseRev: 0, requestId: RID_A };
+    seedDeck({ slug: 'deck-a', customer: 'acme' });
+    expect((await commit(body)).statusCode).toBe(400);
+    const deck = seedDeck({ slug: 'deck-a' });
+    beforeTransact = async () => { deck.editors = []; };
+    expect((await commit(body)).json.code).toBe('conflict');
+    beforeTransact = async () => { deck.takenDown = true; };
+    expect((await commit(body)).json.code).toBe('taken_down');
+    deck.takenDown = false;
+    beforeTransact = async () => { deck.deleted = true; };
+    expect((await commit(body)).json.code).toBe('not_found');
+    deck.deleted = false;
+    beforeTransact = async () => { deck.folderRevision = 2; };
+    expect((await commit(body)).json.code).toBe('folder_changed');
+    expect(versions).toHaveLength(0);
+  });
+
+  it('keeps a web draft private until an explicit public publish selects the topic', async () => {
+    await create();
+    const path = '/api/v1/drafts/web-deck';
+    await handle(req('PUT', path, 'owner', { title: 'Web', text: 'Demo', notes: '', revision: 0 }));
+    expect(objects.size).toBe(0);
+    const body = { ...target, customer: null, baseRev: 0, revision: 1, requestId: RID_A };
+    expect((await call(path + '/publish', 'owner', body)).statusCode).toBe(201);
+    expect(decks.get('web-deck')).toMatchObject({ headRev: 1, folderId: 'claude', folderRevision: 1 });
   });
 });

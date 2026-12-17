@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { HttpError } from './http-error.js';
 import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { httpStatus, s3 } from './aws-clients.js';
 import { catalogEntries } from './catalog.js';
@@ -46,10 +48,13 @@ export async function publishPublicCatalog(etag?: string, entries?: ReturnType<t
       }));
       return;
     } catch (error) {
-      if (attempt >= 3 || !(error instanceof Error)) throw error;
+      if (!(error instanceof Error)) throw error;
       const status = httpStatus(error);
       if (status !== 409 && status !== 412 &&
           !['PreconditionFailed', 'ConditionalRequestConflict'].includes(error.name)) throw error;
+      // A success response would leave clients unaware that the public catalog still needs repair.
+      if (attempt >= 3) throw new HttpError(503, 'catalog_pending');
+      await delay(20 * (attempt + 1) + Math.random() * 20);
       entries = undefined;
     }
   }

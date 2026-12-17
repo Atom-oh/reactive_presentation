@@ -96,6 +96,12 @@ describe('publishListings', () => {
     expect(JSON.parse(String(writes[1].Body))).toEqual([expect.objectContaining({ folderId: 'claude' })]);
   });
 
+  it('reports a retryable catalog failure when contention persists', async () => {
+    s3.on(PutObjectCommand).rejects({ name: 'PreconditionFailed' });
+    await expect(publishPublicCatalog()).rejects.toMatchObject({ status: 503, code: 'catalog_pending' });
+    expect(s3.commandCalls(PutObjectCommand)).toHaveLength(4);
+  });
+
   it('keeps customer decks and names out of the public catalog and sitemap', async () => {
     await publishListings(edgeMap);
     expect(slugs('meta/catalog.json')).toEqual(['pub-a']);

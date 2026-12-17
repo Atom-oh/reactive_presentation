@@ -1204,6 +1204,12 @@ describe('public topic folders', () => {
     const deck = seedDeck({ slug: 'deck-a' });
     beforeTransact = async () => { deck.editors = []; };
     expect((await commit(body)).json.code).toBe('conflict');
+    beforeTransact = async () => { deck.takenDown = true; };
+    expect((await commit(body)).json.code).toBe('taken_down');
+    deck.takenDown = false;
+    beforeTransact = async () => { deck.deleted = true; };
+    expect((await commit(body)).json.code).toBe('not_found');
+    deck.deleted = false;
     beforeTransact = async () => { deck.folderRevision = 2; };
     expect((await commit(body)).json.code).toBe('folder_changed');
     expect(versions).toHaveLength(0);

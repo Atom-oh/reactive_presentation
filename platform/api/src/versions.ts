@@ -5,7 +5,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { canPublishAtAll, type Caller } from './auth.js';
 import { httpStatus, s3 } from './aws-clients.js';
 import { contentTypeFor } from './content-type.js';
-import { canEdit, forbidden, loadVisibleDeck } from './deck-access.js';
+import { canEdit, forbidden, loadVisibleDeck, notFound } from './deck-access.js';
 import { reconcileRoute } from './deck-route.js';
 import { isDeckRelativePath } from './decks.js';
 import { requiredEnv } from './env.js';
@@ -310,6 +310,8 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
     const raced = await findVersionByRequestId(slug, requestId);
     if (raced) return repeatCommit(raced, deps);
     const latest = await getDeck(slug);
+    if (change && (!latest || latest.deleted)) throw notFound();
+    if (change && latest?.takenDown) throw new HttpError(403, 'taken_down');
     if (change && latest?.headRev === baseRev) {
       throw new HttpError(409, latest.folderRevision === deck.folderRevision ? 'conflict' : 'folder_changed');
     }

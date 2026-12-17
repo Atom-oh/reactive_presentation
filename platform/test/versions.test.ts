@@ -82,6 +82,9 @@ function installFakes() {
       return {};
     }
     const id = draftId(input.Item);
+    if (input.Item.ownerSub === '#public-folders' && drafts.has(id)) {
+      throw Object.assign(new Error('conflict'), { name: 'ConditionalCheckFailedException' });
+    }
     if (drafts.get(id)?.revision !== input.ExpressionAttributeValues?.[':prior']) {
       throw Object.assign(new Error('conflict'), { name: 'ConditionalCheckFailedException' });
     }
@@ -136,7 +139,7 @@ function installFakes() {
   s3.on(HeadObjectCommand).callsFake(async (input) => {
     const o = objects.get(input.Key);
     if (!o) throw Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } });
-    return { ContentLength: o.size };
+    return { ContentLength: o.size, ETag: sha(o.body) };
   });
   s3.on(CopyObjectCommand).callsFake(async (input) => {
     const src = decodeURIComponent(String(input.CopySource).slice(BUCKET.length + 1));
@@ -1112,5 +1115,89 @@ describe('private web drafts through the authenticated handler', () => {
     expect((await put('admin', poster)).statusCode).toBe(204);
     expect((await put('admin', null)).statusCode).toBe(204);
     expect(puts('meta/customers/acme/logo.json')[0].args[0].input.CacheControl).toBe('private, no-store');
+  });
+});
+
+describe('public topic folders', () => {
+  const create = (name = 'Claude', actor = 'owner') => call('/api/v1/folders', actor, { name });
+  const target = { folderId: 'claude', folderRevision: 0 };
+  const move = (body: object, actor = 'owner') =>
+    handle(req('PUT', '/api/v1/decks/deck-a/folder', actor, { baseRev: 1, ...body }));
+
+  it('normalizes unique names, keeps folder records out of drafts, and separates customer paths', async () => {
+    expect((await create(' Claude ')).json).toEqual({ id: 'claude', name: 'Claude' });
+    expect((await create()).statusCode).toBe(200);
+    expect((await create('CLAUDE')).statusCode).toBe(409);
+    expect((await create('A/B')).statusCode).toBe(400);
+    const korean = await create('교육');
+    expect(korean.json.id).toMatch(/^topic-[a-f0-9]{24}$/);
+    expect((await create('교육'.normalize('NFD'))).json).toEqual(korean.json);
+    vi.mocked(edgeMap.get).mockResolvedValue('c:hash');
+    expect((await create('Acme')).statusCode).toBe(409);
+    const workspace = await handle(req('GET', '/api/v1/workspace', 'owner', undefined));
+    expect(JSON.parse(workspace.body!).drafts).toEqual([]);
+    expect(JSON.parse(workspace.body!).folders).toHaveLength(2);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+    vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+    expect((await create('Restricted')).statusCode).toBe(403);
+    expect((await handle(req('GET', '/api/v1/folders', 'owner', undefined))).statusCode).toBe(403);
+  });
+
+  it('moves only editable live public decks without creating a version or changing their route', async () => {
+    await create();
+    const live = { slug: 'deck-a', headRev: 1, headVid: 'v1' };
+    for (const props of [{ customer: 'acme' }, { takenDown: true }, { headVid: undefined }]) {
+      seedDeck({ ...live, ...props });
+      expect((await move(target)).statusCode).toBe(403);
+    }
+    const original = seedDeck(live);
+    expect((await move(target, 'stranger')).statusCode).toBe(403);
+    expect((await move(target, 'admin')).statusCode).toBe(403);
+    vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+    expect((await move(target)).statusCode).toBe(403);
+    vi.stubEnv('PUBLISHER_GROUP', '');
+    expect((await move({ ...target, baseRev: 0 })).statusCode).toBe(409);
+    expect((await move({ ...target, folderId: 'unknown' })).statusCode).toBe(400);
+    expect((await move(target, 'editor')).statusCode).toBe(200);
+    expect((await move(target, 'editor')).statusCode).toBe(200);
+    expect(decks.get(live.slug)).toEqual({ ...original, folderId: 'claude', folderName: 'Claude', folderRevision: 1 });
+    expect(JSON.parse(objects.get('meta/catalog.json')!.body)[0]).toMatchObject({ folderId: 'claude', folderName: 'Claude' });
+    expect((await move({ folderId: null, folderRevision: 0 })).statusCode).toBe(409);
+    expect((await move({ folderId: null, folderRevision: 1 })).statusCode).toBe(200);
+    expect(decks.get(live.slug)).toEqual({ ...original, folderRevision: 2 });
+    expect(objects.get('meta/catalog.json')!.body).not.toContain('claude');
+    expect(versions).toHaveLength(0);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+  });
+
+  it('classifies atomically, replays request IDs and preserves the topic on legacy updates', async () => {
+    await create();
+    seedDeck({ slug: 'deck-a' });
+    const body = { ...target, files: deckFiles(), baseRev: 0, requestId: RID_A };
+    expect((await commit(body)).statusCode).toBe(201);
+    expect((await commit(body)).json.rev).toBe(1);
+    expect((await commit({ files: deckFiles(), baseRev: 1, requestId: RID_B })).statusCode).toBe(201);
+    expect(decks.get('deck-a')).toMatchObject({ headRev: 2, folderId: 'claude', folderRevision: 1 });
+  });
+
+  it('rejects a stale classification in the head transaction and forbids customer assignments', async () => {
+    await create();
+    const body = { ...target, files: deckFiles(), baseRev: 0, requestId: RID_A };
+    seedDeck({ slug: 'deck-a', customer: 'acme' });
+    expect((await commit(body)).statusCode).toBe(400);
+    const deck = seedDeck({ slug: 'deck-a' });
+    beforeTransact = async () => { deck.folderRevision = 2; };
+    expect((await commit(body)).statusCode).toBe(409);
+    expect(versions).toHaveLength(0);
+  });
+
+  it('keeps a web draft private until an explicit public publish selects the topic', async () => {
+    await create();
+    const path = '/api/v1/drafts/web-deck';
+    await handle(req('PUT', path, 'owner', { title: 'Web', text: 'Demo', notes: '', revision: 0 }));
+    expect(objects.size).toBe(0);
+    const body = { ...target, customer: null, baseRev: 0, revision: 1, requestId: RID_A };
+    expect((await call(path + '/publish', 'owner', body)).statusCode).toBe(201);
+    expect(decks.get('web-deck')).toMatchObject({ headRev: 1, folderId: 'claude', folderRevision: 1 });
   });
 });

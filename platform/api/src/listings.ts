@@ -1,4 +1,4 @@
-import { PutObjectCommand } from '@aws-sdk/client-s3';
+import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { s3 } from './aws-clients.js';
 import { catalogEntries } from './catalog.js';
 import { listCustomers } from './customer.js';
@@ -21,11 +21,44 @@ async function putMeta(key: string, body: string, contentType: string, cacheCont
   );
 }
 
+// Read the ETag before scanning so a slower publish cannot overwrite a newer classification.
+async function catalogETag(): Promise<string | undefined> {
+  try {
+    const head = await s3().send(new HeadObjectCommand({ Bucket: requiredEnv('BUCKET'), Key: 'meta/catalog.json' }));
+    return head?.ETag;
+  } catch (error) {
+    if (error instanceof Error && error.name === 'NotFound') return;
+    throw error;
+  }
+}
+
+export async function publishPublicCatalog(etag?: string, entries?: ReturnType<typeof catalogEntries>): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    if (!entries) {
+      etag = await catalogETag();
+      entries = catalogEntries(await listDecks(), undefined);
+    }
+    try {
+      await s3().send(new PutObjectCommand({
+        Bucket: requiredEnv('BUCKET'), Key: 'meta/catalog.json', Body: JSON.stringify(entries),
+        ContentType: 'application/json', CacheControl: 'public, max-age=60',
+        ...(etag ? { IfMatch: etag } : { IfNoneMatch: '*' }),
+      }));
+      return;
+    } catch (error) {
+      if (attempt >= 3 || !(error instanceof Error) ||
+          !['PreconditionFailed', 'ConditionalRequestConflict'].includes(error.name)) throw error;
+      entries = undefined;
+    }
+  }
+}
+
 /**
  * Rewrites every listing from the live decks: the public sitemap and catalog (public decks only) and
  * one catalog per customer in the KVS, so a customer whose last deck went away gets `[]`.
  */
 export async function publishListings(edgeMap: EdgeMap): Promise<void> {
+  const etag = await catalogETag();
   const decks = await listDecks();
   const customers = await listCustomers(edgeMap);
   const pub = catalogEntries(decks, undefined);
@@ -35,7 +68,7 @@ export async function publishListings(edgeMap: EdgeMap): Promise<void> {
     'application/xml',
     'public, max-age=300',
   );
-  await putMeta('meta/catalog.json', JSON.stringify(pub), 'application/json', 'public, max-age=60');
+  await publishPublicCatalog(etag, pub);
   for (const customer of customers) {
     await putMeta(
       `meta/customers/${customer}/catalog.json`,

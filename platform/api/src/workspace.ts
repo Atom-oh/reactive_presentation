@@ -1,3 +1,4 @@
+import { listFolders, lookupFolder } from './folders.js';
 import { createHash } from 'node:crypto';
 import { GetCommand, PutCommand, QueryCommand, type QueryCommandOutput } from '@aws-sdk/lib-dynamodb';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
@@ -56,9 +57,10 @@ export async function workspace({ caller }: RouteContext): Promise<RouteResult> 
     .filter(d => caller.isAdmin || (canEdit(d, caller) && (!d.customer || canPublish)))
     .map(d => ({
       slug: d.slug, title: d.title, headRev: d.headRev, customer: d.customer, takenDown: d.takenDown,
+      folderId: d.folderId, folderRevision: d.folderRevision,
       editable: canEdit(d, caller), owned: d.ownerSub === caller.sub,
     }));
-  return { status: 200, body: { drafts, decks, canPublish } };
+  return { status: 200, body: { drafts, decks, canPublish, folders: canPublish ? await listFolders() : [] } };
 }
 
 export async function getDraft(ctx: RouteContext): Promise<RouteResult> {
@@ -154,13 +156,14 @@ export async function preview(ctx: RouteContext): Promise<RouteResult> {
 
 function target(ctx: RouteContext) {
   if (!canPublishAtAll(ctx.caller, process.env.PUBLISHER_GROUP)) throw forbidden();
-  const { customer, baseRev, requestId } = objectBody(ctx.body);
+  const { customer, baseRev, requestId, folderId, folderRevision } = objectBody(ctx.body);
   if (customer !== null && (typeof customer !== 'string' || !validateSlug(customer).ok)) throw badRequest();
   if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 0 ||
       typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) {
     throw badRequest();
   }
-  return { customer: customer ?? undefined, baseRev, requestId };
+  if (customer && (folderId !== undefined || folderRevision !== undefined)) throw badRequest();
+  return { customer: customer ?? undefined, baseRev, requestId, folderId, folderRevision };
 }
 
 export async function publishDraft(ctx: RouteContext): Promise<RouteResult> {
@@ -172,6 +175,10 @@ export async function publishDraft(ctx: RouteContext): Promise<RouteResult> {
   const deck = await getDeck(slug);
   if (!deck) {
     if (destination.baseRev !== 0) throw conflict();
+    if (destination.folderId !== undefined || destination.folderRevision !== undefined) {
+      if (destination.folderRevision !== 0 || destination.folderId === undefined) throw badRequest();
+      if (destination.folderId !== null) await lookupFolder(destination.folderId);
+    }
     await createDeck({ ...ctx, body: { slug, title, customer: destination.customer } });
   } else {
     if (!canEdit(deck, ctx.caller) || deck.deleted || deck.takenDown) throw forbidden();

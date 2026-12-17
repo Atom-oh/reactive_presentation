@@ -1,3 +1,4 @@
+import { createFolder, getFolders, moveDeck } from './folders.js';
 import type { LambdaFunctionURLEvent, LambdaFunctionURLResult } from 'aws-lambda';
 import { createSession, deleteSession } from './remote.js';
 import { requireCaller } from './auth.js';
@@ -34,6 +35,9 @@ export type FunctionUrlResponse = { statusCode: number; headers: Record<string, 
 export const routes: Route[] = [
   { method: 'POST', path: '/api/v1/remote/sessions', run: createSession },
   { method: 'DELETE', path: '/api/v1/remote/sessions/{sid}', run: deleteSession },
+  { method: 'GET', path: '/api/v1/folders', run: getFolders },
+  { method: 'POST', path: '/api/v1/folders', run: createFolder },
+  { method: 'PUT', path: '/api/v1/decks/{slug}/folder', run: moveDeck },
   { method: 'GET', path: '/api/v1/workspace', run: workspace },
   { method: 'GET', path: '/api/v1/drafts/{slug}', run: getDraft },
   { method: 'PUT', path: '/api/v1/drafts/{slug}', run: saveDraft },

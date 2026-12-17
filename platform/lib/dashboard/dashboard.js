@@ -62,6 +62,54 @@ function card(parent, label, title, detail, action) {
 const deckPath = (slug, customer) => baseUrl + '/' + (customer ? customer + '/' : '') + slug + '/';
 const audience = customer => customer ? '고객 / ' + customer : '전체 공개';
 
+function topicOptions(select, value, filter = false) {
+  select.replaceChildren();
+  if (filter) select.add(new Option('모든 게시 대상', '*'));
+  select.add(new Option('공개 / 미분류', ''));
+  for (const { name, id } of workspace.folders) select.add(new Option('공개 / ' + name, id));
+  select.value = value;
+}
+
+async function newTopic() {
+  const name = prompt('공개 폴더 이름 (최대 60자)\n폴더는 즉시 생성되며 자료를 게시하면 이름이 공개됩니다.');
+  if (name === null) return;
+  const topic = await api('folders', 'POST', { name });
+  if (!workspace.folders.some(item => item.id === topic.id)) workspace.folders.push(topic);
+  topicOptions($('topicFilter'), $('topicFilter').value, true);
+  renderDecks();
+  if (publishing) {
+    publishing.topic = topic.id;
+    renderBrowser();
+  } else {
+    message(topic.name + ' 폴더가 준비되었습니다. 게시한 자료를 열어 분류를 변경하세요.');
+  }
+}
+
+on('newTopic', newTopic);
+on('createTopic', newTopic);
+$('topicFilter').onchange = renderDecks;
+
+function renderDecks() {
+  const filter = $('topicTools').hidden ? '*' : $('topicFilter').value;
+  $('topicLink').hidden = !filter || filter === '*' || !workspace.decks.some(
+    d => d.folderId === filter && !d.customer && d.headRev && !d.takenDown
+  );
+  $('topicLink').href = baseUrl + '/?folder=' + encodeURIComponent(filter);
+  $('decks').replaceChildren();
+  $('managed').replaceChildren();
+  for (const deck of workspace.decks) {
+    if (filter !== '*' && (deck.customer || !deck.headRev || deck.takenDown || (deck.folderId ?? '') !== filter)) continue;
+    const role = deck.owned ? '소유자' : deck.editable ? '편집자' : '관리자';
+    const topic = workspace.folders?.find(item => item.id === deck.folderId);
+    const scope = topic && !deck.customer ? '공개 / ' + topic.name : audience(deck.customer);
+    const state = deck.takenDown ? '게시 중단' : deck.headRev ? scope : '게시 대기';
+    card(deck.editable ? 'decks' : 'managed', role + ' / ' + state, deck.title,
+      '/' + deck.slug + ' / 버전 ' + deck.headRev, () => historyView(deck.slug));
+  }
+  if (!$('decks').childElementCount) $('decks').textContent = '표시할 발표자료가 없습니다.';
+  $('other').hidden = !$('managed').childElementCount;
+}
+
 async function refreshList() {
   const next = await api('workspace');
   customers = next.canPublish || me.isAdmin ? (await api('customers')).customers : [];
@@ -72,15 +120,14 @@ async function refreshList() {
     card('drafts', '비공개 / ' + new Date(draft.updatedAt).toLocaleDateString('ko-KR'), draft.title,
       '/' + draft.slug, async () => edit(await api('drafts/' + draft.slug)));
   }
-  for (const deck of workspace.decks) {
-    const role = deck.owned ? '소유자' : deck.editable ? '편집자' : '관리자';
-    const state = deck.takenDown ? '게시 중단' : deck.headRev ? audience(deck.customer) : '게시 대기';
-    card(deck.editable ? 'decks' : 'managed', role + ' / ' + state, deck.title,
-      '/' + deck.slug + ' / 버전 ' + deck.headRev, () => historyView(deck.slug));
+  $('topicTools').hidden = !workspace.canPublish || !workspace.folders;
+  if (!$('topicTools').hidden) {
+    const filter = $('topicFilter');
+    topicOptions(filter, filter.selectedIndex < 0 ? '*' : filter.value, true);
+    if (filter.selectedIndex < 0) filter.value = '*';
   }
+  renderDecks();
   if (!$('drafts').childElementCount) $('drafts').textContent = '저장한 초안이 없습니다.';
-  if (!$('decks').childElementCount) $('decks').textContent = '게시한 자료가 없습니다.';
-  $('other').hidden = !$('managed').childElementCount;
   $('accounts').hidden = !me.isAdmin;
   $('publish').hidden = !workspace.canPublish;
   if (me.isAdmin) {
@@ -139,6 +186,31 @@ async function historyView(slug) {
   link.target = '_blank';
   link.textContent = (deck.customer ? '고객용 ' : '전체 공개 ') + link.pathname + ' ↗';
   if (!deck.takenDown && deck.headRev) $('deckActions').append(link);
+  if (workspace.folders && workspace.canPublish && info?.editable && deck.headRev && !deck.customer && !deck.takenDown) {
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', '공개 폴더');
+    topicOptions(select, deck.folderId ?? '');
+    if (select.selectedIndex < 0) select.add(new Option('공개 / ' + deck.folderName, deck.folderId, true, true));
+    const move = document.createElement('button');
+    move.textContent = '분류 변경';
+    move.disabled = true;
+    select.onchange = () => { move.disabled = select.value === (deck.folderId ?? ''); };
+    move.onclick = () => run(async () => {
+      if (!confirm(deck.title + ' → ' + select.selectedOptions[0].text + ' 변경할까요?')) {
+        select.value = deck.folderId ?? '';
+        move.disabled = true;
+        return;
+      }
+      await api('decks/' + slug + '/folder', 'PUT', {
+        folderId: select.value || null, folderRevision: deck.folderRevision ?? 0, baseRev: deck.headRev,
+      });
+      move.disabled = true;
+      await refreshList();
+      await historyView(slug);
+      message('공개 폴더를 변경했습니다.');
+    });
+    $('deckActions').append(select, move);
+  }
   if (me.isAdmin) {
     const toggle = document.createElement('button');
     toggle.textContent = deck.takenDown ? '게시 재개' : '게시 중단';
@@ -172,7 +244,7 @@ let publishing;
 
 function beginPublish(slug, rev, source) {
   const deck = source || workspace.decks.find(item => item.slug === slug);
-  publishing = { slug, rev, source, folder: deck ? deck.customer ?? null : undefined };
+  publishing = { slug, rev, source, topic: deck?.folderId ?? '', folder: deck ? deck.customer ?? null : undefined };
   $('filter').value = '';
   renderBrowser();
 }
@@ -220,8 +292,12 @@ function renderBrowser() {
     return;
   }
 
+  $('topicChoice').hidden = folder !== null || !workspace.folders || !!rev;
+  if (existing?.customer) $('topicChoice').hidden = true;
+  if (!$('topicChoice').hidden) topicOptions($('publishTopic'), publishing.topic);
   let blocked = '';
   if (!workspace.canPublish || (existing && !info?.editable)) blocked = '게시 권한이 없습니다.';
+  else if (!$('topicChoice').hidden && $('publishTopic').selectedIndex < 0) blocked = '폴더 목록을 새로고침하세요.';
   else if (info?.takenDown || existing?.takenDown) blocked = '게시 중단된 자료입니다.';
   else if (rev && info.headRev !== existing.headRev) blocked = '버전이 변경되었습니다. 버전 기록을 다시 열어 주세요.';
   else if (publishing.refreshFailed) blocked = '목록을 다시 불러오세요.';
@@ -242,6 +318,7 @@ function renderBrowser() {
   if (publishing.refreshFailed) return;
   for (const deck of workspace.decks) {
     if ((deck.customer ?? null) !== folder) continue;
+    if (!$('topicChoice').hidden && (deck.folderId ?? '') !== publishing.topic) continue;
     const live = deck.headRev && !deck.takenDown;
     const row = document.createElement(live ? 'a' : 'p');
     if (live) {
@@ -259,12 +336,16 @@ function renderBrowser() {
 function confirmPublish(slug, customer, existing, rev) {
   $('browser').hidden = true;
   $('confirmation').hidden = false;
-  $('scope').textContent = audience(customer);
+  $('scope').textContent = $('topicChoice').hidden ? audience(customer) : $('publishTopic').selectedOptions[0].text;
   $('path').textContent = deckPath(slug, customer);
   $('warning').textContent = (customer ? '고객 비밀번호로 열람합니다.' : '누구나 열람할 수 있습니다.') +
     (existing ? ' 기존 자료 “' + existing.title + '” 전체를 새 버전으로 교체합니다.' : '');
   const path = rev ? 'decks/' + slug + '/restore' : 'drafts/' + slug + '/publish';
   const request = { customer, rev, revision, baseRev: existing?.headRev || 0, requestId: crypto.randomUUID() };
+  if (!$('topicChoice').hidden && (existing?.folderId ?? '') !== publishing.topic) {
+    request.folderId = publishing.topic || null;
+    request.folderRevision = existing?.folderRevision ?? 0;
+  }
   $('accept').textContent = rev ? '확인 후 복원' : existing ? '확인 후 갱신' : '확인 후 게시';
   $('accept').onclick = () => run(async () => {
     const result = await api(path, 'POST', request);
@@ -293,9 +374,14 @@ async function reloadBrowser() {
   renderBrowser();
   await refreshList();
   publishing.refreshFailed = false;
+  publishing.topic = workspace.decks.find(d => d.slug === publishing.slug)?.folderId ?? '';
   renderBrowser();
 }
 
+$('publishTopic').onchange = () => {
+  publishing.topic = $('publishTopic').value;
+  renderBrowser();
+};
 $('filter').oninput = renderFolders;
 $('publicFolder').onclick = () => openFolder(null);
 $('back').onclick = () => openFolder(undefined);

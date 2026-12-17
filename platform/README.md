@@ -387,3 +387,19 @@ For example, 16 Mac data frames, four disconnects, four resumes and 16 phone
 data frames (including hello) consume 40 writes. ACKs and heartbeats consume
 none. Additional controls need the next window. The shared gateway and Lambda
 can throttle earlier, including under unauthenticated connection floods.
+
+### Public topic folders
+
+Publishers can create a single level of public folders in the dashboard. Open a published deck to move it or choose 공개 / 미분류 to clear the classification. A folder becomes visible on the public hub when it has a live public deck. The share link is `/?folder=claude` for Claude and `/?folder=` for unclassified material. Folder changes preserve the viewer URL, head version, source, and customer routing.
+
+The authenticated API uses `GET /api/v1/folders` and `POST /api/v1/folders` with `{"name":"Claude"}`. Use the returned immutable `id`. The same normalized name returns the existing record. A conflicting display name returns 409. The registry occupies the reserved `#public-folders` partition of the Drafts table. Only the folder ID and display name of live public decks enter the public catalog.
+
+For an editable live public deck, send `PUT /api/v1/decks/{slug}/folder` with `{"folderId":"claude","folderRevision":0,"baseRev":1}`, using the deck's current head and folder revision (missing means zero). Send null to clear. Refetch and reconfirm after 409. Retry the same PUT after a lost response to refresh the catalog. Creation via `POST /api/v1/decks` accepts an optional folderId. Version, draft publish and restore requests accept the folderId and folderRevision pair. Omit both to preserve classification. Customer requests must omit both.
+
+After the independent content review and approved platform rollout, a signed-in publisher who can edit both example decks can preview the classification from the repository root. Supply the intended platform URL explicitly.
+
+```sh
+PYTHONPATH=platform/cli python3 platform/scripts/classify-claude.py --base-url "$REMARP_BASE_URL"
+```
+
+Check both slugs and revisions before adding `--apply`. The script checks both decks before writing and refuses decks classified elsewhere. Each move is conditional and independent. Rerun after a partial failure. Allow the catalog cache up to 60 seconds, then verify the two original URLs under `/?folder=claude`.

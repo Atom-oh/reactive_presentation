@@ -2,7 +2,7 @@ import type { DeckItem } from './store.js';
 
 export type CatalogEntry = Pick<
   DeckItem,
-  'slug' | 'title' | 'description' | 'tags' | 'icon' | 'entry' | 'duration' | 'level' | 'date' | 'updatedAt'
+  'slug' | 'title' | 'description' | 'tags' | 'icon' | 'entry' | 'duration' | 'level' | 'date' | 'updatedAt' | 'folderId' | 'folderName'
 >;
 
 // Explicit pick: owner, editors, event, audience and customer must never reach a catalog.
@@ -17,6 +17,7 @@ const toEntry = (d: DeckItem): CatalogEntry => ({
   level: d.level,
   date: d.date,
   updatedAt: d.updatedAt,
+  ...(!d.customer && d.folderId && { folderId: d.folderId, folderName: d.folderName }),
 });
 
 /** Newest `date` first (undated last), then slug. */

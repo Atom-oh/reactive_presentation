@@ -30,7 +30,13 @@
         <p>저장한 웹 초안은 계정에 비공개로 보관됩니다. Mac 로컬 초안은 자동 동기화되지 않습니다.</p>
         <p>가져오기는 TXT, slides.json, 단일 HTML의 슬라이드 텍스트만 변환합니다. 저장 전에 내용을 확인하세요.</p>
         <h2>비공개 초안</h2><div id="drafts" class="grid"></div>
-        <h2>게시 및 공동 편집</h2><div id="decks" class="grid"></div>
+        <h2>게시 및 공동 편집</h2>
+        <div id="topicTools" class="row" hidden>
+          <select id="topicFilter" aria-label="공개 폴더 필터"></select>
+          <a id="topicLink" hidden target="_blank" rel="noopener noreferrer">폴더 링크 ↗</a>
+          <button id="newTopic">＋ 공개 폴더 만들기</button>
+        </div>
+        <div id="decks" class="grid"></div>
         <section id="other" hidden><h2>관리 대상</h2><div id="managed" class="grid"></div></section>
       </section>
       <section id="editor" hidden>
@@ -61,6 +67,10 @@
             <div id="folders"></div>
           </div>
           <div id="contents" hidden>
+            <div class="row" id="topicChoice" hidden>
+              <label>공개 폴더<select id="publishTopic"></select></label>
+              <button id="createTopic">＋ 공개 폴더 만들기</button>
+            </div>
             <p id="constraint"></p>
             <button id="review" class="primary">게시 대상 확인</button>
             <h2>이 폴더의 발표자료</h2>

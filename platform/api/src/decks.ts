@@ -1,3 +1,4 @@
+import { lookupFolder } from './folders.js';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { ListUsersCommand } from '@aws-sdk/client-cognito-identity-provider';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -68,6 +69,8 @@ export async function createDeck({ caller, body, deps }: RouteContext): Promise<
   if (isCustomerValue(await deps.edgeMap.get(b.slug))) throw new HttpError(400, 'reserved');
   // `!== undefined`, not truthiness: `''` or `null` must fail, never fall back to a public deck.
   const customer = b.customer === undefined ? undefined : await knownCustomer(b.customer, deps.edgeMap);
+  if (b.folderRevision !== undefined || (customer && b.folderId !== undefined)) throw badRequest();
+  const folder = b.folderId == null ? undefined : await lookupFolder(b.folderId);
   const now = new Date().toISOString();
   const item: DeckItem = {
     slug: b.slug,
@@ -77,6 +80,7 @@ export async function createDeck({ caller, body, deps }: RouteContext): Promise<
     tags: [],
     entry: 'index.html',
     headRev: 0,
+    ...(folder && { folderId: folder.id, folderName: folder.name }),
     createdAt: now,
     updatedAt: now,
     ...(customer === undefined ? {} : { customer }),

@@ -1,3 +1,4 @@
+import { folderChange } from './folders.js';
 import { createHash } from 'node:crypto';
 import { CopyObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -286,6 +287,7 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
   if (prior) return repeatCommit(prior, deps);
   // Early check only; the transaction below is the real guard.
   if (baseRev !== deck.headRev) throw staleBase(deck.headRev);
+  const change = await folderChange(deck, b);
 
   const manifest = (await storedEntries(files)).sort((x, y) => byCodeUnit(x.path, y.path));
 
@@ -308,11 +310,13 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
     titleAtCommit: titleOverride ?? deck.title,
     bytes: manifest.reduce((a, e) => a + e.size, 0),
   };
-  if (!(await commitHead(version, titleOverride))) {
+  if (!(await commitHead(version, titleOverride, change))) {
     // A duplicate of this same request may have won.
     const raced = await findVersionByRequestId(slug, requestId);
     if (raced) return repeatCommit(raced, deps);
-    throw staleBase((await getDeck(slug))?.headRev ?? 0);
+    const latest = await getDeck(slug);
+    if (change && latest?.headRev === baseRev) throw new HttpError(409, 'folder_changed');
+    throw staleBase(latest?.headRev ?? 0);
   }
   await finishCommit(slug, vid, manifest, deps);
   return { status: 201, body: { rev, vid } };

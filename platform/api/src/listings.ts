@@ -1,5 +1,5 @@
 import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
-import { s3 } from './aws-clients.js';
+import { httpStatus, s3 } from './aws-clients.js';
 import { catalogEntries } from './catalog.js';
 import { listCustomers } from './customer.js';
 import type { EdgeMap } from './edge-map.js';
@@ -27,7 +27,7 @@ async function catalogETag(): Promise<string | undefined> {
     const head = await s3().send(new HeadObjectCommand({ Bucket: requiredEnv('BUCKET'), Key: 'meta/catalog.json' }));
     return head?.ETag;
   } catch (error) {
-    if (error instanceof Error && error.name === 'NotFound') return;
+    if (error instanceof Error && (error.name === 'NotFound' || httpStatus(error) === 404)) return;
     throw error;
   }
 }
@@ -46,7 +46,9 @@ export async function publishPublicCatalog(etag?: string, entries?: ReturnType<t
       }));
       return;
     } catch (error) {
-      if (attempt >= 3 || !(error instanceof Error) ||
+      if (attempt >= 3 || !(error instanceof Error)) throw error;
+      const status = httpStatus(error);
+      if (status !== 409 && status !== 412 &&
           !['PreconditionFailed', 'ConditionalRequestConflict'].includes(error.name)) throw error;
       entries = undefined;
     }

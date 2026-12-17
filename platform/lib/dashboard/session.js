@@ -97,6 +97,7 @@ async function refresh() {
 }
 
 const messages = {
+  folder_limit: '공개 폴더는 최대 256개까지 만들 수 있습니다.',
   folder_taken: '이미 사용 중인 이름입니다. 다른 폴더 이름을 입력하세요.',
   invalid_folder: '문자나 숫자로 시작하는 1~60자 이름을 입력하세요. 공백과 . _ + - 기호를 사용할 수 있습니다.',
   unknown_folder: '공개 폴더를 찾을 수 없습니다. 목록을 새로 고쳐 주세요.',

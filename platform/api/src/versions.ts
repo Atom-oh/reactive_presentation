@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { CopyObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { canPublishAtAll, type Caller } from './auth.js';
-import { s3 } from './aws-clients.js';
+import { httpStatus, s3 } from './aws-clients.js';
 import { contentTypeFor } from './content-type.js';
 import { canEdit, forbidden, loadVisibleDeck } from './deck-access.js';
 import { reconcileRoute } from './deck-route.js';
@@ -112,11 +112,6 @@ async function loadWritableDeck(slug: string, caller: Caller): Promise<DeckItem>
   if (!canEdit(deck, caller) || !canPublishAtAll(caller, process.env.PUBLISHER_GROUP)) throw forbidden();
   if (deck.takenDown) throw new HttpError(403, 'taken_down');
   return deck;
-}
-
-function httpStatus(e: Error): unknown {
-  const meta: unknown = '$metadata' in e ? e.$metadata : undefined;
-  return typeof meta === 'object' && meta !== null && 'httpStatusCode' in meta ? meta.httpStatusCode : undefined;
 }
 
 const isNotFound = (e: unknown) =>

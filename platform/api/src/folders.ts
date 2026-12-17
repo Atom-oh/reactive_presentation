@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { GetCommand, PutCommand, QueryCommand, type QueryCommandOutput } from '@aws-sdk/lib-dynamodb';
+import { TransactionCanceledException } from '@aws-sdk/client-dynamodb';
+import { GetCommand, TransactWriteCommand, QueryCommand, type QueryCommandOutput } from '@aws-sdk/lib-dynamodb';
 import { canPublishAtAll } from './auth.js';
 import { dynamo } from './aws-clients.js';
 import { isCustomerValue } from './customer.js';
@@ -15,6 +16,7 @@ import {
 
 // A reserved partition outside Cognito UUIDs. Folder records never enter a user's draft query.
 const ownerSub = '#public-folders';
+const folderLimit = 256;
 const table = () => requiredEnv('TABLE_DRAFTS');
 type Folder = { id: string; name: string };
 
@@ -58,15 +60,35 @@ export async function createFolder(ctx: RouteContext): Promise<RouteResult> {
   if (['전체', '미분류'].includes(name)) throw new HttpError(409, 'folder_taken');
   const key = name.toLowerCase();
   const id = /^[a-z0-9-]+$/.test(key) ? key : 'topic-' + createHash('sha256').update(key).digest('hex').slice(0, 24);
+  if (id === 'claude' && name !== 'Claude') throw new HttpError(409, 'folder_taken');
   if (isCustomerValue(await ctx.deps.edgeMap.get(id))) throw new HttpError(409, 'folder_taken');
   try {
-    await dynamo().send(new PutCommand({
-      TableName: table(), Item: { ownerSub, slug: id, title: name },
-      ConditionExpression: 'attribute_not_exists(slug)',
+    await dynamo().send(new TransactWriteCommand({
+      TransactItems: [
+        { Put: {
+          TableName: table(), Item: { ownerSub, slug: id, title: name },
+          ConditionExpression: 'attribute_not_exists(slug)',
+        } },
+        { Update: {
+          TableName: table(), Key: { ownerSub: '#limits', slug: 'public-folders' },
+          UpdateExpression: 'ADD #count :one',
+          ConditionExpression: 'attribute_not_exists(#count) OR #count < :limit',
+          ExpressionAttributeNames: { '#count': 'count' },
+          ExpressionAttributeValues: { ':one': 1, ':limit': folderLimit },
+        } },
+      ],
     }));
     return { status: 201, body: { id, name } };
   } catch (error) {
-    if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) throw error;
+    if (!(error instanceof TransactionCanceledException)) throw error;
+    const [record, quota] = error.CancellationReasons ?? [];
+    if (record?.Code !== 'ConditionalCheckFailed') {
+      if (quota?.Code === 'ConditionalCheckFailed') throw new HttpError(409, 'folder_limit');
+      if (record?.Code === 'TransactionConflict' || quota?.Code === 'TransactionConflict') {
+        throw new HttpError(409, 'conflict');
+      }
+      throw error;
+    }
     const existing = await lookupFolder(id);
     if (existing.name !== name) throw new HttpError(409, 'folder_taken');
     return { status: 200, body: existing };

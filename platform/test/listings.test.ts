@@ -81,12 +81,14 @@ describe('publishListings', () => {
     ]);
   });
 
-  it('rescans after a concurrent catalog update wins the conditional write', async () => {
+  it.each([
+    { name: 'PreconditionFailed' }, { $metadata: { httpStatusCode: 412 } }, { $metadata: { httpStatusCode: 409 } },
+  ])('rescans after a concurrent catalog write (%j)', async failure => {
     s3.on(HeadObjectCommand).resolvesOnce({ ETag: 'old' }).resolves({ ETag: 'latest' });
     s3.on(PutObjectCommand).callsFakeOnce(async () => {
       decks[0].folderId = 'claude';
       decks[0].folderName = 'Claude';
-      throw Object.assign(new Error('stale'), { name: 'PreconditionFailed' });
+      throw Object.assign(new Error('stale'), failure);
     }).resolves({});
     await publishPublicCatalog();
     const writes = s3.commandCalls(PutObjectCommand).map(c => c.args[0].input);

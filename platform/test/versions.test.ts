@@ -82,9 +82,6 @@ function installFakes() {
       return {};
     }
     const id = draftId(input.Item);
-    if (input.Item.ownerSub === '#public-folders' && drafts.has(id)) {
-      throw Object.assign(new Error('conflict'), { name: 'ConditionalCheckFailedException' });
-    }
     if (drafts.get(id)?.revision !== input.ExpressionAttributeValues?.[':prior']) {
       throw Object.assign(new Error('conflict'), { name: 'ConditionalCheckFailedException' });
     }
@@ -121,11 +118,22 @@ function installFakes() {
     decks.set(cur.slug, next);
     return { Attributes: structuredClone(next) };
   });
+  let folderCount = 0;
   ddb.on(TransactWriteCommand).callsFake(async (input) => {
+    const [{ Put: put }, { Update: update }] = input.TransactItems;
+    if (put.TableName === 'Drafts') {
+      const id = draftId(put.Item);
+      const full = folderCount >= update.ExpressionAttributeValues[':limit'];
+      if (drafts.has(id) || full) {
+        throw canceled([drafts.has(id) ? 'ConditionalCheckFailed' : 'None', full ? 'ConditionalCheckFailed' : 'None']);
+      }
+      drafts.set(id, put.Item);
+      folderCount++;
+      return {};
+    }
     const race = beforeTransact;
     beforeTransact = undefined;
     await race?.();
-    const [{ Put: put }, { Update: update }] = input.TransactItems;
     const putOk = !versions.some((v) => v.slug === put.Item.slug && v.rev === put.Item.rev);
     const cur = decks.get(update.Key.slug);
     const updateOk = cur !== undefined && conditionHolds(cur, update);
@@ -1141,6 +1149,13 @@ describe('public topic folders', () => {
     vi.stubEnv('PUBLISHER_GROUP', 'publishers');
     expect((await create('Restricted')).statusCode).toBe(403);
     expect((await handle(req('GET', '/api/v1/folders', 'owner', undefined))).statusCode).toBe(403);
+  });
+
+  it('bounds folder growth and accepts retries at capacity', async () => {
+    expect((await create('claude')).statusCode).toBe(409);
+    for (let i = 0; i < 256; i++) expect((await create('topic-' + i)).statusCode).toBe(201);
+    expect((await create('extra')).json.code).toBe('folder_limit');
+    expect((await create('topic-0')).statusCode).toBe(200);
   });
 
   it('moves only editable live public decks without creating a version or changing their route', async () => {

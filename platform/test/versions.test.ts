@@ -1137,6 +1137,7 @@ describe('public topic folders', () => {
     expect((await create()).statusCode).toBe(200);
     expect((await create('CLAUDE')).statusCode).toBe(409);
     expect((await create('A/B')).statusCode).toBe(400);
+    expect((await create('topic-' + 'a'.repeat(24))).statusCode).toBe(409);
     const korean = await create('교육');
     expect(korean.json.id).toMatch(/^topic-[a-f0-9]{24}$/);
     expect((await create('교육'.normalize('NFD'))).json).toEqual(korean.json);
@@ -1201,8 +1202,10 @@ describe('public topic folders', () => {
     seedDeck({ slug: 'deck-a', customer: 'acme' });
     expect((await commit(body)).statusCode).toBe(400);
     const deck = seedDeck({ slug: 'deck-a' });
+    beforeTransact = async () => { deck.editors = []; };
+    expect((await commit(body)).json.code).toBe('conflict');
     beforeTransact = async () => { deck.folderRevision = 2; };
-    expect((await commit(body)).statusCode).toBe(409);
+    expect((await commit(body)).json.code).toBe('folder_changed');
     expect(versions).toHaveLength(0);
   });
 

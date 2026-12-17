@@ -59,6 +59,8 @@ export async function createFolder(ctx: RouteContext): Promise<RouteResult> {
   if (!/^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._+-]{0,59}$/u.test(name)) throw new HttpError(400, 'invalid_folder');
   if (['전체', '미분류'].includes(name)) throw new HttpError(409, 'folder_taken');
   const key = name.toLowerCase();
+  // Keep literal ASCII names out of the generated Unicode ID namespace.
+  if (/^topic-[0-9a-f]{24}$/.test(key)) throw new HttpError(409, 'folder_taken');
   const id = /^[a-z0-9-]+$/.test(key) ? key : 'topic-' + createHash('sha256').update(key).digest('hex').slice(0, 24);
   if (id === 'claude' && name !== 'Claude') throw new HttpError(409, 'folder_taken');
   if (isCustomerValue(await ctx.deps.edgeMap.get(id))) throw new HttpError(409, 'folder_taken');

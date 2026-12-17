@@ -310,7 +310,9 @@ export async function commitVersion({ caller, params, body, deps }: RouteContext
     const raced = await findVersionByRequestId(slug, requestId);
     if (raced) return repeatCommit(raced, deps);
     const latest = await getDeck(slug);
-    if (change && latest?.headRev === baseRev) throw new HttpError(409, 'folder_changed');
+    if (change && latest?.headRev === baseRev) {
+      throw new HttpError(409, latest.folderRevision === deck.folderRevision ? 'conflict' : 'folder_changed');
+    }
     throw staleBase(latest?.headRev ?? 0);
   }
   await finishCommit(slug, vid, manifest, deps);

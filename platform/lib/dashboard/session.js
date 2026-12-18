@@ -94,11 +94,15 @@ function expired() {
 
 // The API verifies the signature, token use, pool, audience and expiry before returning any data.
 async function exchange(params, nonce, previous) {
+  const unavailable = '로그인 서버에 잠시 연결할 수 없습니다. 다시 시도하세요.';
   const res = await fetch('https://' + config.authDomain + '/oauth2/token', {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
     body: new URLSearchParams({ client_id: config.clientId, ...params }),
+  }).catch(error => {
+    if (error.name === 'TimeoutError' || error instanceof TypeError) throw new Error(unavailable);
+    throw error;
   });
-  if (res.status >= 500 || res.status === 429) throw new Error('로그인 서버에 잠시 연결할 수 없습니다. 다시 시도하세요.');
+  if (res.status >= 500 || res.status === 429) throw new Error(unavailable);
   if (!res.ok) {
     if (previous) return invalidate(previous);
     throw expired();

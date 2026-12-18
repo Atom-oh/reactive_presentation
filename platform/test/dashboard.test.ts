@@ -142,6 +142,11 @@ describe('isolated dashboard sessions', () => {
   it('retains a session on transient failure and clears it on rejected renewal', async () => {
     const first = await tab('first');
     vi.setSystemTime(Date.now() + 12 * hour);
+    for (const error of [new DOMException('Timeout', 'TimeoutError'), new TypeError('Network error')]) {
+      renew.mockRejectedValueOnce(error);
+      await expect(first.api('me')).rejects.toThrow('로그인 서버에 잠시 연결할 수 없습니다');
+      expect(first.hasSession()).toBe(true);
+    }
     renew.mockResolvedValueOnce(new Response(null, { status: 503 }));
     await expect(first.api('me')).rejects.toThrow('잠시');
     expect(first.hasSession()).toBe(true);

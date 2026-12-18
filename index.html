@@ -169,6 +169,31 @@
     .card-export { padding: .4rem .75rem; border-top: thin solid var(--color-border); gap: 0; }
     .export-btn { border: none; background: transparent; justify-content: center; flex: 1; padding-inline: .25rem; }
     .export-btn svg { color: var(--color-text-accent); }
+    .export-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 1000;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem;
+      background: color-mix(in srgb, var(--color-background-inverted) 55%, transparent);
+    }
+    .export-progress-content {
+      width: min(100%, 26rem);
+      padding: 1.5rem;
+      border-radius: var(--radius-container);
+      background: var(--color-background-card);
+      color: var(--color-text-primary);
+    }
+    .export-progress-text { overflow-wrap: anywhere; font-size: var(--font-size-base); }
+    .export-progress-track {
+      margin-top: 1rem;
+      height: .5rem;
+      border-radius: var(--radius-full);
+      overflow: hidden;
+      background: var(--color-background-muted);
+    }
+    .export-progress-bar { height: 100%; background: var(--color-accent); }
     @media (max-width: 36rem) {
       .hub-hero, .hub-main { padding: 1rem; }
       .astryx-heading { font-size: 1rem; max-width: 10rem; }

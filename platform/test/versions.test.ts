@@ -190,7 +190,7 @@ function installFakes() {
   s3.on(GetObjectCommand).callsFake(async (input) => {
     const o = objects.get(input.Key);
     if (!o) throw Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' });
-    return { Body: { transformToString: async () => o.body, transformToByteArray: async () => Buffer.from(o.body) } };
+    return { ETag: '"fixture-etag"', Body: { transformToString: async () => o.body, transformToByteArray: async () => Buffer.from(o.body) } };
   });
 }
 
@@ -1152,8 +1152,19 @@ describe('private web drafts through the authenticated handler', () => {
       const stored = puts('meta/customers/acme/logo.json').at(-1)!.args[0].input.Body;
       expect(JSON.parse(String(stored))).toEqual({ ...data, displayName: '예시기업' });
     }
-    expect((await put('admin', poster)).statusCode).toBe(204);
+    const latestLogo = () => puts('meta/customers/acme/logo.json').at(-1)!.args[0].input;
+    for (const replacement of [poster, logo]) {
+      expect((await put('admin', replacement)).statusCode).toBe(204);
+      expect(latestLogo().IfMatch).toBe('"fixture-etag"');
+      const artwork = typeof replacement === 'string' ? { poster } : replacement;
+      expect(JSON.parse(String(latestLogo().Body))).toEqual({ ...artwork, displayName: '예시기업' });
+    }
     expect((await put('admin', null)).statusCode).toBe(204);
+    expect(latestLogo().Body).toBe('null');
+    expect((await put('admin', poster)).statusCode).toBe(204);
+    expect(latestLogo().Body).toBe(JSON.stringify(poster));
+    s3.on(PutObjectCommand, { IfMatch: '"fixture-etag"' }).rejects(Object.assign(new Error('stale'), { name: 'PreconditionFailed' }));
+    expect((await put('admin', logo)).statusCode).toBe(409);
     expect(puts('meta/customers/acme/logo.json')[0].args[0].input.CacheControl).toBe('private, no-store');
   });
 });

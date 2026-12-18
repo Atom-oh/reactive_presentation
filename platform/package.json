@@ -23,6 +23,9 @@
     "yaml": "^2.8.0"
   },
   "devDependencies": {
+    "@astryxdesign/cli": "0.7.28",
+    "@astryxdesign/core": "0.7.28",
+    "@astryxdesign/theme-butter": "0.7.28",
     "@types/aws-lambda": "^8.10.164",
     "@types/node": "^22.0.0",
     "aws-cdk": "^2.1149.0",

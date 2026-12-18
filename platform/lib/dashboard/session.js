@@ -1,4 +1,42 @@
-const storage = sessionStorage;
+// Only the isolated dashboard origin shares sessions. OAuth flows and recovery drafts stay tab-local.
+const key = 'remarp.session.v1';
+const lifetime = 30 * 86400000;
+function readSession() {
+  const raw = localStorage.getItem(key);
+  if (!raw) return null;
+  try {
+    const saved = JSON.parse(raw);
+    if (saved.client === config.clientId && saved.issuer === config.issuer &&
+        Number.isFinite(saved.deadline) && saved.deadline > Date.now() && Number.isFinite(saved.expires) &&
+        saved.id && saved.sub && saved.login) return saved;
+  } catch { /* Discard an incomplete record. */ }
+  if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
+  return null;
+}
+
+export function hasSession() {
+  return !signedOut && !!session && readSession()?.login === session.login;
+}
+
+function currentSession() {
+  const saved = readSession();
+  if (signedOut || !saved || saved.login !== session?.login) throw expired();
+  return saved;
+}
+
+// Keep logout and account changes independent of a slow token request.
+function withLock(name, action) {
+  return navigator.locks ? navigator.locks.request(name, action) : Promise.resolve().then(action);
+}
+
+function invalidate(previous) {
+  return withLock(key, () => {
+    const saved = readSession();
+    if (saved && saved.login === previous.login && saved.id === previous.id) localStorage.removeItem(key);
+    throw expired();
+  });
+}
+
 const encoder = new TextEncoder();
 const callback = location.origin + '/index.html';
 let config;
@@ -14,7 +52,7 @@ const hash = async text => new Uint8Array(await crypto.subtle.digest('SHA-256', 
 
 async function login(openCustomers) {
   const flow = { openCustomers, state: random(), nonce: random(), verifier: random(), created: Date.now() };
-  storage.setItem('flow', JSON.stringify(flow));
+  sessionStorage.setItem('flow', JSON.stringify(flow));
   const query = new URLSearchParams({
     client_id: config.clientId, response_type: 'code', redirect_uri: callback, scope: 'openid email profile',
     state: flow.state, nonce: flow.nonce, code_challenge_method: 'S256',
@@ -25,8 +63,14 @@ async function login(openCustomers) {
 
 export async function logout() {
   signedOut = true;
-  const token = session?.refresh;
-  storage.clear();
+  const token = await withLock(key, () => {
+    const saved = readSession();
+    if (!saved || saved.login !== session?.login) return;
+    localStorage.removeItem(key);
+    return saved.refresh;
+  });
+  sessionStorage.removeItem('flow');
+  sessionStorage.removeItem('recovery');
   session = null;
   const client_id = config.clientId;
   const domain = 'https://' + config.authDomain;
@@ -35,45 +79,70 @@ export async function logout() {
       method: 'POST', body: new URLSearchParams({ client_id, token }), signal: AbortSignal.timeout(3000),
     }).catch(() => {});
   }
+  // Another tab may have signed in while revocation was in flight.
+  if (readSession()) {
+    location.replace('/');
+    return;
+  }
   const params = new URLSearchParams({ client_id, logout_uri: location.origin + '/signed-out.html' });
   location.replace(domain + '/logout?' + params);
 }
 
 function expired() {
-  storage.removeItem('session');
-  session = null;
   return new Error('세션이 만료되었습니다. 다시 로그인하세요.');
 }
 
 // The API verifies the signature, token use, pool, audience and expiry before returning any data.
-async function exchange(params, nonce) {
+async function exchange(params, nonce, previous) {
+  const unavailable = '로그인 서버에 잠시 연결할 수 없습니다. 다시 시도하세요.';
   const res = await fetch('https://' + config.authDomain + '/oauth2/token', {
-    method: 'POST', redirect: 'error', body: new URLSearchParams({ client_id: config.clientId, ...params }),
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+    body: new URLSearchParams({ client_id: config.clientId, ...params }),
+  }).catch(error => {
+    if (error.name === 'TimeoutError' || error instanceof TypeError) throw new Error(unavailable);
+    throw error;
   });
-  if (!res.ok) throw expired();
+  if (res.status >= 500 || res.status === 429) throw new Error(unavailable);
+  if (!res.ok) {
+    if (previous) return invalidate(previous);
+    throw expired();
+  }
   const tokens = await res.json();
   const payload = tokens.id_token.split('.')[1].replaceAll('-', '+').replaceAll('_', '/');
   const claims = JSON.parse(atob(payload));
-  if (signedOut || claims.iss !== config.issuer || claims.aud !== config.clientId || claims.token_use !== 'id' ||
+  if (claims.iss !== config.issuer || claims.aud !== config.clientId || claims.token_use !== 'id' ||
       !claims.sub || !Number.isFinite(claims.exp) || claims.exp * 1000 <= Date.now() ||
-      (nonce ? claims.nonce !== nonce : claims.sub !== session?.sub)) throw expired();
-  session = {
-    sub: claims.sub, id: tokens.id_token, expires: claims.exp * 1000,
-    refresh: tokens.refresh_token || session?.refresh,
-  };
-  storage.setItem('session', JSON.stringify(session));
+      (previous ? claims.sub !== previous.sub : claims.nonce !== nonce)) {
+    if (previous) return invalidate(previous);
+    throw expired();
+  }
+  await withLock(key, () => {
+    if (signedOut) throw expired();
+    if (previous && currentSession().id !== previous.id) return;
+    const next = {
+      client: config.clientId, issuer: config.issuer,
+      login: previous?.login ?? random(),
+      deadline: previous?.deadline ?? Date.now() + lifetime,
+      sub: claims.sub, id: tokens.id_token, expires: claims.exp * 1000,
+      refresh: tokens.refresh_token || previous?.refresh,
+    };
+    localStorage.setItem(key, JSON.stringify(next));
+    session = next;
+  });
 }
 
 export async function initialize() {
   const query = new URLSearchParams(location.search);
   let openCustomers = location.hash === '#customers';
-  const isCallback = location.pathname === '/index.html';
+  const isCallback = location.pathname === '/index.html' && (query.has('code') || query.has('error'));
   history.replaceState(null, '', '/');
   config = await (await fetch('/web.json', { cache: 'no-store' })).json();
+  sessionStorage.removeItem('session');
   if (isCallback || query.has('code') || query.has('error')) {
-    const flow = JSON.parse(storage.getItem('flow'));
-    storage.removeItem('flow');
-    if (!isCallback || !flow || Date.now() - flow.created > 600000 || query.has('error') ||
+    const flow = JSON.parse(sessionStorage.getItem('flow'));
+    sessionStorage.removeItem('flow');
+    if (!isCallback || !flow?.nonce || !flow.verifier || !flow.state || !Number.isFinite(flow.created) ||
+        Date.now() - flow.created > 600000 || query.has('error') ||
         query.getAll('code').length !== 1 || !query.get('code') ||
         query.getAll('state').length !== 1 || query.get('state') !== flow.state) {
       throw new Error('로그인 요청을 확인할 수 없습니다. 다시 시작하세요.');
@@ -83,16 +152,20 @@ export async function initialize() {
     }, flow.nonce);
     openCustomers = flow.openCustomers === true;
   } else {
-    session = JSON.parse(storage.getItem('session'));
+    session = readSession();
     if (!session) return login(openCustomers);
   }
   return { baseUrl: config.baseUrl, openCustomers };
 }
 
-async function refresh() {
-  if (!session?.refresh) throw expired();
-  refreshing ??= exchange({ grant_type: 'refresh_token', refresh_token: session.refresh })
-    .finally(() => { refreshing = null; });
+async function refresh(previous) {
+  const renew = async () => {
+    const saved = currentSession();
+    if (saved.id !== previous.id && saved.expires > Date.now() + 60000) return;
+    if (!saved.refresh) return invalidate(saved);
+    await exchange({ grant_type: 'refresh_token', refresh_token: saved.refresh }, undefined, saved);
+  };
+  refreshing ??= withLock(key + '.refresh', renew).finally(() => { refreshing = null; });
   await refreshing;
 }
 
@@ -121,24 +194,29 @@ const messages = {
 };
 
 export async function api(path, method = 'GET', data) {
-  if (!session || session.expires < Date.now() + 60000) await refresh();
+  const saved = currentSession();
+  if (saved.expires <= Date.now() + 60000) await refresh(saved);
   const body = JSON.stringify(data);
   const headers = {};
   if (body) {
     headers['content-type'] = 'application/json';
     headers['x-amz-content-sha256'] = Array.from(await hash(body), b => b.toString(16).padStart(2, '0')).join('');
   }
-  const send = () => fetch(config.baseUrl + '/api/v1/' + path, {
-    method, body, credentials: 'omit', redirect: 'error', headers: { ...headers, 'x-remarp-token': session.id },
-  });
+  let sent;
+  const send = () => {
+    sent = currentSession();
+    return fetch(config.baseUrl + '/api/v1/' + path, {
+      method, body, credentials: 'omit', redirect: 'error', headers: { ...headers, 'x-remarp-token': sent.id },
+    });
+  };
   let response = await send();
   if (response.status === 401) {
-    await refresh();
+    await refresh(sent);
     response = await send();
-    if (response.status === 401) throw expired();
+    if (response.status === 401) return invalidate(sent);
   }
-  if (response.status === 204) return;
-  const result = await response.json().catch(() => ({}));
+  const result = response.status === 204 ? undefined : await response.json().catch(() => ({}));
+  currentSession();
   if (!response.ok) throw new Error(messages[result.code] || '요청을 처리하지 못했습니다. 목록을 새로 고쳐 확인하세요.');
   return result;
 }

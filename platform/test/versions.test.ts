@@ -190,7 +190,7 @@ function installFakes() {
   s3.on(GetObjectCommand).callsFake(async (input) => {
     const o = objects.get(input.Key);
     if (!o) throw Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' });
-    return { Body: { transformToString: async () => o.body, transformToByteArray: async () => Buffer.from(o.body) } };
+    return { ETag: '"fixture-etag"', Body: { transformToString: async () => o.body, transformToByteArray: async () => Buffer.from(o.body) } };
   });
 }
 
@@ -1141,11 +1141,30 @@ describe('private web drafts through the authenticated handler', () => {
     for (const bytes of [wrongTrack, fixture.subarray(0, -1), Buffer.alloc(2_000_001)]) {
       expect((await put('admin', { video: mp4(bytes), poster })).statusCode).toBe(400);
     }
+    for (const displayName of ['', '  ', 123, 'a'.repeat(61), 'a\nb']) {
+      expect((await put('admin', { poster, displayName })).statusCode).toBe(400);
+    }
     expect(puts('meta/customers/acme/logo.json')).toHaveLength(0);
     expect((await put('admin', logo)).statusCode).toBe(204);
     expect(puts('meta/customers/acme/logo.json')[0].args[0].input.Body).toBe(JSON.stringify({ poster, video: logo.video }));
-    expect((await put('admin', poster)).statusCode).toBe(204);
+    for (const data of [{ poster }, logo]) {
+      expect((await put('admin', { ...data, displayName: ' 예시기업 ' })).statusCode).toBe(204);
+      const stored = puts('meta/customers/acme/logo.json').at(-1)!.args[0].input.Body;
+      expect(JSON.parse(String(stored))).toEqual({ ...data, displayName: '예시기업' });
+    }
+    const latestLogo = () => puts('meta/customers/acme/logo.json').at(-1)!.args[0].input;
+    for (const replacement of [poster, logo]) {
+      expect((await put('admin', replacement)).statusCode).toBe(204);
+      expect(latestLogo().IfMatch).toBe('"fixture-etag"');
+      const artwork = typeof replacement === 'string' ? { poster } : replacement;
+      expect(JSON.parse(String(latestLogo().Body))).toEqual({ ...artwork, displayName: '예시기업' });
+    }
     expect((await put('admin', null)).statusCode).toBe(204);
+    expect(latestLogo().Body).toBe('null');
+    expect((await put('admin', poster)).statusCode).toBe(204);
+    expect(latestLogo().Body).toBe(JSON.stringify(poster));
+    s3.on(PutObjectCommand, { IfMatch: '"fixture-etag"' }).rejects(Object.assign(new Error('stale'), { name: 'PreconditionFailed' }));
+    expect((await put('admin', logo)).statusCode).toBe(409);
     expect(puts('meta/customers/acme/logo.json')[0].args[0].input.CacheControl).toBe('private, no-store');
   });
 });
@@ -1251,8 +1270,8 @@ describe('public topic folders', () => {
 });
 
 describe('new public folder/deck paths', () => {
-  const path = '/api/v1/drafts/ch2-bedrock';
-  const draft = { revision: 0, title: 'Bedrock', text: 'Demo slides', notes: 'Private', publicPath: 'claude-code/ch2_bedrock' };
+  const path = '/api/v1/drafts/sample-deck';
+  const draft = { revision: 0, title: 'Sample', text: 'Demo slides', notes: 'Private', publicPath: 'demo-series/sample_deck' };
   const save = (publicPath = draft.publicPath, actor = 'owner') =>
     handle(req('PUT', path + '/path', actor, { ...draft, publicPath }));
   const preview = () => call(path + '/path-preview', 'owner', { revision: 1 });
@@ -1264,8 +1283,30 @@ describe('new public folder/deck paths', () => {
       create: plan.create, publicPath: plan.publicPath,
     });
 
+  it('checks the typed name against the URL and retains it after public path publication', async () => {
+    const deckName = '한글 ABC #1!';
+    const slug = 'abc-1-6c582d49f14a7d29c4f953b6';
+    const route = '/api/v1/drafts/' + slug;
+    const plain = { revision: 0, title: '한글', text: 'Demo', notes: '', deckName };
+    expect((await handle(req('PUT', path, 'owner', plain))).statusCode).toBe(400);
+    expect((await handle(req('PUT', route, 'stranger', plain))).statusCode).toBe(200);
+    const read = async (actor: string) => JSON.parse((await handle(req('GET', route, actor, undefined))).body!);
+    expect(await read('stranger')).toMatchObject({ deckName, slug });
+    const publicPath = '교육/' + deckName;
+    expect((await handle(req('PUT', route + '/path', 'owner', { ...draft, publicPath }))).statusCode).toBe(200);
+    const plan = (await call(route + '/path-preview', 'owner', { revision: 1 })).json;
+    expect(plan).toMatchObject({ slug, publicPath, folder: { name: '교육' } });
+    expect((await call(route + '/publish-path', 'owner', {
+      baseRev: 0, customer: null, revision: 1, requestId: plan.requestId,
+      expectedId: plan.folder.id, create: plan.create, publicPath,
+    })).statusCode).toBe(201);
+    const published = await read('owner');
+    expect(published).toMatchObject({ deckName, slug });
+    expect(published.publicPath).toBeUndefined();
+  });
+
   it('retains a private path on reload, creates only at confirmation, and safely replays a lost response', async () => {
-    await create('Claude');
+    await create('Demo');
     expect((await save()).statusCode).toBe(200);
     const saved = JSON.parse((await handle(req('GET', path, 'owner', undefined))).body!);
     expect(saved.publicPath).toBe(draft.publicPath);
@@ -1274,21 +1315,21 @@ describe('new public folder/deck paths', () => {
       title: 'Old client', text: 'Demo', notes: '', revision: 1,
     }))).statusCode).toBe(409);
     const plan = (await preview()).json;
-    expect(plan).toMatchObject({ folder: { name: 'claude-code', id: 'claude-code' }, create: true, slug: 'ch2-bedrock' });
+    expect(plan).toMatchObject({ folder: { name: 'demo-series', id: 'demo-series' }, create: true, slug: 'sample-deck' });
     expect((await preview()).json).toEqual(plan);
     expect((await call(path + '/publish', 'owner', {
       revision: 1, customer: null, requestId: plan.requestId, baseRev: 0,
     })).statusCode).toBe(409);
-    expect(await folders()).toEqual([{ id: 'claude', name: 'Claude' }]);
+    expect(await folders()).toEqual([{ id: 'demo', name: 'Demo' }]);
     expect(decks.size).toBe(0);
     expect(objects.size).toBe(0);
     expect((await publish(plan)).statusCode).toBe(201);
-    expect((await preview()).json).toEqual({ slug: 'ch2-bedrock', alreadyPublished: true });
+    expect((await preview()).json).toEqual({ slug: 'sample-deck', alreadyPublished: true });
     expect((await publish(plan)).statusCode).toBe(200);
     expect(await folders()).toHaveLength(2);
     expect(versions).toHaveLength(1);
-    expect(decks.get('ch2-bedrock')).toMatchObject({ folderId: 'claude-code', headRev: 1 });
-    expect(kvs.get('ch2-bedrock')).toMatch(/^d:v1-/);
+    expect(decks.get('sample-deck')).toMatchObject({ folderId: 'demo-series', headRev: 1 });
+    expect(kvs.get('sample-deck')).toMatch(/^d:v1-/);
     expect(JSON.stringify([...objects])).not.toContain('Private');
     expect(JSON.parse((await handle(req('GET', path, 'owner', undefined))).body!).publicPath).toBeUndefined();
   });
@@ -1296,7 +1337,7 @@ describe('new public folder/deck paths', () => {
   it.each(['name', 'id'])('reuses a normalized existing folder by %s', async mode => {
     const folder = (await create('교육 Lab')).json;
     const input = mode === 'name' ? '교육  LAB'.normalize('NFD') : folder.id;
-    expect((await save(input + '/ch2-bedrock')).statusCode).toBe(200);
+    expect((await save(input + '/sample-deck')).statusCode).toBe(200);
     const plan = (await preview()).json;
     expect(plan).toMatchObject({ create: false, folder });
     expect((await publish(plan)).statusCode).toBe(201);
@@ -1304,15 +1345,19 @@ describe('new public folder/deck paths', () => {
   });
 
   it('rejects invalid segments, customer names, existing editable decks and non-publishers before writing', async () => {
-    for (const input of ['/ch2_bedrock', 'ab/', 'ab//ch2_bedrock', 'a/b/ch2_bedrock', 'a/other', '../ch2_bedrock']) {
+    for (const invalidName of ['.', '..', 'a\\b']) {
+      const response = await save('demo/' + invalidName);
+      expect(JSON.parse(response.body!).code).toBe('invalid_public_path');
+    }
+    for (const input of ['/sample_deck', 'ab/', 'ab//sample_deck', 'a/b/sample_deck', 'a/other', '../sample_deck']) {
       expect((await save(input)).statusCode).toBe(400);
     }
     vi.mocked(edgeMap.get).mockImplementation(async key => key === 'acme' ? 'c:hash' : undefined);
-    expect((await save('Acme/ch2_bedrock')).statusCode).toBe(409);
+    expect((await save('Acme/sample_deck')).statusCode).toBe(409);
     vi.stubEnv('PUBLISHER_GROUP', 'publishers');
     expect((await save()).statusCode).toBe(403);
     vi.stubEnv('PUBLISHER_GROUP', '');
-    seedDeck({ slug: 'ch2-bedrock', headRev: 2, headVid: 'original' });
+    seedDeck({ slug: 'sample-deck', headRev: 2, headVid: 'original' });
     expect((await save()).statusCode).toBe(409);
     expect(await folders()).toEqual([]);
     expect(versions).toHaveLength(0);
@@ -1324,19 +1369,19 @@ describe('new public folder/deck paths', () => {
     vi.mocked(edgeMap.get).mockResolvedValue('c:hash');
     expect((await publish(plan)).statusCode).toBe(409);
     vi.mocked(edgeMap.get).mockResolvedValue(undefined);
-    await create('Claude-Code');
+    await create('Demo-Series');
     expect((await publish(plan)).json.code).toBe('folder_changed');
     expect(decks.size).toBe(0);
     expect((await publish((await preview()).json)).statusCode).toBe(201);
-    expect(decks.get('ch2-bedrock')?.folderName).toBe('Claude-Code');
+    expect(decks.get('sample-deck')?.folderName).toBe('Demo-Series');
   });
 
   it('keeps a colliding draft editable and rejects stale plans without exposing the replay marker', async () => {
     await save();
     const plan = (await preview()).json;
-    seedDeck({ slug: 'ch2-bedrock', headRev: 2, headVid: 'original' });
+    seedDeck({ slug: 'sample-deck', headRev: 2, headVid: 'original' });
     const edited = await handle(req('PUT', path + '/path', 'owner', {
-      ...draft, revision: 1, publicPath: 'other/ch2-bedrock', text: 'New private text',
+      ...draft, revision: 1, publicPath: 'other/sample-deck', text: 'New private text',
     }));
     expect(edited.statusCode).toBe(200);
     const result = JSON.parse((await handle(req('GET', path, 'owner', undefined))).body!);
@@ -1350,9 +1395,9 @@ describe('new public folder/deck paths', () => {
   it('commits no folder if another writer claims the deck before the transaction', async () => {
     await save();
     const plan = (await preview()).json;
-    beforeTransact = async () => { seedDeck({ slug: 'ch2-bedrock', headRev: 2, headVid: 'original' }); };
+    beforeTransact = async () => { seedDeck({ slug: 'sample-deck', headRev: 2, headVid: 'original' }); };
     expect((await publish(plan)).statusCode).toBe(409);
-    expect(decks.get('ch2-bedrock')?.headVid).toBe('original');
+    expect(decks.get('sample-deck')?.headVid).toBe('original');
     expect(await folders()).toEqual([]);
     expect(versions).toHaveLength(0);
     expect(edgeMap.put).not.toHaveBeenCalled();

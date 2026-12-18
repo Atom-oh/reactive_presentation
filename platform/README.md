@@ -105,7 +105,9 @@ A staging stack must set baseUrl to its own reachable HTTPS content origin befor
 Check the public list, login, draft save and reload, sandbox preview, target confirmation, version
 restore, customer gate and logout using test accounts in staging. Dashboard requests carry the
 ID token and a SHA-256 digest for JSON bodies. CloudFront allows CORS only from DashboardUrl.
-The separate dashboard origin stores tokens in sessionStorage. Role and owner checks run on the API.
+The separate dashboard origin shares login across windows via localStorage. OAuth state and recovery drafts stay in sessionStorage. Web and native clients receive one-hour ID and access tokens. Automatic renewal on demand lets users keep working through a 12-hour day without signing in again. Opening another dashboard window restores the shared session. The refresh window ends 30 days after the original sign-in, and renewals do not extend it.
+
+The API checks roles and ownership on each request. Group membership comes from the ID token. After logout or a group change, an already issued ID token can remain valid until it expires, for up to one hour.
 A saved private draft belongs to one Cognito sub and slug. The browser imports plain slide text
 from TXT, slides.json or a single HTML file. Review the extracted text before publishing. Files,
 animations and scripts stay local. The optional notes field stays in Drafts. Publishing replaces
@@ -225,6 +227,35 @@ URLs:
 - `<base>/acme/` lists the customer's decks; `<base>/acme/<slug>/` is a deck. The same deck is not served at `<base>/<slug>/` or under another customer's path.
 - The password is entered in the browser, on the page shown in place of any `<base>/acme/...` URL until it is entered, even by users signed in to the CLI or the platform: a Cognito sign-in does not open customer pages. The page sets the cookie `rp_c_acme` for `/acme/` for 30 days (Safari may expire cookies written by a page after 7 days). It needs HTTPS, which the CloudFront host and the production URL both provide.
 - The public catalog, `sitemap.xml`, the hub and `robots.txt` never name a customer or a customer deck. The customer's list comes from `meta/customers/acme/catalog.json`, rewritten whenever the decks listed change.
+
+### Customer display name and logo
+
+After deployment, an administrator can set or change the display name for an existing customer with
+`PUT /api/v1/admin/customers/{customer}/logo`. Replace the placeholder with the full PNG data URL
+and send the following JSON body.
+
+```json
+{
+  "logo": {
+    "poster": "data:image/png;base64,<base64 PNG>",
+    "displayName": "예시기업"
+  }
+}
+```
+
+The API trims the name and normalizes it to NFC. It accepts 1–60 UTF-16 code units and rejects
+control characters. For a motion logo, include a silent MP4 data URL in `logo.video` alongside
+the PNG poster. A successful update returns HTTP 204. Reload the customer page and verify the
+heading `예시기업 전용 발표자료`. The name in the customer's `logo.json` also enables filename
+formatting for deck titles and moves a trailing YYYYMMDD into the date when the catalog lacks one.
+Deck URLs stay the same.
+
+Replacing a PNG or video in the dashboard preserves the stored display name. The API also
+preserves it when receiving a PNG data URL string or a poster and video without a display name.
+If a concurrent update returns HTTP 409, check the latest branding before retrying.
+The dashboard's 로고 삭제 action sends `{"logo":null}` and clears both artwork and display name.
+The page returns to `장표 목록` and the original catalog titles. To restore the name, submit the
+poster and display name together through the admin API again.
 
 ## Mobile slide viewer
 
@@ -390,7 +421,7 @@ can throttle earlier, including under unauthenticated connection floods.
 
 ### Public topic folders
 
-For a new public web draft, enter `claude-code/ch2_bedrock` in 게시 경로. The confirmation shows the public URL `/ch2-bedrock/`, the underscore correction and whether the folder will be created or reused. The folder segment matches one existing normalized name or server ID, ignoring case. `claude-code` and `Claude` are distinct. Saving, previewing and cancelling leave the draft private. A single slug still opens the usual public or customer destination browser.
+For a new public web draft, enter `demo-series/sample_deck` in 게시 경로. The confirmation shows the public URL `/sample-deck/`, the underscore correction and whether the folder will be created or reused. The folder segment matches one existing normalized name or server ID, ignoring case. `demo-series` and `Demo` are distinct. Saving, previewing and cancelling leave the draft private. A single slug still opens the usual public or customer destination browser.
 
 The dashboard saves the original path with `PUT /api/v1/drafts/{slug}/path` and checks the destination with `POST /api/v1/drafts/{slug}/path-preview`. Only the final `POST /api/v1/drafts/{slug}/publish-path` commits a new deck, its first version and any new folder together. Reuse the same request on a lost response. If a folder or deck appears between preview and confirmation, reopen the preview and check the destination. A conflicting destination still permits private edits. Changing the deck slug saves a separate draft and preserves the original. After a successful publication the saved draft uses the normal version update flow.
 

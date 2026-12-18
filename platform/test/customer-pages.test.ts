@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -6,6 +7,11 @@ import { customerHash } from '../api/src/customer.js';
 const dir = fileURLToPath(new URL('../lib/customer-pages/', import.meta.url));
 const gateHtml = readFileSync(`${dir}customer-gate.html`, 'utf8');
 const listHtml = readFileSync(`${dir}customer.html`, 'utf8');
+// The official Astryx Butter light tokens, as the repo's generator prints them.
+const butterCss = execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/butter-css.mjs', import.meta.url))], {
+  encoding: 'utf8',
+}).trimEnd();
+const styleOf = (html: string): string => html.match(/<style>\n([\s\S]*?)\n<\/style>/)![1];
 
 function scriptOf(html: string): string {
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
@@ -26,12 +32,13 @@ type Gate = {
 };
 type List = {
   deckHref(customer: string, slug: string, entry: string): string;
+  deckTitle(entry: Record<string, unknown>): { title: string; date: string };
   parseCatalog(text: string): unknown[] | null;
   init(): Promise<void>;
 };
 
 const gate = load<Gate>(gateHtml, ['customerFromPath', 'customerHash', 'cookieFor', 'wasRecentAttempt', 'init']);
-const list = load<List>(listHtml, ['deckHref', 'parseCatalog', 'init']);
+const list = load<List>(listHtml, ['deckHref', 'deckTitle', 'parseCatalog', 'init']);
 
 /** Just enough DOM for init(): elements by id, created elements and their children. */
 class FakeElement {
@@ -257,6 +264,64 @@ describe('customer.html', () => {
     expect(page.byId.status.textContent).toBe('아직 장표가 없습니다');
   });
 
+  const FILE_TITLE = 'Demo_Part1_기초_20250102.html';
+
+  it('reads a file-name title as words and moves a trailing date to the meta', () => {
+    expect(list.deckTitle({ slug: 'sample-one', title: FILE_TITLE })).toEqual({
+      title: 'Demo Part1 기초',
+      date: '2025-01-02',
+    });
+    // The catalog date wins and the digits stay; a number that is not a date stays in the title.
+    expect(list.deckTitle({ slug: 's', title: 'A_B_20250102.htm', date: '2026-12-01' })).toEqual({
+      title: 'A B 20250102',
+      date: '2026-12-01',
+    });
+    expect(list.deckTitle({ slug: 's', title: 'Build_20261399' }).title).toBe('Build 20261399');
+    expect(list.deckTitle({ slug: 's', title: '20250102' })).toEqual({ title: '20250102', date: '' });
+    expect(list.deckTitle({ slug: 'vllm', title: '예시 운영 가이드' }).title).toBe('예시 운영 가이드');
+    expect(list.deckTitle({ slug: 'only-slug' })).toEqual({ title: 'only-slug', date: '' });
+  });
+
+  it.each([null, 'data:image/png;base64,AA==', { poster: 'data:image/png;base64,AA==', video: 'data:video/mp4;base64,AA==' }])(
+    'preserves catalog titles without displayName for legacy logo %j', async (logo) => {
+      vi.stubGlobal('fetch', async (url: string) => Response.json(url === 'logo.json' ? logo : [{ slug: 'demo', title: FILE_TITLE }]));
+      vi.stubGlobal('matchMedia', () => ({ matches: true }));
+      const page = fakePage('/sample/', [...IDS, 'heading', 'logo']);
+      await list.init();
+      expect(page.byId.decks.children[0].text).toBe(FILE_TITLE);
+      expect(page.byId.heading.textContent).toBe('');
+      if (logo) expect(page.byId.logo).toMatchObject({ src: 'data:image/png;base64,AA==' });
+    },
+  );
+
+  it('brands the page from logo metadata and links the raw slug and entry, not the cleaned title', async () => {
+    vi.stubGlobal('fetch', async (url: string) => Response.json(url === 'logo.json'
+      ? { displayName: '예시기업', poster: 'data:image/png;base64,AA==' }
+      : [
+        { slug: 'sample-one', entry: 'index.html', title: FILE_TITLE },
+        { slug: 'sample-two', entry: 'toc.html', title: 'Part2_실습.html', duration: 40 },
+      ]));
+    const page = fakePage('/sample/', [...IDS, 'heading', 'logo']);
+    await list.init();
+    expect(page.byId.heading.textContent).toBe('예시기업 전용 발표자료');
+    expect((page.document as { title?: string }).title).toBe('예시기업 전용 발표자료');
+    const cards = page.byId.decks.children;
+    expect(cards.map((c) => c.href)).toEqual(['/sample/sample-one/', '/sample/sample-two/toc.html']);
+    expect(cards[0].children[0].textContent).toBe('Demo Part1 기초');
+    expect(cards[0].text).toContain('2025-01-02');
+    expect(cards[1].children[0].textContent).toBe('Part2 실습');
+    expect(cards[1].text).toContain('40분');
+  });
+
+  it('keeps the shared heading for other customers', async () => {
+    respond('[]');
+    const page = fakePage('/acme/', [...IDS, 'heading']);
+    page.byId.heading.textContent = '장표 목록';
+    await list.init();
+    expect(page.byId.heading.textContent).toBe('장표 목록');
+    expect((page.document as { title?: string }).title).toBeUndefined();
+  });
+
   it('renders with textContent only', () => {
     expect(listHtml).not.toMatch(/innerHTML/);
   });
@@ -267,7 +332,45 @@ describe('both pages', () => {
     expect(readdirSync(dir).sort()).toEqual(['customer-gate.html', 'customer.html']);
     for (const html of [gateHtml, listHtml]) {
       expect(html).toContain('<meta name="robots" content="noindex">');
-      expect(html).not.toMatch(/[—·]/);
+      // The generated palette's own header comment is not page copy.
+      expect(html.replace(butterCss, '')).not.toMatch(/[—·]/);
     }
+  });
+
+  it('open their one style block with the Butter light palette, byte for byte', () => {
+    expect(butterCss).toMatch(/^\/\* Astryx Butter [^\n]*\*\/\n:root \{\n  color-scheme: light;\n/);
+    for (const html of [gateHtml, listHtml]) {
+      expect(html.match(/<style>/g)).toHaveLength(1);
+      expect(styleOf(html).startsWith(`${butterCss}\n`)).toBe(true);
+    }
+  });
+
+  it('take every color from the palette: no literal color and no other root block', () => {
+    for (const html of [gateHtml, listHtml]) {
+      const own = styleOf(html).slice(butterCss.length);
+      expect(own).not.toMatch(/#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?)\(|\bcolor-scheme\b|:root|data-customer/i);
+      expect(own).toMatch(/var\(--color-background-body\)/);
+      expect(own).toMatch(/var\(--color-text-primary\)/);
+      expect(own).toMatch(/var\(--color-accent\)/);
+      // Script-toggled parts (logo, video, stop button, status, error) must stay hidden when told to.
+      expect(own).toContain('[hidden] { display: none !important; }');
+      // Every var() the page reads is one the palette defines.
+      for (const [, name] of own.matchAll(/var\((--[a-z0-9-]+)\)/g)) expect(butterCss).toContain(`  ${name}: `);
+    }
+  });
+
+  it('keep the gate to the customer password alone, with no sign-in provider', () => {
+    const body = gateHtml.slice(gateHtml.indexOf('<body>'), gateHtml.indexOf('<script>'));
+    expect(body.match(/<input\b/g)).toHaveLength(1);
+    expect(body.match(/<button\b/g)).toHaveLength(1);
+    expect(body).not.toMatch(/google|apple|kakao|naver|github|microsoft|sso|oauth|구글|애플|카카오|네이버|소셜/i);
+    // Readable on a phone without zooming in: the field and button use the 18px step.
+    expect(styleOf(gateHtml)).toMatch(/input \{[^}]*font-size: var\(--font-size-lg\)/);
+  });
+
+  it('keep the logo poster and its video in the same box, so the swap does not move the page', () => {
+    expect(styleOf(listHtml)).toContain('#logo.motion-poster, #motion { max-width: min(100%, 15rem); max-height: 8.4375rem; }');
+    expect(listHtml).toContain('<video id="motion" aria-label="고객 로고" muted playsinline hidden></video>');
+    expect(listHtml).toContain('<button id="stopMotion" type="button" aria-label="로고 영상 정지" hidden>정지</button>');
   });
 });

@@ -1,0 +1,175 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { deckSlug } from '../api/src/workspace.js';
+
+const dashboard = '../lib/dashboard/';
+const mixed = '한글 ABC #1!';
+const slug = 'abc-1-6c582d49f14a7d29c4f953b6';
+
+describe('dashboard and API deck names', () => {
+  it('matches the Mac routing key, preserving legacy links and distinguishing case and symbols', async () => {
+    const browser = await import(dashboard + 'deck-name.js');
+    expect(deckSlug(mixed)).toBe(slug);
+    expect(deckSlug('sample_deck')).toBe('sample-deck');
+    expect(deckSlug(' abc ')).toBe('abc');
+    expect(deckSlug(mixed.normalize('NFD'))).toBe(slug);
+    const names = [mixed, mixed.toLowerCase(), mixed + '!', '가나다', '#', 'A'.repeat(256)];
+    expect(new Set(names.map(deckSlug)).size).toBe(names.length);
+    for (const name of names) {
+      expect(await browser.deckSlug(name)).toBe(deckSlug(name));
+      expect(deckSlug(name)).toMatch(/^[a-z0-9][a-z0-9-]{1,62}$/);
+    }
+    for (const name of ['', '.', '..', 'a/b', 'a\\b', 'a\0b', '가'.repeat(257)]) {
+      expect(() => deckSlug(name)).toThrow();
+      await expect(browser.deckSlug(name)).rejects.toThrow();
+    }
+  });
+});
+
+const origin = 'https://dashboard.example';
+const key = 'remarp.session.v1';
+const hour = 3600000;
+const shared = new Map<string, string>();
+const saved = () => JSON.parse(shared.get(key)!);
+const renew = vi.fn<() => Promise<Response>>();
+
+function tokens(sub = 'first', login = false) {
+  const claims = {
+    sub, iss: origin, aud: 'client', token_use: 'id', exp: Date.now() / 1000 + 3600,
+    nonce: login ? 'nonce' : undefined,
+  };
+  return Response.json({
+    id_token: 'x.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.x',
+    refresh_token: login ? 'synthetic' : undefined,
+  });
+}
+
+async function tab(account?: string) {
+  vi.resetModules();
+  const flow = JSON.stringify({ nonce: 'nonce', verifier: 'test', state: 'state', created: Date.now() });
+  vi.stubGlobal('sessionStorage', { getItem: () => flow, removeItem: vi.fn() });
+  vi.stubGlobal('location', {
+    origin, pathname: '/index.html', search: account ? '?code=' + account + '&state=state' : '', replace: vi.fn(),
+  });
+  const session = await import(dashboard + 'session.js');
+  await session.initialize();
+  return session;
+}
+
+describe('isolated dashboard sessions', () => {
+  beforeEach(() => {
+    shared.clear();
+    renew.mockReset().mockImplementation(async () => tokens());
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.stubGlobal('history', { replaceState: vi.fn() });
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => shared.get(key) ?? null,
+      setItem: (key: string, value: string) => shared.set(key, value),
+      removeItem: (key: string) => shared.delete(key),
+    });
+    const queues = new Map<string, Promise<unknown>>();
+    vi.stubGlobal('navigator', { locks: {
+      request(name: string, action: () => Promise<unknown>) {
+        const next = (queues.get(name) ?? Promise.resolve()).then(action);
+        queues.set(name, next.catch(() => {}));
+        return next;
+      },
+    } });
+    vi.stubGlobal('fetch', vi.fn(async (url: string, options: RequestInit) => {
+      if (url === '/web.json') return Response.json({ issuer: origin, clientId: 'client', baseUrl: origin, authDomain: 'dashboard.example' });
+      if (url.endsWith('/oauth2/token')) {
+        const account = (options.body as URLSearchParams).get('code');
+        return account ? tokens(account, true) : renew();
+      }
+      return Response.json({ ok: true });
+    }));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('renews hourly through a 12-hour day and restores a window without extending the 30-day limit', async () => {
+    const start = Date.now();
+    const deadline = start + 30 * 24 * hour;
+    const first = await tab('first');
+    const login = saved().login;
+    vi.setSystemTime(start + hour / 2);
+    await first.api('me');
+    expect(renew).not.toHaveBeenCalled();
+
+    for (let elapsed = 1; elapsed <= 12; elapsed++) {
+      vi.setSystemTime(start + elapsed * hour);
+      await first.api('me');
+      expect(renew).toHaveBeenCalledTimes(elapsed);
+      expect(saved()).toMatchObject({ login, deadline, expires: Date.now() + hour });
+    }
+    expect(location.replace).not.toHaveBeenCalled();
+
+    vi.setSystemTime(start + 13 * hour);
+    const second = await tab();
+    expect(second.hasSession()).toBe(true);
+    await Promise.all([second.api('me'), first.api('me'), second.api('workspace')]);
+    expect(renew).toHaveBeenCalledTimes(13);
+    expect(location.replace).not.toHaveBeenCalled();
+
+    // A final renewal can issue an ID token that outlives the original session.
+    vi.setSystemTime(deadline - hour / 2);
+    await second.api('me');
+    expect(renew).toHaveBeenCalledTimes(14);
+    expect(saved()).toMatchObject({ login, deadline, expires: deadline + hour / 2 });
+    vi.setSystemTime(deadline);
+    await expect(first.api('me')).rejects.toThrow('만료');
+    expect(second.hasSession()).toBe(false);
+    expect(shared.has(key)).toBe(false);
+    expect(renew).toHaveBeenCalledTimes(14);
+  });
+
+  it.each(['logout', 'switch'])('discards a late renewal after %s in another window', async action => {
+    const first = await tab('first');
+    const second = await tab();
+    vi.setSystemTime(Date.now() + 12 * hour);
+    let finish!: (response: Response) => void;
+    const started = new Promise<void>(resolve => {
+      renew.mockImplementationOnce(() => new Promise(done => {
+        finish = done;
+        resolve();
+      }));
+    });
+    const request = first.api('me');
+    await started;
+    if (action === 'logout') await second.logout();
+    else await tab('other');
+    finish(tokens());
+    await expect(request).rejects.toThrow('만료');
+    expect(first.hasSession()).toBe(false);
+    if (action === 'logout') expect(shared.has(key)).toBe(false);
+    else expect(saved().sub).toBe('other');
+  });
+
+  it('keeps the new account signed in when a stale tab tries to log out', async () => {
+    const first = await tab('first');
+    const other = await tab('other');
+    await first.logout();
+    expect(other.hasSession()).toBe(true);
+    expect(saved().sub).toBe('other');
+    expect(location.replace).toHaveBeenCalledWith('/');
+    expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining('/oauth2/revoke'), expect.anything());
+  });
+
+  it('retains a session on transient failure and clears it on rejected renewal', async () => {
+    const first = await tab('first');
+    vi.setSystemTime(Date.now() + 12 * hour);
+    for (const error of [new DOMException('Timeout', 'TimeoutError'), new TypeError('Network error')]) {
+      renew.mockRejectedValueOnce(error);
+      await expect(first.api('me')).rejects.toThrow('로그인 서버에 잠시 연결할 수 없습니다');
+      expect(first.hasSession()).toBe(true);
+    }
+    renew.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(first.api('me')).rejects.toThrow('잠시');
+    expect(first.hasSession()).toBe(true);
+    renew.mockResolvedValueOnce(new Response(null, { status: 400 }));
+    await expect(first.api('me')).rejects.toThrow('만료');
+    expect(first.hasSession()).toBe(false);
+  });
+});

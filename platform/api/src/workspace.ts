@@ -23,6 +23,7 @@ type Draft = {
   notes: string;
   updatedAt: string;
   revision: number;
+  deckName?: string;
   publicPath?: string;
   pathRequestId?: string;
 };
@@ -70,10 +71,26 @@ export async function getDraft(ctx: RouteContext): Promise<RouteResult> {
   return { status: 200, body: draft };
 }
 
+// Keep in sync with dashboard/deck-name.js and PublishDirectory.swift.
+function normalizedSlug(raw: string) {
+  const name = raw.trim().normalize('NFC');
+  if (!name || name.length > 256 || /[\/\\\p{Cc}]/u.test(name) || name === '.' || name === '..') return null;
+  const legacy = name.replaceAll('_', '-');
+  if (/^[a-z0-9][a-z0-9-]{1,62}$/.test(legacy)) return legacy;
+  const stem = name.replace(/[^A-Za-z0-9]+/g, '-').toLowerCase().slice(0, 38).replace(/^-|-$/g, '');
+  return (stem || 'deck') + '-' + createHash('sha256').update(name).digest('hex').slice(0, 24);
+}
+
+export function deckSlug(raw: string) {
+  const slug = normalizedSlug(raw);
+  if (!slug) throw badRequest();
+  return slug;
+}
+
 function pathFolder(slug: string, raw: string) {
   if (raw.length > 256) throw badRequest();
   const parts = raw.split('/');
-  if (parts.length !== 2 || !parts[0].trim() || parts[1].replaceAll('_', '-') !== slug) {
+  if (parts.length !== 2 || !parts[0].trim() || normalizedSlug(parts[1]) !== slug) {
     throw new HttpError(400, 'invalid_public_path');
   }
   return normalizeFolderName(parts[0]);
@@ -105,8 +122,11 @@ export async function saveDraft(ctx: RouteContext, publicPath?: string): Promise
       typeof text !== 'string' || typeof notes !== 'string' ||
       typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) throw badRequest();
   if (Buffer.byteLength(text) + Buffer.byteLength(notes) > 350_000) throw new HttpError(413, 'too_large');
+  if (body.deckName !== undefined && (typeof body.deckName !== 'string' || body.deckName.length > 256 ||
+      deckSlug(body.deckName) !== ctx.params.slug)) throw badRequest();
   const item: Draft = {
-    ...(publicPath && { publicPath, pathRequestId: randomUUID() }),
+    ...(typeof body.deckName === 'string' && { deckName: body.deckName }),
+    ...(publicPath && { publicPath, deckName: publicPath.split('/')[1].trim(), pathRequestId: randomUUID() }),
     ...key(ctx), title: title.trim(), text, notes, revision: revision + 1, updatedAt: new Date().toISOString(),
   };
   if (!revision && !publicPath) {

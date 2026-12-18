@@ -35,7 +35,7 @@
     clearTimeout(timer);
     discardOutgoing();
     socket?.close();
-    key = token = invite = rawKey = state = shownNotes = null;
+    key = token = invite = rawKey = state = shownNotes = shownCard = null;
     images.clear();
     $('card').replaceChildren();
     $('deck').textContent = 'remarp';
@@ -221,7 +221,7 @@
     }
   }
 
-  var shownNotes = null, shownStep = null;
+  var shownNotes = null, shownStep = null, shownCard = null;
   function renderNotes(text, step, more) {
     var box = $('notes');
     var key = text + '\u0000' + step + '\u0000' + more;
@@ -255,7 +255,17 @@
     $('title').textContent = m.title || '';
     $('cue').textContent = m.cue || '';
     $('cue').className = m.more ? 'more' : '';
-    renderNotes(m.notes || '', m.step, m.more);
+    // A keyword card from the Mac replaces the notes; a state without one (an older Mac) shows them.
+    // The same card or notes again (a pause, the black screen) leaves the box and its scroll alone.
+    var notes = $('notes'), card = !!m.hasCard && !!m.notes;
+    notes.setAttribute('aria-label', card ? '핵심 키워드' : '발표자 노트');
+    if (card) {
+      shownNotes = null;
+      if (shownCard !== m.notes) { shownCard = m.notes; notes.className = 'keywords'; notes.textContent = m.notes; notes.scrollTop = 0; }
+    } else {
+      shownCard = null;
+      renderNotes(m.notes || '', m.step, m.more);
+    }
     if (m.nextIndex >= 0) {
       $('nextTitle').textContent = (m.nextIndex + 1) + '. ' + (m.nextTitle || '제목 없음');
     } else {
@@ -274,17 +284,33 @@
   });
   $('timer').addEventListener('click', function () { send('pause'); });
 
-  // Swipe left for next, right for previous, anywhere on the card.
-  var sx = null, sy = null;
+  // Down advances a step, up reverses it. Keep the horizontal gestures too.
+  // Long notes and keywords own vertical drags even at either scroll boundary.
+  // Elsewhere, suppress the command only when a scroll actually moved the page or a panel.
+  function scrollers(el) {
+    var doc = document.scrollingElement || document.documentElement, list = [doc];
+    for (var n = el; n && n.nodeType === 1 && n !== doc; n = n.parentElement) {
+      var oy = getComputedStyle(n).overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && n.scrollHeight > n.clientHeight) list.push(n);
+    }
+    return list.map(function (n) { return { el: n, top: n.scrollTop }; });
+  }
+  var sx = null, sy = null, tops = [];
   $('card').addEventListener('touchstart', function (e) {
     if (e.touches.length !== 1) { sx = null; return; }
-    sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY; tops = scrollers(e.target);
   }, { passive: true });
   $('card').addEventListener('touchend', function (e) {
     if (sx === null) return;
     var t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy;
     sx = null;
-    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) send(dx < 0 ? 'next' : 'prev');
+    var vertical = Math.abs(dy) > 60 && Math.abs(dy) > Math.abs(dx) * 1.5;
+    if (vertical) {
+      if (tops.some(function (s) { return s.el === $('notes') || s.el.scrollTop !== s.top; })) return;
+      send(dy > 0 ? 'next' : 'prev');
+    } else if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      send(dx < 0 ? 'next' : 'prev');
+    }
   }, { passive: true });
 
   let lock;

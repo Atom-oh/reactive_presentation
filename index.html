@@ -156,16 +156,18 @@
       border-radius: var(--radius-container);
     }
     .hub-card:hover, .hub-card:focus-within { border-color: var(--color-accent); }
-    .hub-card > a, a.hub-card { display: flex; flex-direction: column; gap: .85rem; padding: 1.35rem; flex: 1; border-radius: inherit; }
+    .hub-card > a, a.hub-card { display: flex; flex-direction: column; gap: .85rem; padding: 1.35rem; flex: 1; }
+    .hub-card > a { border-radius: inherit; }
     .hub-card h2 { font-size: var(--font-size-xl); line-height: 1.35; letter-spacing: -.025em; text-wrap: balance; }
     .hub-card h2::after { content: " ↗"; color: var(--color-text-accent); white-space: nowrap; }
     .hub-card a:hover h2, a.hub-card:hover h2 { color: var(--color-text-accent); }
-    .card-desc, .card-meta, .hub-footer { font-size: var(--font-size-base); color: var(--color-text-secondary); }
-    .card-meta { order: -1; flex-wrap: wrap; gap: .35rem; font-size: .8125rem; }
+    .card-desc { font-size: max(var(--font-size-lg), 14pt); color: var(--color-text-secondary); }
+    .card-meta, .hub-footer { font-size: var(--font-size-base); color: var(--color-text-secondary); }
+    .card-meta { order: -1; flex-wrap: wrap; gap: .35rem; }
     .card-meta span + span::before { content: "/ "; }
     .card-meta span:first-child { color: var(--color-text-accent); font-weight: 600; }
     .card-blocks { margin-top: auto; display: flex; flex-wrap: wrap; gap: .35rem; }
-    .block-tag { padding: .12rem .45rem; border-radius: var(--radius-inner); background: var(--color-background-muted); color: var(--color-text-gray); font-size: .8125rem; }
+    .block-tag { padding: .12rem .45rem; border-radius: var(--radius-inner); background: var(--color-background-muted); color: var(--color-text-gray); font-size: var(--font-size-base); }
     .card-export { padding: .4rem .75rem; border-top: thin solid var(--color-border); gap: 0; }
     .export-btn { border: none; background: transparent; justify-content: center; flex: 1; padding-inline: .25rem; }
     .export-btn svg { color: var(--color-text-accent); }
@@ -201,7 +203,6 @@
       .hub-grid, .hub-main { gap: 1rem; }
       .hub-section-title { font-size: var(--font-size-2xl); }
       .hub-card > a, a.hub-card { padding: 1rem; }
-      .hub-card h2 { font-size: var(--font-size-lg); }
     }
   </style>
   <script async src="https://www.googletagmanager.com/gtag/js?id=G-GWVLEW5JLL"></script>

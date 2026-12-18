@@ -226,6 +226,35 @@ URLs:
 - The password is entered in the browser, on the page shown in place of any `<base>/acme/...` URL until it is entered, even by users signed in to the CLI or the platform: a Cognito sign-in does not open customer pages. The page sets the cookie `rp_c_acme` for `/acme/` for 30 days (Safari may expire cookies written by a page after 7 days). It needs HTTPS, which the CloudFront host and the production URL both provide.
 - The public catalog, `sitemap.xml`, the hub and `robots.txt` never name a customer or a customer deck. The customer's list comes from `meta/customers/acme/catalog.json`, rewritten whenever the decks listed change.
 
+### Customer display name and logo
+
+After deployment, an administrator can set or change the display name for an existing customer with
+`PUT /api/v1/admin/customers/{customer}/logo`. Replace the placeholder with the full PNG data URL
+and send the following JSON body.
+
+```json
+{
+  "logo": {
+    "poster": "data:image/png;base64,<base64 PNG>",
+    "displayName": "예시기업"
+  }
+}
+```
+
+The API trims the name and normalizes it to NFC. It accepts 1–60 UTF-16 code units and rejects
+control characters. For a motion logo, include a silent MP4 data URL in `logo.video` alongside
+the PNG poster. A successful update returns HTTP 204. Reload the customer page and verify the
+heading `예시기업 전용 발표자료`. The name in the customer's `logo.json` also enables filename
+formatting for deck titles and moves a trailing YYYYMMDD into the date when the catalog lacks one.
+Deck URLs stay the same.
+
+Replacing a PNG or video in the dashboard preserves the stored display name. The API also
+preserves it when receiving a PNG data URL string or a poster and video without a display name.
+If a concurrent update returns HTTP 409, check the latest branding before retrying.
+The dashboard's 로고 삭제 action sends `{"logo":null}` and clears both artwork and display name.
+The page returns to `장표 목록` and the original catalog titles. To restore the name, submit the
+poster and display name together through the admin API again.
+
 ## Mobile slide viewer
 
 The versions API appends the mobile viewer to the serving copy of SlideFramework at `common/slide-framework.js` or `_fw/4.0/remarp.js`. A Mac upload, CLI publish, import or restore that creates a new version goes through the same step. The manifest and its hashes describe the uploaded sources. Authenticated downloads of those two paths use the original blobs. Standalone HTML, including the web dashboard's own responsive slides, passes through intact.

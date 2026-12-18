@@ -1,5 +1,6 @@
+import { deckSlug } from './deck-name.js';
 import { isSilentMp4, motionLimit } from './motion.js';
-import { initialize, logout, api } from './session.js';
+import { initialize, logout, api, hasSession } from './session.js';
 import { importSlides } from './import.js';
 
 const $ = id => document.getElementById(id);
@@ -16,7 +17,7 @@ async function run(action) {
   try {
     await action();
   } catch (error) {
-    if (!me || !sessionStorage.getItem('session')) {
+    if (!me || !hasSession()) {
       if (dirty && me) sessionStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
       dirty = false;
       $('app').hidden = true;
@@ -153,7 +154,7 @@ function edit(draft = {}) {
   revision = draft.revision || 0;
   dirty = !revision && !!draft.text;
   for (const field of ['slug', 'title', 'text', 'notes']) $(field).value = draft[field] || '';
-  if (draft.publicPath) $('slug').value = draft.publicPath;
+  if (draft.publicPath || draft.deckName) $('slug').value = draft.publicPath || draft.deckName;
   savedPathSlug = draft.publicPath ? draft.slug : draft.savedPathSlug;
   $('slug').readOnly = !!revision && !savedPathSlug;
   pathHint();
@@ -166,24 +167,27 @@ function draftFields() {
   return { title: $('title').value.trim(), text: $('text').value, notes: $('notes').value, slug: $('slug').value, revision };
 }
 
-function pathHint() {
+async function pathHint() {
   const value = $('slug').value;
   const parts = value.split('/');
   const hint = $('pathHint');
-  if (parts.length === 1) {
-    hint.textContent = savedPathSlug ? '공개 경로에 폴더/덱을 입력하세요.' : workspace.canPublish ? '새 공개 자료는 폴더/덱으로 입력할 수 있습니다. 고객용은 덱 이름만 입력하세요.' : '';
-    return;
+  hint.textContent = '한글, 대소문자, 공백, 기호를 사용할 수 있습니다. 공개 폴더는 폴더/덱으로 입력하세요.';
+  if (!value) return;
+  try {
+    const slug = await deckSlug(parts.at(-1));
+    if (value !== $('slug').value) return;
+    if (parts.length > 2 || (parts.length === 2 && !parts[0].trim())) throw new Error('폴더/덱 한 단계로 입력하세요.');
+    hint.textContent = '덱 주소 /' + slug + '/';
+    if (parts.length === 2) hint.textContent += ' 새 폴더는 최종 게시 확인 후 생성됩니다.';
+    if (savedPathSlug && slug !== savedPathSlug) hint.textContent += ' 덱 주소를 바꾸면 별도 초안으로 저장합니다.';
+  } catch (error) {
+    if (value === $('slug').value) hint.textContent = error.message;
   }
-  const slug = parts[1].replaceAll('_', '-');
-  hint.textContent = parts.length === 2 && parts[0].trim() && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug)
-    ? '공개 주소 /' + slug + '/ (새 폴더는 최종 게시 확인 후 생성됩니다.)'
-    : '공개 경로는 claude-code/ch2_bedrock처럼 폴더/덱 한 단계로 입력하세요.';
-  if (savedPathSlug && slug !== savedPathSlug) hint.textContent += ' 덱 주소를 바꾸면 별도 초안으로 저장합니다.';
 }
 
 $('slug').addEventListener('input', pathHint);
 
-function publicationFields() {
+async function publicationFields() {
   const draft = draftFields();
   const parts = draft.slug.split('/');
   if (parts.length > 1 || savedPathSlug) {
@@ -191,18 +195,18 @@ function publicationFields() {
       throw new Error('새 공개 자료는 폴더/덱 한 단계로 입력하세요.');
     }
     draft.publicPath = draft.slug;
-    draft.slug = parts[1].replaceAll('_', '-');
+    draft.slug = await deckSlug(parts[1]);
     if (draft.slug !== savedPathSlug) draft.revision = 0;
-  }
-  if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(draft.slug)) {
-    throw new Error('덱 이름은 소문자나 숫자로 시작하는 2~63자입니다. 하이픈을 사용할 수 있습니다.');
+  } else {
+    draft.deckName = draft.slug.trim();
+    draft.slug = await deckSlug(draft.deckName);
   }
   return draft;
 }
 
 async function save() {
   if (!$('draft').reportValidity()) return false;
-  const draft = publicationFields();
+  const draft = await publicationFields();
   const result = await api('drafts/' + draft.slug + (draft.publicPath ? '/path' : ''), 'PUT', draft);
   revision = result.revision;
   dirty = false;
@@ -391,7 +395,7 @@ function confirmPublish(slug, customer, existing, rev) {
 
 function usePublishedSlug(slug) {
   savedPathSlug = undefined;
-  $('slug').value = slug;
+  $('slug').value = $('slug').value.split('/')[1]?.trim() || slug;
   $('slug').readOnly = true;
   pathHint();
 }
@@ -417,7 +421,7 @@ async function confirmPublicPath({ slug, publicPath }) {
   $('scope').textContent = '전체 공개 / ' + plan.folder.name + (plan.create ? ' (새 폴더 생성)' : ' (기존 폴더 사용)');
   $('path').textContent = deckPath(slug);
   const renamed = publicPath.split('/')[1] !== slug;
-  $('warning').textContent = (renamed ? '주소에서 밑줄(_)을 하이픈(-)으로 바꿉니다. ' : '') +
+  $('warning').textContent = (renamed ? '입력한 이름에서 위 게시 주소를 만들었습니다. ' : '') +
     '누구나 열람할 수 있습니다. 폴더 이름은 덱 주소에 포함되지 않습니다.';
   $('accept').textContent = plan.create ? '폴더 만들고 게시' : '확인 후 게시';
   bindPublish(slug, 'drafts/' + slug + '/publish-path', {
@@ -489,7 +493,6 @@ async function logoChange(logo) {
 }
 
 on('login', () => {
-  sessionStorage.removeItem('session');
   location.replace('/');
 });
 on('logout', async () => {
@@ -522,7 +525,7 @@ on('publish', async () => {
   if ((dirty || !revision) && !await save()) return;
   await refreshList();
   if (!workspace.canPublish) throw new Error('게시 권한이 없습니다.');
-  const draft = publicationFields();
+  const draft = await publicationFields();
   if (draft.publicPath) return confirmPublicPath(draft);
   beginPublish(draft.slug);
 });
@@ -655,6 +658,13 @@ on('logo', async () => {
   await logoChange(await readData(file));
 }, 'change');
 on('removeLogo', () => logoChange(null));
+window.addEventListener('storage', () => {
+  if (!me || hasSession()) return;
+  if (dirty) sessionStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
+  dirty = false;
+  if (localStorage.getItem('remarp.session.v1')) location.replace('/');
+  else location.replace('/signed-out.html');
+});
 window.onbeforeunload = event => { if (dirty) event.preventDefault(); };
 window.onpageshow = event => { if (event.persisted) location.reload(); };
 

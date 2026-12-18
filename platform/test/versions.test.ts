@@ -1264,6 +1264,28 @@ describe('new public folder/deck paths', () => {
       create: plan.create, publicPath: plan.publicPath,
     });
 
+  it('checks the typed name against the URL and retains it after public path publication', async () => {
+    const deckName = '한글 ABC #1!';
+    const slug = 'abc-1-6c582d49f14a7d29c4f953b6';
+    const route = '/api/v1/drafts/' + slug;
+    const plain = { revision: 0, title: '한글', text: 'Demo', notes: '', deckName };
+    expect((await handle(req('PUT', path, 'owner', plain))).statusCode).toBe(400);
+    expect((await handle(req('PUT', route, 'stranger', plain))).statusCode).toBe(200);
+    const read = async (actor: string) => JSON.parse((await handle(req('GET', route, actor, undefined))).body!);
+    expect(await read('stranger')).toMatchObject({ deckName, slug });
+    const publicPath = '교육/' + deckName;
+    expect((await handle(req('PUT', route + '/path', 'owner', { ...draft, publicPath }))).statusCode).toBe(200);
+    const plan = (await call(route + '/path-preview', 'owner', { revision: 1 })).json;
+    expect(plan).toMatchObject({ slug, publicPath, folder: { name: '교육' } });
+    expect((await call(route + '/publish-path', 'owner', {
+      baseRev: 0, customer: null, revision: 1, requestId: plan.requestId,
+      expectedId: plan.folder.id, create: plan.create, publicPath,
+    })).statusCode).toBe(201);
+    const published = await read('owner');
+    expect(published).toMatchObject({ deckName, slug });
+    expect(published.publicPath).toBeUndefined();
+  });
+
   it('retains a private path on reload, creates only at confirmation, and safely replays a lost response', async () => {
     await create('Claude');
     expect((await save()).statusCode).toBe(200);

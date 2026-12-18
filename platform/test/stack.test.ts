@@ -407,6 +407,11 @@ describe('isolated web publisher', () => {
     expect(webConfig.Origins).toHaveLength(1);
     expect(webConfig.DefaultCacheBehavior.ResponseHeadersPolicyId).toBeDefined();
     const [, client] = resource('AWS::Cognito::UserPoolClient', 'PoolWebApp');
+    for (const [, auth] of ofType('AWS::Cognito::UserPoolClient')) {
+      expect(auth.Properties.IdTokenValidity).toBe(720);
+      expect(auth.Properties.AccessTokenValidity).toBe(720);
+      expect(auth.Properties.RefreshTokenValidity).toBe(43200);
+    }
     expect(client.Properties.AllowedOAuthFlows).toEqual(['code']);
     expect(client.Properties.GenerateSecret).toBe(false);
     for (const urls of [client.Properties.CallbackURLs, client.Properties.LogoutURLs]) {

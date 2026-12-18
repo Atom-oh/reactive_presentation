@@ -105,7 +105,7 @@ A staging stack must set baseUrl to its own reachable HTTPS content origin befor
 Check the public list, login, draft save and reload, sandbox preview, target confirmation, version
 restore, customer gate and logout using test accounts in staging. Dashboard requests carry the
 ID token and a SHA-256 digest for JSON bodies. CloudFront allows CORS only from DashboardUrl.
-The separate dashboard origin stores tokens in sessionStorage. Role and owner checks run on the API.
+The separate dashboard origin shares login across windows via localStorage. OAuth state and recovery drafts stay in sessionStorage. Web and native clients use 12-hour ID/access tokens and a 30-day refresh limit from sign-in. Role and owner checks run on the API.
 A saved private draft belongs to one Cognito sub and slug. The browser imports plain slide text
 from TXT, slides.json or a single HTML file. Review the extracted text before publishing. Files,
 animations and scripts stay local. The optional notes field stays in Drafts. Publishing replaces

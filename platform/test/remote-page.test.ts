@@ -1,7 +1,9 @@
-import { createCipheriv, randomBytes, webcrypto } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, webcrypto } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { runInNewContext } from 'node:vm';
 import { expect, it, vi } from 'vitest';
 import script from '../api/src/remote.js.txt?raw';
+import html from '../api/src/remote.html.txt?raw';
 
 const random = (size: number) => randomBytes(size).toString('base64url');
 
@@ -10,20 +12,28 @@ const random = (size: number) => randomBytes(size).toString('base64url');
 async function phone() {
   const sid = random(16), device = random(16), key = randomBytes(32);
   const hash = new URLSearchParams({ sid, device, invite: random(32), key: key.toString('base64url') });
-  const sent: number[] = [];
+  const sent: number[] = [], frames: { seq: number; box: string }[] = [];
   class Socket {
     readyState = 1;
     onmessage!: (event: { data: string }) => void;
-    send(raw: string) { sent.push(JSON.parse(raw).seq); }
+    send(raw: string) { const frame = JSON.parse(raw); sent.push(frame.seq); frames.push(frame); }
     close() { this.readyState = 3; }
   }
   const socket = new Socket();
   class Element extends EventTarget {
     textContent = '';
+    nodeType = 1;
+    parentElement = null;
+    scrollHeight = 0;
+    clientHeight = 0;
+    className = '';
+    scrollTop = 0;
     disabled = false;
+    attributes = new Map<string, string>();
     appendChild = vi.fn();
     replaceChildren = vi.fn();
-    setAttribute = vi.fn();
+    scrollIntoView = vi.fn();
+    setAttribute = vi.fn((name: string, value: string) => { this.attributes.set(name, value); });
     removeAttribute = vi.fn();
   }
   const elements = new Map<string, Element>();
@@ -35,20 +45,22 @@ async function phone() {
   const document = {
     getElementById: element, addEventListener: vi.fn(),
     querySelectorAll: (selector: string) => selector === 'button' ? buttons : buttons.slice(0, 4),
-    createTextNode: vi.fn(), createElement: () => ({}),
+    createTextNode: vi.fn(), createElement: () => new Element(),
+    scrollingElement: element('page'),
   };
   runInNewContext(script, {
     location: { hash: '#' + hash }, history: { replaceState: vi.fn() }, document,
     navigator: { userAgent: 'Android' }, URLSearchParams, TextEncoder, TextDecoder,
     atob, btoa, crypto: webcrypto, setInterval: vi.fn(), setTimeout: vi.fn(), clearTimeout: vi.fn(),
     WebSocket: class { constructor() { return socket; } },
+    getComputedStyle: () => ({ overflowY: 'visible' }),
   });
   const receive = (frame: object) => socket.onmessage({ data: JSON.stringify(frame) });
-  function state(seq: number) {
+  function state(seq: number, fields: object = {}) {
     const nonce = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', key, nonce);
     cipher.setAAD(Buffer.from(`remarp1|${sid}|${device}|m2p|${seq}`));
-    const body = cipher.update(JSON.stringify({ type: 'state', title: 'Slide ' + seq }));
+    const body = cipher.update(JSON.stringify({ type: 'state', title: 'Slide ' + seq, ...fields }));
     const box = Buffer.concat([nonce, body, cipher.final(), cipher.getAuthTag()]).toString('base64url');
     receive({ op: 'data', device, seq, box });
   }
@@ -59,7 +71,22 @@ async function phone() {
   state(1);
   await vi.waitFor(() => expect(element('title').textContent).toBe('Slide 1'));
   const tap = () => element('timer').dispatchEvent(new Event('click'));
-  return { device, element, buttons, receive, sent, state, tap };
+  // The commands the phone sealed for the Mac, in order.
+  const commands = () => frames.map(frame => {
+    const bytes = Buffer.from(frame.box, 'base64url');
+    const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(0, 12));
+    decipher.setAAD(Buffer.from(`remarp1|${sid}|${device}|p2m|${frame.seq}`));
+    decipher.setAuthTag(bytes.subarray(bytes.length - 16));
+    return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(12, bytes.length - 16)), decipher.final()]).toString());
+  }).filter(message => message.type === 'command').map(message => message.command);
+  // A one-finger swipe on the card; `scroll` moves the page while the finger is down.
+  const swipe = (dx: number, dy: number, scroll = 0) => {
+    const card = element('card'), page = element('page');
+    card.dispatchEvent(Object.assign(new Event('touchstart'), { touches: [{ clientX: 200, clientY: 300 }] }));
+    page.scrollTop += scroll;
+    card.dispatchEvent(Object.assign(new Event('touchend'), { changedTouches: [{ clientX: 200 + dx, clientY: 300 + dy }] }));
+  };
+  return { device, element, buttons, receive, sent, state, tap, commands, swipe };
 }
 
 it('ignores ping and mismatched errors before changing the UI or releasing a queued command', async () => {
@@ -119,4 +146,79 @@ it.each(['error', 'offline'])('drops queued taps on %s before accepting fresh ta
   expect(sent).toEqual([1, 2, 3]);
   receive({ op: 'ack', seq: 3 });
   await vi.waitFor(() => expect(sent).toEqual([1, 2, 3, 4]));
+});
+
+it('shows a keyword card in place of the notes and keeps the scroll when the same text returns', async () => {
+  const { element, state } = await phone();
+  const notes = element('notes');
+  const shown = (seq: number) => vi.waitFor(() => expect(element('title').textContent).toBe('Slide ' + seq));
+  state(2, { notes: '도입↓첫째↓둘째', step: 1, more: true });
+  await shown(2);
+  expect(notes.className).toBe('');
+  expect(notes.attributes.get('aria-label')).toBe('발표자 노트');
+  const spans = notes.appendChild.mock.calls.map(([span]) => span as { className: string; textContent: string });
+  expect(spans.filter(span => span.className === 'mark').map(span => span.textContent)).toEqual(['↓1', '↓2']);
+  expect(spans.filter(span => span.className === 'now').map(span => span.textContent)).toEqual(['첫째']);
+  notes.scrollTop = 300;
+  notes.appendChild.mockClear();
+  state(3, { notes: '도입↓첫째↓둘째', step: 1, more: true, paused: true, blackout: true });
+  await shown(3);
+  expect(notes.appendChild).not.toHaveBeenCalled();
+  expect(notes.scrollTop).toBe(300);
+
+  state(4, { notes: '첫째 요점', hasCard: true, step: 1 });
+  await shown(4);
+  expect([notes.className, notes.textContent, notes.scrollTop]).toEqual(['keywords', '첫째 요점', 0]);
+  expect(notes.attributes.get('aria-label')).toBe('핵심 키워드');
+  notes.scrollTop = 120;
+  state(5, { notes: '첫째 요점', hasCard: true, step: 1, paused: true });
+  await shown(5);
+  expect(notes.scrollTop).toBe(120);
+  state(6, { notes: '둘째 요점', hasCard: true, step: 2 });
+  await shown(6);
+  expect([notes.textContent, notes.scrollTop]).toEqual(['둘째 요점', 0]);
+
+  // A Mac without keyword cards sends no hasCard: the notes come back.
+  state(7, { notes: '도입↓첫째', step: 0, more: true });
+  await shown(7);
+  expect([notes.className, notes.attributes.get('aria-label')]).toEqual(['', '발표자 노트']);
+  state(8, { notes: '', hasCard: true });
+  await shown(8);
+  expect([notes.className, notes.textContent]).toEqual(['empty', '노트 없음']);
+});
+
+it('labels next as the down step and keeps the next and prev commands', () => {
+  expect(html).toContain('<button type="button" id="go" data-c="next">↓ 다음 단계</button>');
+  expect(html).toContain('<button type="button" id="prev" data-c="prev">↑ 이전</button>');
+  expect(html).toMatch(/#card, #notes \{ touch-action: pan-y pinch-zoom; overscroll-behavior: contain; \}/);
+  expect(html).toContain('html { overscroll-behavior-y: none; }');
+  expect(script).toContain("send(dy > 0 ? 'next' : 'prev')");
+  expect(script).toContain("send(dx < 0 ? 'next' : 'prev')");
+});
+
+it('maps swipes: down is next, up is prev, sideways as before, and a drag that scrolls sends nothing', async () => {
+  const { receive, sent, commands, swipe } = await phone();
+  const expected = ['next', 'prev', 'next', 'prev'];
+  for (const [dx, dy] of [[0, 160], [0, -160], [-160, 0], [160, 0]]) {
+    const before = sent.length;
+    swipe(dx, dy);
+    await vi.waitFor(() => expect(sent.length).toBe(before + 1));
+    receive({ op: 'ack', seq: sent[sent.length - 1] });
+  }
+  swipe(0, 160, 120); // the page scrolled under the finger
+  swipe(30, 40);      // too short
+  swipe(90, 80);      // diagonal
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(commands()).toEqual(expected);
+});
+
+it('inlines the Astryx Butter light tokens and styles the page only through them', () => {
+  const tokens = execFileSync(process.execPath, ['scripts/butter-css.mjs'], { cwd: new URL('..', import.meta.url), encoding: 'utf8' }).trim();
+  const style = html.slice(html.indexOf('<style>') + 7, html.indexOf('</style>'));
+  for (const line of tokens.split('\n')) expect(style).toContain(line.trim());
+  expect(html).toContain('<meta name="color-scheme" content="light">');
+  const rules = style.slice(style.indexOf('--radius-full'));
+  expect(rules.match(/#[\da-f]{3,8}\b|rgba?\(/gi) ?? []).toEqual([]);
+  expect(rules).not.toMatch(/var\(--(bg|card|line|text|dim|accent|go|warn)\)/);
+  expect(rules).toContain('#go { flex: 1.6; background: var(--color-accent)');
 });

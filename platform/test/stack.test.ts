@@ -408,8 +408,8 @@ describe('isolated web publisher', () => {
     expect(webConfig.DefaultCacheBehavior.ResponseHeadersPolicyId).toBeDefined();
     const [, client] = resource('AWS::Cognito::UserPoolClient', 'PoolWebApp');
     for (const [, auth] of ofType('AWS::Cognito::UserPoolClient')) {
-      expect(auth.Properties.IdTokenValidity).toBe(720);
-      expect(auth.Properties.AccessTokenValidity).toBe(720);
+      expect(auth.Properties.IdTokenValidity).toBe(60);
+      expect(auth.Properties.AccessTokenValidity).toBe(60);
       expect(auth.Properties.RefreshTokenValidity).toBe(43200);
     }
     expect(client.Properties.AllowedOAuthFlows).toEqual(['code']);

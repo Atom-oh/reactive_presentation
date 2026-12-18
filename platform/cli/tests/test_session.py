@@ -264,6 +264,23 @@ class IdTokenTest(TempConfigCase):
         self.assertEqual(entry['refreshToken'], 'refresh-1')
         self.assertEqual(entry['username'], EMAIL)
 
+    def test_hourly_renewal_across_a_workday_and_client_restart(self):
+        self.store_entry(3600)
+
+        def renew(request):
+            self.assertEqual(request['AuthFlow'], 'REFRESH_TOKEN_AUTH')
+            expiry = int(self.clock[0].timestamp()) + 3600
+            return json_response(200, {'AuthenticationResult': {'IdToken': jwt(expiry)}})
+
+        self.transport.cognito['InitiateAuth'] = renew
+        client = self.session()
+        for elapsed in range(1, 13):
+            self.clock[0] = NOW + datetime.timedelta(hours=elapsed)
+            if elapsed == 7:
+                client = self.session()
+            self.assertEqual(client.id_token(), jwt(NOW_TS + (elapsed + 1) * 3600))
+        self.assertEqual(len(self.transport.requests('InitiateAuth')), 12)
+
     def test_does_not_refresh_when_10_minutes_remain(self):
         self.store_entry(600)
         self.assertEqual(self.session().id_token(), jwt(NOW_TS + 600))

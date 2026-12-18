@@ -34,7 +34,7 @@ const renew = vi.fn<() => Promise<Response>>();
 
 function tokens(sub = 'first', login = false) {
   const claims = {
-    sub, iss: origin, aud: 'client', token_use: 'id', exp: Date.now() / 1000 + 43200,
+    sub, iss: origin, aud: 'client', token_use: 'id', exp: Date.now() / 1000 + 3600,
     nonce: login ? 'nonce' : undefined,
   };
   return Response.json({
@@ -89,22 +89,40 @@ describe('isolated dashboard sessions', () => {
     vi.unstubAllGlobals();
   });
 
-  it('restores a new window and shares one renewal without extending the 30-day deadline', async () => {
+  it('renews hourly through a 12-hour day and restores a window without extending the 30-day limit', async () => {
+    const start = Date.now();
+    const deadline = start + 30 * 24 * hour;
     const first = await tab('first');
+    const login = saved().login;
+    vi.setSystemTime(start + hour / 2);
+    await first.api('me');
+    expect(renew).not.toHaveBeenCalled();
+
+    for (let elapsed = 1; elapsed <= 12; elapsed++) {
+      vi.setSystemTime(start + elapsed * hour);
+      await first.api('me');
+      expect(renew).toHaveBeenCalledTimes(elapsed);
+      expect(saved()).toMatchObject({ login, deadline, expires: Date.now() + hour });
+    }
+    expect(location.replace).not.toHaveBeenCalled();
+
+    vi.setSystemTime(start + 13 * hour);
     const second = await tab();
     expect(second.hasSession()).toBe(true);
-    const deadline = Date.now() + 720 * hour;
-    vi.setSystemTime(Date.now() + 11 * hour);
+    await Promise.all([second.api('me'), first.api('me'), second.api('workspace')]);
+    expect(renew).toHaveBeenCalledTimes(13);
+    expect(location.replace).not.toHaveBeenCalled();
+
+    // A final renewal can issue an ID token that outlives the original session.
+    vi.setSystemTime(deadline - hour / 2);
     await second.api('me');
-    expect(renew).not.toHaveBeenCalled();
-    vi.setSystemTime(deadline - hour);
-    await Promise.all([first.api('me'), second.api('me'), second.api('workspace')]);
-    expect(renew).toHaveBeenCalledTimes(1);
-    expect(saved()).toMatchObject({ deadline, refresh: 'synthetic' });
+    expect(renew).toHaveBeenCalledTimes(14);
+    expect(saved()).toMatchObject({ login, deadline, expires: deadline + hour / 2 });
     vi.setSystemTime(deadline);
     await expect(first.api('me')).rejects.toThrow('만료');
     expect(second.hasSession()).toBe(false);
     expect(shared.has(key)).toBe(false);
+    expect(renew).toHaveBeenCalledTimes(14);
   });
 
   it.each(['logout', 'switch'])('discards a late renewal after %s in another window', async action => {

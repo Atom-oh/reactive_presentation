@@ -9,7 +9,7 @@ describe('dashboard and API deck names', () => {
   it('matches the Mac routing key, preserving legacy links and distinguishing case and symbols', async () => {
     const browser = await import(dashboard + 'deck-name.js');
     expect(deckSlug(mixed)).toBe(slug);
-    expect(deckSlug('ch2_bedrock')).toBe('ch2-bedrock');
+    expect(deckSlug('sample_deck')).toBe('sample-deck');
     expect(deckSlug(' abc ')).toBe('abc');
     expect(deckSlug(mixed.normalize('NFD'))).toBe(slug);
     const names = [mixed, mixed.toLowerCase(), mixed + '!', '가나다', '#', 'A'.repeat(256)];

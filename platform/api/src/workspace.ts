@@ -72,19 +72,25 @@ export async function getDraft(ctx: RouteContext): Promise<RouteResult> {
 }
 
 // Keep in sync with dashboard/deck-name.js and PublishDirectory.swift.
-export function deckSlug(raw: string) {
+function normalizedSlug(raw: string) {
   const name = raw.trim().normalize('NFC');
-  if (!name || name.length > 256 || /[\/\\\p{Cc}]/u.test(name) || name === '.' || name === '..') throw badRequest();
+  if (!name || name.length > 256 || /[\/\\\p{Cc}]/u.test(name) || name === '.' || name === '..') return null;
   const legacy = name.replaceAll('_', '-');
   if (/^[a-z0-9][a-z0-9-]{1,62}$/.test(legacy)) return legacy;
   const stem = name.replace(/[^A-Za-z0-9]+/g, '-').toLowerCase().slice(0, 38).replace(/^-|-$/g, '');
   return (stem || 'deck') + '-' + createHash('sha256').update(name).digest('hex').slice(0, 24);
 }
 
+export function deckSlug(raw: string) {
+  const slug = normalizedSlug(raw);
+  if (!slug) throw badRequest();
+  return slug;
+}
+
 function pathFolder(slug: string, raw: string) {
   if (raw.length > 256) throw badRequest();
   const parts = raw.split('/');
-  if (parts.length !== 2 || !parts[0].trim() || deckSlug(parts[1]) !== slug) {
+  if (parts.length !== 2 || !parts[0].trim() || normalizedSlug(parts[1]) !== slug) {
     throw new HttpError(400, 'invalid_public_path');
   }
   return normalizeFolderName(parts[0]);

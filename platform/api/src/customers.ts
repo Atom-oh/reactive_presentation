@@ -67,7 +67,7 @@ export async function getCustomerCatalog(ctx: RouteContext): Promise<RouteResult
   return { status: 200, body: catalogEntries(await listDecks(), name) };
 }
 
-type Logo = string | { poster: string; video: string } | null;
+type Logo = string | { poster: string; video?: string; displayName?: string } | null;
 
 function decode(value: unknown, mime: string, limit: number): Buffer {
   const prefix = 'data:' + mime + ';base64,';
@@ -106,11 +106,22 @@ function png(value: unknown): string {
 function parseLogo(value: unknown): Logo {
   if (value === null) return null;
   if (typeof value === 'string') return png(value);
-  if (!value || typeof value !== 'object' || !('video' in value) || !('poster' in value) ||
-      typeof value.video !== 'string' || !isSilentMp4(decode(value.video, 'video/mp4', motionLimit))) {
+  if (!value || typeof value !== 'object' || !('poster' in value)) throw new HttpError(400, 'invalid_logo');
+  const poster = png(value.poster);
+  let displayName: string | undefined;
+  if ('displayName' in value) {
+    if (typeof value.displayName !== 'string' || /\p{Cc}/u.test(value.displayName)) throw new HttpError(400, 'invalid_logo');
+    displayName = value.displayName.trim().normalize('NFC');
+    if (!displayName || displayName.length > 60) throw new HttpError(400, 'invalid_logo');
+  }
+  if (!('video' in value)) {
+    if (!displayName) throw new HttpError(400, 'invalid_logo');
+    return { poster, displayName };
+  }
+  if (typeof value.video !== 'string' || !isSilentMp4(decode(value.video, 'video/mp4', motionLimit))) {
     throw new HttpError(400, 'invalid_logo');
   }
-  return { poster: png(value.poster), video: value.video };
+  return { poster, video: value.video, displayName };
 }
 
 async function writeLogo(customer: string, logo: Logo) {

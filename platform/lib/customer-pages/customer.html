@@ -234,12 +234,11 @@
     return el;
   }
 
-  // Display only: a Coupang deck titled with its file name reads as words, with a trailing YYYYMMDD
+  // Display only: a branded catalog entry titled with its file name reads as words, with a trailing YYYYMMDD
   // moved to the date when the catalog has none. Links always use the raw slug and entry.
-  function deckTitle(customer, entry) {
+  function deckTitle(entry) {
     var title = String(entry.title || entry.slug);
     var date = entry.date || '';
-    if (customer !== 'coupang') return { title: title, date: date };
     title = title.replace(/\.html?$/i, '').replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
     var m = title.match(/^(.+?)\s+(20\d\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/);
     if (m && !date) {
@@ -249,26 +248,34 @@
     return { title: title || entry.slug, date: date };
   }
 
-  function card(customer, entry) {
+  function appendCard(decks, customer, entry) {
     var a = document.createElement('a');
     a.className = 'card';
     a.href = deckHref(customer, entry.slug, entry.entry);
-    var shown = deckTitle(customer, entry);
-    a.appendChild(textElement('h2', 'title', shown.title));
+    var title = textElement('h2', 'title', entry.title || entry.slug);
+    a.appendChild(title);
     if (entry.description) a.appendChild(textElement('p', 'description', entry.description));
     var meta = document.createElement('div');
     meta.className = 'meta';
-    if (shown.date) meta.appendChild(textElement('span', 'date', shown.date));
+    var date = textElement('span', 'date', entry.date || '');
+    date.hidden = !entry.date;
+    meta.appendChild(date);
     if (typeof entry.duration === 'number') meta.appendChild(textElement('span', 'duration', entry.duration + '분'));
     a.appendChild(meta);
-    return a;
+    decks.appendChild(a);
+    return function formatFileName() {
+      var shown = deckTitle(entry);
+      title.textContent = shown.title;
+      date.textContent = shown.date;
+      date.hidden = !shown.date;
+    };
   }
 
-  function showLogo(logo) {
+  function showLogo(logo, displayName) {
     var poster = typeof logo === 'string' ? logo : logo && logo.poster;
     if (typeof poster !== 'string' || !poster.startsWith('data:image/png;base64,')) return;
     var image = document.getElementById('logo');
-    image.alt = customerFromPath(location.pathname) + ' 로고';
+    image.alt = (displayName || customerFromPath(location.pathname)) + ' 로고';
     image.src = poster;
     image.hidden = false;
     if (typeof logo.video !== 'string' || !logo.video.startsWith('data:video/mp4;base64,')) return;
@@ -310,10 +317,6 @@
 
   async function init() {
     var customer = customerFromPath(location.pathname);
-    if (customer === 'coupang') {
-      if (document.documentElement) document.documentElement.dataset.customer = customer;
-      document.title = document.getElementById('heading').textContent = '쿠팡 전용 발표자료';
-    }
     var reloadFlag = 'rp_list_reload_' + customer;
     var status = document.getElementById('status');
     var decks = document.getElementById('decks');
@@ -340,14 +343,24 @@
       sessionStorage.removeItem('rp_gate_tried_' + customer);
     } catch (e) {}
 
-    fetch('logo.json', { cache: 'no-store' }).then(function (response) {
-      return response.json();
-    }).then(showLogo).catch(function () {});
-    entries.forEach(function (entry) {
-      decks.appendChild(card(customer, entry));
+    var formatTitles = entries.map(function (entry) {
+      return appendCard(decks, customer, entry);
     });
     status.textContent = entries.length ? '' : '아직 장표가 없습니다';
     status.hidden = entries.length > 0;
+
+    // Render links immediately, even when the optional logo is slow or missing.
+    try {
+      var response = await fetch('logo.json', { cache: 'no-store' });
+      if (!response.ok) return;
+      var logo = await response.json();
+      var displayName = logo && typeof logo.displayName === 'string' && logo.displayName.trim();
+      if (displayName) {
+        document.title = document.getElementById('heading').textContent = displayName + ' 전용 발표자료';
+        formatTitles.forEach(function (format) { format(); });
+      }
+      showLogo(logo, displayName);
+    } catch (e) {}
   }
 
   if (typeof document !== 'undefined') init();

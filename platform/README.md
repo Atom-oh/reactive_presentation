@@ -390,7 +390,7 @@ can throttle earlier, including under unauthenticated connection floods.
 
 ### Public topic folders
 
-For a new public web draft, enter `claude-code/ch2_bedrock` in 게시 경로. The confirmation shows the public URL `/ch2-bedrock/`, the underscore correction and whether the folder will be created or reused. The folder segment matches one existing normalized name or server ID, ignoring case. `claude-code` and `Claude` are distinct. Saving, previewing and cancelling leave the draft private. A single slug still opens the usual public or customer destination browser.
+For a new public web draft, enter `demo-series/sample_deck` in 게시 경로. The confirmation shows the public URL `/sample-deck/`, the underscore correction and whether the folder will be created or reused. The folder segment matches one existing normalized name or server ID, ignoring case. `demo-series` and `Demo` are distinct. Saving, previewing and cancelling leave the draft private. A single slug still opens the usual public or customer destination browser.
 
 The dashboard saves the original path with `PUT /api/v1/drafts/{slug}/path` and checks the destination with `POST /api/v1/drafts/{slug}/path-preview`. Only the final `POST /api/v1/drafts/{slug}/publish-path` commits a new deck, its first version and any new folder together. Reuse the same request on a lost response. If a folder or deck appears between preview and confirmation, reopen the preview and check the destination. A conflicting destination still permits private edits. Changing the deck slug saves a separate draft and preserves the original. After a successful publication the saved draft uses the normal version update flow.
 

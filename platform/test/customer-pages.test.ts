@@ -32,7 +32,7 @@ type Gate = {
 };
 type List = {
   deckHref(customer: string, slug: string, entry: string): string;
-  deckTitle(customer: string, entry: Record<string, unknown>): { title: string; date: string };
+  deckTitle(entry: Record<string, unknown>): { title: string; date: string };
   parseCatalog(text: string): unknown[] | null;
   init(): Promise<void>;
 };
@@ -264,45 +264,52 @@ describe('customer.html', () => {
     expect(page.byId.status.textContent).toBe('아직 장표가 없습니다');
   });
 
-  const FILE_TITLE = 'ClaudeCode_Ch2_Bedrock안전하게쓰기_20261125.html';
+  const FILE_TITLE = 'Demo_Part1_기초_20250102.html';
 
-  it('reads a Coupang file-name title as words and moves a trailing date to the meta', () => {
-    expect(list.deckTitle('coupang', { slug: 'ch2-bedrock', title: FILE_TITLE })).toEqual({
-      title: 'ClaudeCode Ch2 Bedrock안전하게쓰기',
-      date: '2026-11-25',
+  it('reads a file-name title as words and moves a trailing date to the meta', () => {
+    expect(list.deckTitle({ slug: 'sample-one', title: FILE_TITLE })).toEqual({
+      title: 'Demo Part1 기초',
+      date: '2025-01-02',
     });
     // The catalog date wins and the digits stay; a number that is not a date stays in the title.
-    expect(list.deckTitle('coupang', { slug: 's', title: 'A_B_20261125.htm', date: '2026-12-01' })).toEqual({
-      title: 'A B 20261125',
+    expect(list.deckTitle({ slug: 's', title: 'A_B_20250102.htm', date: '2026-12-01' })).toEqual({
+      title: 'A B 20250102',
       date: '2026-12-01',
     });
-    expect(list.deckTitle('coupang', { slug: 's', title: 'Build_20261399' }).title).toBe('Build 20261399');
-    expect(list.deckTitle('coupang', { slug: 's', title: '20261125' })).toEqual({ title: '20261125', date: '' });
-    expect(list.deckTitle('coupang', { slug: 'vllm', title: 'vLLM 운영 가이드' }).title).toBe('vLLM 운영 가이드');
-    expect(list.deckTitle('coupang', { slug: 'only-slug' })).toEqual({ title: 'only-slug', date: '' });
+    expect(list.deckTitle({ slug: 's', title: 'Build_20261399' }).title).toBe('Build 20261399');
+    expect(list.deckTitle({ slug: 's', title: '20250102' })).toEqual({ title: '20250102', date: '' });
+    expect(list.deckTitle({ slug: 'vllm', title: '예시 운영 가이드' }).title).toBe('예시 운영 가이드');
+    expect(list.deckTitle({ slug: 'only-slug' })).toEqual({ title: 'only-slug', date: '' });
   });
 
-  it('leaves every other customer title and date as the catalog gives them', () => {
-    expect(list.deckTitle('acme', { slug: 's', title: FILE_TITLE })).toEqual({ title: FILE_TITLE, date: '' });
-    expect(list.deckTitle('acme', { slug: 's', date: '2026-12-01' })).toEqual({ title: 's', date: '2026-12-01' });
-  });
+  it.each([null, 'data:image/png;base64,AA==', { poster: 'data:image/png;base64,AA==', video: 'data:video/mp4;base64,AA==' }])(
+    'preserves catalog titles without displayName for legacy logo %j', async (logo) => {
+      vi.stubGlobal('fetch', async (url: string) => Response.json(url === 'logo.json' ? logo : [{ slug: 'demo', title: FILE_TITLE }]));
+      vi.stubGlobal('matchMedia', () => ({ matches: true }));
+      const page = fakePage('/sample/', [...IDS, 'heading', 'logo']);
+      await list.init();
+      expect(page.byId.decks.children[0].text).toBe(FILE_TITLE);
+      expect(page.byId.heading.textContent).toBe('');
+      if (logo) expect(page.byId.logo).toMatchObject({ src: 'data:image/png;base64,AA==' });
+    },
+  );
 
-  it('brands the Coupang page and links the raw slug and entry, not the cleaned title', async () => {
-    respond(
-      JSON.stringify([
-        { slug: 'ch2-bedrock', entry: 'index.html', title: FILE_TITLE },
-        { slug: 'ch3-agents', entry: 'toc.html', title: 'Ch3_에이전트.html', duration: 40 },
-      ]),
-    );
-    const page = fakePage('/coupang/', [...IDS, 'heading']);
+  it('brands the page from logo metadata and links the raw slug and entry, not the cleaned title', async () => {
+    vi.stubGlobal('fetch', async (url: string) => Response.json(url === 'logo.json'
+      ? { displayName: '예시기업', poster: 'data:image/png;base64,AA==' }
+      : [
+        { slug: 'sample-one', entry: 'index.html', title: FILE_TITLE },
+        { slug: 'sample-two', entry: 'toc.html', title: 'Part2_실습.html', duration: 40 },
+      ]));
+    const page = fakePage('/sample/', [...IDS, 'heading', 'logo']);
     await list.init();
-    expect(page.byId.heading.textContent).toBe('쿠팡 전용 발표자료');
-    expect((page.document as { title?: string }).title).toBe('쿠팡 전용 발표자료');
+    expect(page.byId.heading.textContent).toBe('예시기업 전용 발표자료');
+    expect((page.document as { title?: string }).title).toBe('예시기업 전용 발표자료');
     const cards = page.byId.decks.children;
-    expect(cards.map((c) => c.href)).toEqual(['/coupang/ch2-bedrock/', '/coupang/ch3-agents/toc.html']);
-    expect(cards[0].children[0].textContent).toBe('ClaudeCode Ch2 Bedrock안전하게쓰기');
-    expect(cards[0].text).toContain('2026-11-25');
-    expect(cards[1].children[0].textContent).toBe('Ch3 에이전트');
+    expect(cards.map((c) => c.href)).toEqual(['/sample/sample-one/', '/sample/sample-two/toc.html']);
+    expect(cards[0].children[0].textContent).toBe('Demo Part1 기초');
+    expect(cards[0].text).toContain('2025-01-02');
+    expect(cards[1].children[0].textContent).toBe('Part2 실습');
     expect(cards[1].text).toContain('40분');
   });
 

@@ -23,7 +23,7 @@ async function phone() {
   class Element extends EventTarget {
     textContent = '';
     nodeType = 1;
-    parentElement = null;
+    parentElement: Element | null = null;
     scrollHeight = 0;
     clientHeight = 0;
     className = '';
@@ -34,6 +34,7 @@ async function phone() {
     replaceChildren = vi.fn();
     scrollIntoView = vi.fn();
     setAttribute = vi.fn((name: string, value: string) => { this.attributes.set(name, value); });
+    getAttribute(name: string) { return this.attributes.get(name); }
     removeAttribute = vi.fn();
   }
   const elements = new Map<string, Element>();
@@ -42,6 +43,9 @@ async function phone() {
     return elements.get(id)!;
   }
   const buttons = ['go', 'prev', 'first', 'black', 'timer'].map(element);
+  element('go').setAttribute('data-c', 'next');
+  element('prev').setAttribute('data-c', 'prev');
+  element('noteText').parentElement = element('notes');
   const document = {
     getElementById: element, addEventListener: vi.fn(),
     querySelectorAll: (selector: string) => selector === 'button' ? buttons : buttons.slice(0, 4),
@@ -53,7 +57,7 @@ async function phone() {
     navigator: { userAgent: 'Android' }, URLSearchParams, TextEncoder, TextDecoder,
     atob, btoa, crypto: webcrypto, setInterval: vi.fn(), setTimeout: vi.fn(), clearTimeout: vi.fn(),
     WebSocket: class { constructor() { return socket; } },
-    getComputedStyle: () => ({ overflowY: 'visible' }),
+    getComputedStyle: (node: Element) => ({ overflowY: node === element('notes') ? 'auto' : 'visible' }),
   });
   const receive = (frame: object) => socket.onmessage({ data: JSON.stringify(frame) });
   function state(seq: number, fields: object = {}) {
@@ -80,9 +84,12 @@ async function phone() {
     return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(12, bytes.length - 16)), decipher.final()]).toString());
   }).filter(message => message.type === 'command').map(message => message.command);
   // A one-finger swipe on the card; `scroll` moves the page while the finger is down.
-  const swipe = (dx: number, dy: number, scroll = 0) => {
+  const swipe = (dx: number, dy: number, scroll = 0, target = element('card')) => {
     const card = element('card'), page = element('page');
-    card.dispatchEvent(Object.assign(new Event('touchstart'), { touches: [{ clientX: 200, clientY: 300 }] }));
+    const start = Object.assign(new Event('touchstart'), { touches: [{ clientX: 200, clientY: 300 }] });
+    // Node's EventTarget has no DOM bubbling. Preserve the original touch target on the card.
+    Object.defineProperty(start, 'target', { value: target });
+    card.dispatchEvent(start);
     page.scrollTop += scroll;
     card.dispatchEvent(Object.assign(new Event('touchend'), { changedTouches: [{ clientX: 200 + dx, clientY: 300 + dy }] }));
   };
@@ -210,6 +217,42 @@ it('maps swipes: down is next, up is prev, sideways as before, and a drag that s
   swipe(90, 80);      // diagonal
   await new Promise(resolve => setTimeout(resolve, 50));
   expect(commands()).toEqual(expected);
+});
+
+it.each(['notes', 'keywords'])('keeps vertical swipes inside long %s at both scroll boundaries', async mode => {
+  const { element, state, swipe, commands, receive, sent } = await phone();
+  const notes = element('notes');
+  state(2, { notes: '긴 내용', hasCard: mode === 'keywords' });
+  await vi.waitFor(() => expect(element('title').textContent).toBe('Slide 2'));
+  const target = mode === 'keywords' ? notes : element('noteText');
+  notes.clientHeight = 100;
+  notes.scrollHeight = 300;
+  notes.scrollTop = 0;
+  swipe(0, 160, 0, target);
+  notes.scrollTop = notes.scrollHeight - notes.clientHeight;
+  swipe(0, -160, 0, target);
+
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(commands()).toEqual([]);
+
+  // Horizontal swipes, the title and navigation buttons remain active.
+  const actions = [
+    () => swipe(-160, 0, 0, target),
+    () => swipe(160, 0, 0, target),
+    () => swipe(0, 160, 0, element('title')),
+    () => element('prev').dispatchEvent(new Event('click')),
+    () => element('go').dispatchEvent(new Event('click')),
+  ];
+  for (const action of actions) {
+    const before = sent.length;
+    action();
+    await vi.waitFor(() => expect(sent.length).toBe(before + 1));
+    receive({ op: 'ack', seq: sent.at(-1) });
+  }
+  notes.scrollHeight = notes.clientHeight;
+  notes.scrollTop = 0;
+  swipe(0, 160, 0, target);
+  await vi.waitFor(() => expect(commands()).toEqual(['next', 'prev', 'next', 'prev', 'next', 'next']));
 });
 
 it('inlines the Astryx Butter light tokens and styles the page only through them', () => {

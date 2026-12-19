@@ -89,6 +89,26 @@ describe('isolated dashboard sessions', () => {
     vi.unstubAllGlobals();
   });
 
+  it('requires a new confirmation after renewal and accepts only a 204 for deletion', async () => {
+    const session = await tab('first');
+    const remove = () => session.api('decks/demo?baseRev=2', 'DELETE');
+    const request = vi.mocked(fetch);
+    request.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await expect(remove()).rejects.toThrow('다시 확인');
+    expect(renew).toHaveBeenCalledOnce();
+    expect(request.mock.calls.filter(([, options]) => options?.method === 'DELETE')).toHaveLength(1);
+    request.mockResolvedValueOnce(Response.json({ code: 'stale_base', headRev: 3 }, { status: 409 }));
+    await expect(remove()).rejects.toThrow('최신 버전을 확인');
+    expect(request).toHaveBeenLastCalledWith(origin + '/api/v1/decks/demo?baseRev=2',
+      expect.objectContaining({ method: 'DELETE', body: undefined }));
+    request.mockResolvedValueOnce(Response.json({}));
+    await expect(remove()).rejects.toThrow('삭제 결과');
+    request.mockResolvedValueOnce(Response.json({ code: 'catalog_pending' }, { status: 503 }));
+    await expect(remove()).rejects.toThrow('삭제 결과');
+    request.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(remove()).resolves.toBeUndefined();
+  });
+
   it('renews hourly through a 12-hour day and restores a window without extending the 30-day limit', async () => {
     const start = Date.now();
     const deadline = start + 30 * 24 * hour;

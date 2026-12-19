@@ -14,7 +14,7 @@
     <span id="name"></span><button id="logout" hidden>로그아웃</button>
   </nav></header>
   <main>
-    <div id="status" role="status">로그인 확인 중…</div>
+    <div id="status" role="status" tabindex="-1">로그인 확인 중…</div>
     <button id="login" class="primary" hidden>다시 로그인</button>
     <button id="retryLoad" hidden>목록 다시 불러오기</button>
     <div id="app" hidden>
@@ -120,6 +120,19 @@
       </section>
     </div>
   </main>
+  <dialog id="deleteDialog" aria-labelledby="deleteHeading" aria-describedby="deleteDetails deleteWarning">
+    <h2 id="deleteHeading">발표자료를 삭제할까요?</h2>
+    <div id="deleteDetails">
+      <h3 id="deleteTitle"></h3>
+      <p id="deleteAddress" dir="ltr"></p>
+      <p id="deleteScope"></p>
+    </div>
+    <p id="deleteWarning">게시한 자료와 모든 버전 기록을 복구할 수 없습니다. 삭제한 주소는 다시 사용할 수 없습니다.</p>
+    <div class="row">
+      <button id="cancelDelete" autofocus>취소</button>
+      <button id="confirmDelete" class="danger">영구 삭제</button>
+    </div>
+  </dialog>
   <dialog id="viewer">
     <div class="row"><h2>미리보기</h2><button id="close">닫기</button></div>
     <iframe title="슬라이드 미리보기" sandbox="" referrerpolicy="no-referrer"></iframe>

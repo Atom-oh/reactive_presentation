@@ -5,6 +5,7 @@ import { getDeck, type DeckItem } from './store.js';
 
 export const notFound = () => new HttpError(404, 'not_found');
 export const forbidden = () => new HttpError(403, 'forbidden');
+export const staleBase = (headRev: number) => new HttpError(409, 'stale_base', 'base revision is not the head', { headRev });
 
 // The API bypasses the viewer password and can issue direct S3 download URLs.
 export function requireCustomerReader(caller: Caller): void {

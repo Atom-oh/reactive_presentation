@@ -528,7 +528,7 @@
   <footer class="hub-footer">Built with Reactive Presentation Framework</footer>
 
   <script>
-  // Keep the curated cards (including exports) and append new public catalog entries.
+  // Reuse curated links and exports only for decks in the live public catalog.
   const grid = document.querySelector('.hub-grid');
   const topics = document.querySelector('.hub-topics');
   const topicStatus = document.getElementById('topicStatus');
@@ -568,17 +568,27 @@
     topicStatus.textContent = '폴더를 불러오는 중…';
   }
   filterCards();
-  fetch('/catalog.json').then(response => {
+  fetch('/catalog.json', { cache: 'no-store' }).then(response => {
     if (!response.ok) throw new Error();
     return response.json();
   }).then(entries => {
+    if (!Array.isArray(entries) || !entries.every(entry =>
+      typeof entry?.slug === 'string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(entry.slug) &&
+      typeof entry.entry === 'string' && entry.entry.split('/').every(part => part && part !== '.' && part !== '..')
+    )) throw new Error('Invalid catalog');
+    const published = new Set(entries.map(entry => entry.slug));
+    for (const [slug, card] of known) {
+      if (!published.has(slug)) {
+        card.remove();
+        known.delete(slug);
+      }
+    }
     for (const entry of entries) {
       if (entry.folderId && entry.folderName) names.set(entry.folderId, entry.folderName);
     }
     for (const entry of entries) {
-      if (known.has(entry.slug) || !/^[a-z0-9][a-z0-9-]{1,62}$/.test(entry.slug)) continue;
+      if (known.has(entry.slug)) continue;
       const path = entry.entry.split('/');
-      if (path.some(segment => !segment || segment === '.' || segment === '..')) continue;
       const card = document.createElement('a');
       card.className = 'hub-card astryx-card';
       card.href = '/' + entry.slug + '/' + path.map(encodeURIComponent).join('/');

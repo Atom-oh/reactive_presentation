@@ -207,16 +207,27 @@ export async function api(path, method = 'GET', data) {
     sent = currentSession();
     return fetch(config.baseUrl + '/api/v1/' + path, {
       method, body, credentials: 'omit', redirect: 'error', headers: { ...headers, 'x-remarp-token': sent.id },
+      ...(method === 'DELETE' && { signal: AbortSignal.timeout(30000) }),
     });
   };
   let response = await send();
   if (response.status === 401) {
     await refresh(sent);
+    if (method === 'DELETE') throw new Error('로그인 정보가 갱신되었습니다. 삭제할 자료를 다시 확인하세요.');
     response = await send();
     if (response.status === 401) return invalidate(sent);
   }
   const result = response.status === 204 ? undefined : await response.json().catch(() => ({}));
   currentSession();
+  if (method === 'DELETE' && response.status !== 204) {
+    if (response.status === 409 && result?.code === 'stale_base') {
+      throw new Error('새 버전이 있어 삭제하지 않았습니다. 목록에서 최신 버전을 확인하고 다시 선택하세요.');
+    }
+    if (response.status === 403 || response.status === 404 || response.status === 409) {
+      throw new Error(messages[result?.code] || '권한과 자료 상태를 확인하세요.');
+    }
+    throw new Error('삭제 결과를 확인할 수 없습니다. 목록과 게시 주소를 확인하세요.');
+  }
   if (!response.ok) throw new Error(messages[result.code] || '요청을 처리하지 못했습니다. 목록을 새로 고쳐 확인하세요.');
   return result;
 }

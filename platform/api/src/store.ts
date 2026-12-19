@@ -111,6 +111,12 @@ export const headVidIs = (vid: string): DeckCondition => ({
   values: { ':cHeadVid': vid },
 });
 
+export const headRevIs = (rev: number): DeckCondition => ({
+  expression: '#cHeadRev = :cBaseRev',
+  names: { '#cHeadRev': 'headRev' },
+  values: { ':cBaseRev': rev },
+});
+
 export function allOf(...conds: DeckCondition[]): DeckCondition {
   return {
     expression: conds.map((c) => c.expression).join(' AND '),
@@ -301,7 +307,7 @@ export async function commitFirst(version: VersionItem, initial: FirstPublicatio
  */
 export async function commitHead(version: VersionItem, titleOverride?: string, change?: FolderChange): Promise<boolean> {
   const guard = allOf(
-    { expression: '#cHeadRev = :cBaseRev', names: { '#cHeadRev': 'headRev' }, values: { ':cBaseRev': version.rev - 1 } },
+    headRevIs(version.rev - 1),
     DECK_NOT_DELETED,
     DECK_NOT_TAKEN_DOWN,
     ...(change ? [change.guard] : []),

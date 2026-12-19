@@ -258,7 +258,8 @@ export async function cleanupDeletedDeck(account, slug, baseRev) {
   if (current.sub !== account.sub || current.isAdmin !== account.isAdmin) throw expired();
   const path = 'decks/' + slug;
   try {
-    await api(path, 'GET', undefined, { verifyDeletion: true });
+    const latest = await api(path, 'GET', undefined, { verifyDeletion: true });
+    if (latest?.slug !== slug || latest.headRev !== baseRev) throw new Error('자료 또는 버전이 변경되었습니다.');
     return false;
   } catch (error) {
     if (error.status !== 404) throw error;

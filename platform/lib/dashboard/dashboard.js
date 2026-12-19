@@ -251,7 +251,7 @@ function renderCleanupRetries() {
   $('cleanupRetries').replaceChildren();
   for (const [slug, rev] of pendingCleanup) {
     const retry = document.createElement('button');
-    retry.textContent = '/' + slug + ' / 버전 ' + rev + ' 공유 주소와 목록 정리 재시도';
+    retry.textContent = '/' + slug + ' / 버전 ' + rev + ' 삭제 상태 재확인 및 공유 주소와 목록 정리';
     retry.onclick = () => {
       if (retry.disabled || !retry.isConnected) return;
       retry.disabled = true;
@@ -269,8 +269,9 @@ async function recoverDeletion(slug, rev) {
   let notice;
   try {
     cleaned = await cleanupDeletedDeck(me, slug, rev);
-    notice = cleaned ? '공유 주소와 목록 정리를 완료했습니다.' : '자료가 남아 있습니다. 목록에서 다시 확인하세요.';
-    pendingCleanup.delete(slug);
+    // A timed-out request can commit after the first successful detail read.
+    notice = cleaned ? '공유 주소와 목록 정리를 완료했습니다.'
+      : '삭제 결과를 아직 확인할 수 없습니다. 잠시 후 게시 및 공동 편집에서 삭제 상태를 다시 확인하세요.';
   } catch (error) {
     if (!hasSession()) throw new Error('공유 주소와 목록 정리를 확인하지 못했습니다. 다시 로그인하세요.');
     notice = '공유 주소가 아직 열릴 수 있습니다. ';

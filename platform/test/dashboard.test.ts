@@ -164,11 +164,34 @@ describe('isolated dashboard sessions', () => {
     const session = await tab('first');
     const account = { sub: 'first', isAdmin: false };
     const request = vi.mocked(fetch);
-    request.mockClear().mockResolvedValueOnce(Response.json(account)).mockResolvedValueOnce(Response.json({}, { status }));
+    request.mockClear().mockResolvedValueOnce(Response.json(account))
+      .mockResolvedValueOnce(Response.json({ slug: 'demo', headRev: 2 }, { status }));
     const result = session.cleanupDeletedDeck(account, 'demo', 2);
     if (status === 200) await expect(result).resolves.toBe(false);
     else await expect(result).rejects.toThrow();
     expect(request.mock.calls.some(([, options]) => options?.method === 'DELETE')).toBe(false);
+  });
+
+  it('can recheck a late commit after GET 200 and only clean the original deleted version', async () => {
+    const session = await tab('first');
+    const account = { sub: 'first', isAdmin: false };
+    const request = vi.mocked(fetch);
+    const check = () => session.cleanupDeletedDeck(account, 'demo', 2);
+    request.mockClear()
+      .mockResolvedValueOnce(Response.json(account))
+      .mockResolvedValueOnce(Response.json({ slug: 'demo', headRev: 2 }))
+      .mockResolvedValueOnce(Response.json(account))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(check()).resolves.toBe(false);
+    expect(request).toHaveBeenCalledTimes(2);
+    await expect(check()).resolves.toBe(true);
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'DELETE').map(([url]) => url))
+      .toEqual([origin + '/api/v1/decks/demo/cleanup?baseRev=2']);
+    request.mockClear().mockResolvedValueOnce(Response.json(account))
+      .mockResolvedValueOnce(Response.json({ slug: 'demo', headRev: 3 }));
+    await expect(check()).rejects.toThrow('버전이 변경');
+    expect(request).toHaveBeenCalledTimes(2);
   });
 
   it('aborts cleanup when another tab switches accounts during the 404 check', async () => {

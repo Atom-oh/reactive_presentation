@@ -223,7 +223,9 @@ export async function api(path, method = 'GET', data, { verifyDeletion = false }
   let response = await send();
   if (response.status === 401) {
     await refresh(sent);
-    if (method === 'DELETE' || verifyDeletion) throw new Error('로그인 정보가 갱신되었습니다. 삭제할 자료를 다시 확인하세요.');
+    if (method === 'DELETE' || verifyDeletion) {
+      throw Object.assign(new Error('로그인 정보가 갱신되었습니다. 삭제할 자료를 다시 확인하세요.'), { status: 401 });
+    }
     response = await send();
     if (response.status === 401) return invalidate(sent);
   }
@@ -231,7 +233,7 @@ export async function api(path, method = 'GET', data, { verifyDeletion = false }
   currentSession();
   if (method === 'DELETE' && response.status !== 204) {
     if (path.includes('/cleanup?') && response.status === 404) {
-      throw new Error('정리 요청을 처리할 수 없습니다. 공유 주소와 목록을 확인하세요.');
+      throw Object.assign(new Error('정리 요청을 처리할 수 없습니다. 공유 주소와 목록을 확인하세요.'), { status: 404 });
     }
     if (response.status === 409 && result?.code === 'stale_base') {
       throw new Error('새 버전이 있어 삭제하지 않았습니다. 목록에서 최신 버전을 확인하고 다시 선택하세요.');

@@ -275,8 +275,10 @@ async function recoverDeletion(slug, rev) {
   } catch (error) {
     if (!hasSession()) throw new Error('공유 주소와 목록 정리를 확인하지 못했습니다. 다시 로그인하세요.');
     notice = '공유 주소가 아직 열릴 수 있습니다. ';
-    if (uncertainDeletion(error) || error instanceof TypeError || error.name === 'TimeoutError') {
-      notice += '게시 및 공동 편집에서 주소와 목록 정리를 다시 시도하세요.';
+    if (uncertainDeletion(error) || error instanceof TypeError || error.name === 'TimeoutError' ||
+        [401, 404, 408, 429].includes(error.status)) {
+      if (error.status === 404) notice += '정리 요청을 처리할 수 없습니다. ';
+      notice += '잠시 후 게시 및 공동 편집에서 삭제 상태를 다시 확인하세요.';
     } else {
       pendingCleanup.delete(slug);
       notice += error.message + ' 관리자에게 문의하세요.';

@@ -217,6 +217,7 @@ describe('authentication and dispatch', () => {
     ['PATCH', '/api/v1/decks/deck-a'],
     ['PUT', '/api/v1/decks/deck-a/editors'],
     ['DELETE', '/api/v1/decks/deck-a'],
+    ['DELETE', '/api/v1/decks/deck-a/cleanup'],
     ['POST', '/api/v1/decks/deck-a/takedown'],
     ['POST', '/api/v1/decks/deck-a/uploads'],
     ['POST', '/api/v1/decks/deck-a/versions'],
@@ -631,6 +632,68 @@ describe('DELETE /api/v1/decks/{slug}', () => {
     seedDeck({ slug: 'draft-c' });
   });
 
+  it.each(['', '-1', '+1', ' 1', '1.0', '1e0', '1,1', '9007199254740992'])('rejects invalid baseRev %j', async baseRev => {
+    const r = await call('DELETE', '/api/v1/decks/deck-a', { token: 'owner', query: { baseRev } });
+    expect(r.statusCode).toBe(400);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+  });
+
+  it('rejects a revision in the body instead of deleting unconditionally', async () => {
+    const r = await call('DELETE', '/api/v1/decks/deck-a', { token: 'owner', body: { baseRev: 0 } });
+    expect(r.statusCode).toBe(400);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+  });
+
+  it.each(['editor', 'stranger'])('checks %s permissions before revealing the head', async token => {
+    const r = await call('DELETE', '/api/v1/decks/deck-a', { token, query: { baseRev: '0' } });
+    expect(r.statusCode).toBe(403);
+    expect(r.json.headRev).toBeUndefined();
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+  });
+
+  it('accepts zero for an unpublished deck and the confirmed revision for an admin', async () => {
+    expect((await call('DELETE', '/api/v1/decks/draft-c', { token: 'owner', query: { baseRev: '0' } })).statusCode).toBe(204);
+    expect((await call('DELETE', '/api/v1/decks/deck-b', { token: 'admin', query: { baseRev: '1' } })).statusCode).toBe(204);
+    expect(decks.get('draft-c')?.deleted).toBe(true);
+    expect(decks.get('deck-b')?.deleted).toBe(true);
+  });
+
+  it.each(['0', '2', '9007199254740991'])('rejects mismatched baseRev %s before writing', async baseRev => {
+    const r = await call('DELETE', '/api/v1/decks/deck-a', { token: 'owner', query: { baseRev } });
+    expect(r).toMatchObject({ statusCode: 409, json: { code: 'stale_base', headRev: 1 } });
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+  });
+
+  it('protects a publish between the read and delete, including the first publish', async () => {
+    for (const slug of ['draft-c', 'deck-a']) {
+      const deck = decks.get(slug)!;
+      const next = { ...deck, headRev: deck.headRev + 1, headVid: 'v2-cccccccc' };
+      raceBeforeUpdate = () => decks.set(slug, next);
+      const r = await call('DELETE', '/api/v1/decks/' + slug, { token: 'owner', query: { baseRev: String(deck.headRev) } });
+      expect(r).toMatchObject({ statusCode: 409, json: { code: 'stale_base', headRev: next.headRev } });
+      expect(decks.get(slug)).toEqual(next);
+    }
+    expect(edgeMap.remove).not.toHaveBeenCalled();
+    expect(s3.commandCalls(PutObjectCommand)).toHaveLength(0);
+  });
+
+  it('reconciles a concurrent deletion and a subsequent retry without rewriting the tombstone', async () => {
+    raceBeforeUpdate = () => decks.set('deck-a', { ...decks.get('deck-a')!, deleted: true });
+    const request = { token: 'owner', query: { baseRev: '1' } };
+    expect((await call('DELETE', '/api/v1/decks/deck-a', request)).statusCode).toBe(204);
+    expect((await call('DELETE', '/api/v1/decks/deck-a', request)).statusCode).toBe(204);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(1);
+    expect(edgeMap.remove).toHaveBeenCalledTimes(2);
+    expect(lastCatalog().map(d => d.slug)).toEqual(['deck-b']);
+  });
+
+  it('keeps legacy deletion unconditional when baseRev is omitted', async () => {
+    raceBeforeUpdate = () => decks.set('deck-a', { ...decks.get('deck-a')!, headRev: 2 });
+    const r = await call('DELETE', '/api/v1/decks/deck-a', { token: 'owner' });
+    expect(r.statusCode).toBe(204);
+    expect(decks.get('deck-a')).toMatchObject({ headRev: 2, deleted: true });
+  });
+
   it('lets an admin delete someone else’s deck', async () => {
     const r = await call('DELETE', '/api/v1/decks/deck-a', { token: 'admin' });
     expect(r.statusCode).toBe(204);
@@ -670,14 +733,45 @@ describe('DELETE /api/v1/decks/{slug}', () => {
     expect(edgeMap.remove).not.toHaveBeenCalled();
   });
 
-  it('a retry after a failed KVS step leaves the key absent', async () => {
+  it('never writes a live deck or changes its route during cleanup', async () => {
+    const path = '/api/v1/decks/deck-a/cleanup';
+    const query = { baseRev: '1' };
+    for (const token of ['owner', 'admin']) {
+      expect(await call('DELETE', path, { token, query })).toMatchObject({ statusCode: 409, json: { code: 'not_deleted' } });
+    }
+    expect((await call('DELETE', path, { token: 'editor', query })).statusCode).toBe(403);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+    expect(edgeMap.remove).not.toHaveBeenCalled();
+    expect(s3.commandCalls(PutObjectCommand)).toHaveLength(0);
+  });
+
+  it('requires a matching deleted revision and owner or admin for cleanup', async () => {
+    decks.set('deck-a', { ...decks.get('deck-a')!, deleted: true });
+    const path = '/api/v1/decks/deck-a/cleanup';
+    const query = { baseRev: '1' };
+    expect((await call('DELETE', path, { token: 'owner' })).statusCode).toBe(400);
+    expect((await call('DELETE', path, { token: 'owner', query: { baseRev: '-1' } })).statusCode).toBe(400);
+    expect(await call('DELETE', path, { token: 'owner', query: { baseRev: '0' } })).toMatchObject({
+      statusCode: 409, json: { code: 'stale_base' },
+    });
+    expect((await call('DELETE', path, { token: 'editor', query })).statusCode).toBe(404);
+    expect(edgeMap.remove).not.toHaveBeenCalled();
+    expect((await call('DELETE', path, { token: 'admin', query })).statusCode).toBe(204);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+  });
+
+  it.each([[undefined, ''], ['1', ''], ['1', '/cleanup']])('reconciles after KVS failure and GET 404 with baseRev %s at %s', async (baseRev, suffix) => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const request = { token: 'owner', query: baseRev === undefined ? undefined : { baseRev } };
     kvs.set('deck-a', 'd:v1-aaaaaaaa');
     edgeMap.remove.mockRejectedValueOnce(new Error('kvs down'));
-    expect((await call('DELETE', '/api/v1/decks/deck-a', { token: 'owner' })).statusCode).toBe(500);
+    expect((await call('DELETE', '/api/v1/decks/deck-a', request)).statusCode).toBe(500);
     expect(decks.get('deck-a')!.deleted).toBe(true);
     expect(kvs.get('deck-a')).toBe('d:v1-aaaaaaaa');
-    expect((await call('DELETE', '/api/v1/decks/deck-a', { token: 'owner' })).statusCode).toBe(204);
+    expect((await call('GET', '/api/v1/decks/deck-a', { token: 'owner' })).statusCode).toBe(404);
+    expect((await call('DELETE', '/api/v1/decks/deck-a' + suffix, request)).statusCode).toBe(204);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(1);
+    expect(lastCatalog().map(d => d.slug)).toEqual(['deck-b']);
     expect(kvs.has('deck-a')).toBe(false);
     log.mockRestore();
   });
@@ -845,6 +939,24 @@ describe('customer listings', () => {
     expect((await call('DELETE', '/api/v1/decks/cust-a', { token: 'owner' })).statusCode).toBe(204);
     expect(edgeMap.remove).toHaveBeenCalledWith('cust-a');
     expect(customerCatalog('acme')).toEqual([]);
+  });
+
+  it('reflects deletion in the authenticated customer catalog and public listings independently', async () => {
+    edgeMap.get.mockImplementation(async key => key === 'acme' ? 'c:hash-a' : undefined);
+    seedDeck({ slug: 'cust-b', headRev: 1, headVid: 'v1-cccccccc', customer: 'acme' });
+    seedDeck({ slug: 'pub-b', headRev: 1, headVid: 'v1-dddddddd' });
+    const catalog = '/api/v1/customers/acme/catalog';
+    const owner = { token: 'owner' };
+    expect((await call('GET', catalog)).statusCode).toBe(401);
+    expect((await call('GET', catalog, owner)).json).toMatchObject([{ slug: 'cust-a' }, { slug: 'cust-b' }]);
+    expect((await call('DELETE', '/api/v1/decks/cust-a', owner)).statusCode).toBe(204);
+    expect((await call('GET', catalog, owner)).json).toEqual(customerCatalog('acme'));
+    expect(customerCatalog('acme')).toMatchObject([{ slug: 'cust-b' }]);
+    expect(lastCatalog().map(d => d.slug)).toEqual(['pub-a', 'pub-b']);
+    expect((await call('DELETE', '/api/v1/decks/pub-a', { token: 'admin' })).statusCode).toBe(204);
+    expect(lastCatalog().map(d => d.slug)).toEqual(['pub-b']);
+    expect(lastSitemapLocs()).not.toContain('https://presentation.atomai.click/pub-a/');
+    expect((await call('GET', catalog, owner)).json).toMatchObject([{ slug: 'cust-b' }]);
   });
 
   it('restoring a taken-down customer deck puts p:<customer>:<vid> and lists it again', async () => {

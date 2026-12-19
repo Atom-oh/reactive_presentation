@@ -1,6 +1,6 @@
 import { deckSlug } from './deck-name.js';
 import { isSilentMp4, motionLimit } from './motion.js';
-import { initialize, logout, api, hasSession } from './session.js';
+import { initialize, logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion } from './session.js';
 import { importSlides } from './import.js';
 
 const $ = id => document.getElementById(id);
@@ -115,6 +115,7 @@ async function refreshList() {
   const next = await api('workspace');
   customers = next.canPublish || me.isAdmin ? (await api('customers')).customers : [];
   workspace = next;
+  renderCleanupRetries();
   clearMotion();
   for (const id of ['drafts', 'decks', 'managed', 'clients', 'logoClient']) $(id).replaceChildren();
   for (const draft of workspace.drafts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) {
@@ -217,6 +218,126 @@ async function save() {
   return true;
 }
 
+function canDelete(account, deck) {
+  return !!account.sub && (account.isAdmin === true || deck.ownerSub === account.sub);
+}
+
+function confirmDeletion(deck, button) {
+  const dialog = $('deleteDialog');
+  $('deleteTitle').textContent = deck.title;
+  $('deleteAddress').textContent = deckPath(deck.slug, deck.customer);
+  $('deleteScope').textContent = '공개 범위 / ' + audience(deck.customer) +
+    (deck.takenDown ? ' (게시 중단)' : '') + ' / 버전 ' + deck.headRev;
+  $('cancelDelete').onclick = () => dialog.close();
+  $('confirmDelete').onclick = () => {
+    if (!dialog.open) return;
+    dialog.close();
+    run(() => deletePublished(deck, button));
+  };
+  dialog.showModal();
+}
+
+const pendingCleanup = new Map();
+
+function saveCleanupRetries() {
+  const key = 'cleanup:' + me.sub;
+  try {
+    if (pendingCleanup.size) sessionStorage.setItem(key, JSON.stringify([...pendingCleanup]));
+    else sessionStorage.removeItem(key);
+  } catch { /* Keep retries available in memory if tab storage is full. */ }
+}
+
+function renderCleanupRetries() {
+  $('cleanupRetries').replaceChildren();
+  for (const [slug, rev] of pendingCleanup) {
+    const retry = document.createElement('button');
+    retry.textContent = '/' + slug + ' / 버전 ' + rev + ' 삭제 상태 재확인 및 공유 주소와 목록 정리';
+    retry.onclick = () => {
+      if (retry.disabled || !retry.isConnected) return;
+      retry.disabled = true;
+      run(() => recoverDeletion(slug, rev));
+    };
+    $('cleanupRetries').append(retry);
+  }
+}
+
+async function recoverDeletion(slug, rev) {
+  message('삭제 상태와 공유 주소를 확인하고 있습니다…');
+  pendingCleanup.set(slug, rev);
+  saveCleanupRetries();
+  let cleaned = false;
+  let notice;
+  try {
+    cleaned = await cleanupDeletedDeck(me, slug, rev);
+    // A timed-out request can commit after the first successful detail read.
+    notice = cleaned ? '공유 주소와 목록 정리를 완료했습니다.'
+      : '삭제 결과를 아직 확인할 수 없습니다. 잠시 후 게시 및 공동 편집에서 삭제 상태를 다시 확인하세요.';
+  } catch (error) {
+    if (!hasSession()) throw new Error('공유 주소와 목록 정리를 확인하지 못했습니다. 다시 로그인하세요.');
+    notice = '공유 주소가 아직 열릴 수 있습니다. ';
+    if (uncertainDeletion(error) || error instanceof TypeError || error.name === 'TimeoutError' ||
+        [401, 404, 408, 429].includes(error.status)) {
+      if (error.status === 404) notice += '정리 요청을 처리할 수 없습니다. ';
+      notice += '잠시 후 게시 및 공동 편집에서 삭제 상태를 다시 확인하세요.';
+    } else {
+      pendingCleanup.delete(slug);
+      notice += error.message + ' 관리자에게 문의하세요.';
+    }
+  }
+  await showDeletionResult(slug, cleaned, notice);
+}
+
+async function deletePublished(deck, button) {
+  const path = 'decks/' + deck.slug;
+  const unknown = '삭제 결과를 확인할 수 없습니다. 목록과 게시 주소를 확인하세요.';
+  let sent = false;
+  let deleted = false;
+  let notice;
+  message('계정과 최신 버전을 확인하고 있습니다…');
+  try {
+    const account = await api('me');
+    if (account.sub !== me.sub || account.isAdmin !== me.isAdmin) {
+      location.reload();
+      return;
+    }
+    const latest = await api(path);
+    const fields = ['slug', 'ownerSub', 'headRev', 'headVid', 'title', 'customer', 'takenDown', 'folderId', 'updatedAt'];
+    if (!button.isConnected || $('history').hidden || !canDelete(account, latest) ||
+        fields.some(key => latest[key] !== deck[key])) {
+      throw new Error('자료 또는 권한이 변경되었습니다. 목록에서 다시 선택하세요.');
+    }
+    sent = true;
+    message('발표자료를 삭제하고 있습니다…');
+    await api(path + '?baseRev=' + deck.headRev, 'DELETE');
+    deleted = true;
+    notice = '「' + deck.title + '」 자료를 삭제했습니다.';
+  } catch (error) {
+    if (!hasSession()) throw new Error((sent ? unknown + ' ' : '') + '다시 로그인하세요.');
+    if (sent && uncertainDeletion(error)) return recoverDeletion(deck.slug, deck.headRev);
+    notice = error instanceof TypeError || error.name === 'TimeoutError'
+      ? '연결 문제로 삭제를 시작하지 못했습니다.' : error.message;
+  }
+  await showDeletionResult(deck.slug, deleted, notice);
+}
+
+async function showDeletionResult(slug, deleted, notice) {
+  if (deleted) pendingCleanup.delete(slug);
+  saveCleanupRetries();
+  try {
+    await refreshList();
+    if (deleted && workspace.decks.some(item => item.slug === slug)) {
+      workspace.decks = workspace.decks.filter(item => item.slug !== slug);
+      renderDecks();
+    }
+    show('list');
+  } catch {
+    $('app').hidden = true;
+    throw new Error(notice + ' 목록을 다시 불러오세요.');
+  }
+  message(notice, !deleted);
+  $('status').focus();
+}
+
 async function historyView(slug) {
   const deck = await api('decks/' + slug);
   const info = workspace.decks.find(item => item.slug === slug);
@@ -264,6 +385,14 @@ async function historyView(slug) {
       await historyView(slug);
     });
     $('deckActions').append(toggle);
+  }
+  if (deck.slug === slug && Number.isSafeInteger(deck.headRev) && deck.headRev > 0 &&
+      canDelete(me, deck) && (info?.owned || me.isAdmin)) {
+    const remove = document.createElement('button');
+    remove.className = 'danger';
+    remove.textContent = '발표자료 삭제';
+    remove.onclick = () => confirmDeletion(deck, remove);
+    $('deckActions').append(remove);
   }
   for (const version of deck.versions.sort((a, b) => b.rev - a.rev)) {
     const row = document.createElement('div');
@@ -675,6 +804,12 @@ run(async () => {
   baseUrl = start.baseUrl;
   openCustomers = start.openCustomers;
   me = await api('me');
+  try {
+    for (const [slug, rev] of JSON.parse(sessionStorage.getItem('cleanup:' + me.sub) || '[]')) {
+      if (typeof slug === 'string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug) &&
+          Number.isSafeInteger(rev) && rev > 0) pendingCleanup.set(slug, rev);
+    }
+  } catch { /* Ignore an unreadable tab-local retry list. */ }
   $('name').textContent = me.name;
   $('home').href = baseUrl;
   $('logout').hidden = false;

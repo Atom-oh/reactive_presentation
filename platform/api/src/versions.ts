@@ -5,7 +5,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { canPublishAtAll, type Caller } from './auth.js';
 import { httpStatus, s3 } from './aws-clients.js';
 import { contentTypeFor } from './content-type.js';
-import { canEdit, forbidden, loadVisibleDeck, notFound } from './deck-access.js';
+import { canEdit, forbidden, loadVisibleDeck, notFound, staleBase } from './deck-access.js';
 import { reconcileRoute } from './deck-route.js';
 import { isDeckRelativePath } from './decks.js';
 import { requiredEnv } from './env.js';
@@ -49,7 +49,6 @@ const byCodeUnit = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 const tooLarge = (message: string) => new HttpError(413, 'too_large', message);
 const badPath = (path: string) => new HttpError(400, 'bad_path', `bad path: ${JSON.stringify(path)}`);
-const staleBase = (headRev: number) => new HttpError(409, 'stale_base', 'base revision is not the head', { headRev });
 
 function envLimit(name: string, fallback: number): number {
   const n = Number(process.env[name] || NaN);

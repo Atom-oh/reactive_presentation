@@ -6,7 +6,7 @@ import { canPublishAtAll } from './auth.js';
 import { cognito, s3 } from './aws-clients.js';
 import { isCustomerValue } from './customer.js';
 import { reconcileRoute } from './deck-route.js';
-import { canEdit, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound } from './deck-access.js';
+import { canEdit, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound, staleBase } from './deck-access.js';
 import type { EdgeMap } from './edge-map.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
@@ -21,6 +21,7 @@ import {
   editorsUnchanged,
   getDeck,
   getVersion,
+  headRevIs,
   listUndeletedDecks,
   listVersions,
   putNewDeck,
@@ -217,12 +218,33 @@ export async function putEditors({ caller, params, body }: RouteContext): Promis
 }
 
 /** Idempotent (R15): the owner or an admin may repeat it, so a retry clears a key a failed reconcile left. */
-export async function deleteDeck({ caller, params, deps }: RouteContext): Promise<RouteResult> {
+export async function deleteDeck({ caller, params, query, body, deps }: RouteContext, cleanupOnly = false): Promise<RouteResult> {
   if (!validateSlug(params.slug).ok) throw notFound();
   const deck = await getDeck(params.slug);
   if (!deck) throw notFound();
   if (!isOwner(deck, caller) && !caller.isAdmin) throw deck.deleted ? notFound() : forbidden();
-  if (!deck.deleted) await updateDeck(deck.slug, { deleted: true, updatedAt: new Date().toISOString() });
+  if (body !== undefined) throw badRequest('DELETE expects no body');
+  const baseRev = query.baseRev === undefined ? undefined : Number(query.baseRev);
+  if (query.baseRev !== undefined && (!/^\d+$/.test(query.baseRev) || !Number.isSafeInteger(baseRev))) {
+    throw badRequest('invalid baseRev');
+  }
+  if (cleanupOnly) {
+    if (baseRev === undefined) throw badRequest('baseRev is required for cleanup');
+    if (deck.deleted !== true) throw new HttpError(409, 'not_deleted');
+    if (baseRev !== deck.headRev) throw staleBase(deck.headRev);
+  } else if (!deck.deleted) {
+    if (baseRev !== undefined && baseRev !== deck.headRev) throw staleBase(deck.headRev);
+    const guard = baseRev === undefined ? undefined : allOf(DECK_NOT_DELETED, headRevIs(baseRev));
+    try {
+      await updateDeck(deck.slug, { deleted: true, updatedAt: new Date().toISOString() }, guard);
+    } catch (error) {
+      if (!(error instanceof HttpError && error.code === 'conflict')) throw error;
+      const latest = await getDeck(deck.slug);
+      if (!latest) throw notFound();
+      // A concurrent deletion still needs reconciliation, even if its response was lost.
+      if (!latest.deleted) throw staleBase(latest.headRev);
+    }
+  }
   await reconcileRoute(deck.slug, deps);
   await publishListings(deps.edgeMap);
   return { status: 204 };

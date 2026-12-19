@@ -973,7 +973,7 @@ describe('POST /api/v1/admin/static', () => {
   });
 });
 
-it('publishes and replaces legacy and HTML v1 decks through the CLI, API and viewer router', async () => {
+it('publishes, replaces and removes decks through the CLI, API and viewer router', async () => {
   vi.stubEnv('PUBLISHER_GROUP', 'publishers');
   ddb.on(PutCommand).callsFake(async ({ Item }) => {
     decks.set(Item.slug, structuredClone(Item));
@@ -1054,6 +1054,23 @@ it('publishes and replaces legacy and HTML v1 decks through the CLI, API and vie
         expect(await read(url + 'images/logo.svg', customer)).toBe(previous);
         expect(decks.get(slug)?.headRev).toBe(2);
       }
+      const prefix = customer ? '/' + customer : '';
+      const slug = (customer ?? 'public') + '-legacy';
+      const url = prefix + '/' + slug + '/';
+      const keep = prefix + '/' + (customer ?? 'public') + '-v1/';
+      const before = await read(keep, customer);
+      expect(before).toBeDefined();
+      const remove = req('DELETE', '/api/v1/decks/' + slug, 'publisher', undefined);
+      expect((await handle({ ...remove, queryStringParameters: { baseRev: '1' } })).statusCode).toBe(409);
+      expect(await read(url, customer)).toContain('slide-framework.js');
+      expect((await handle({ ...remove, queryStringParameters: { baseRev: '2' } })).statusCode).toBe(204);
+      for (const path of ['', 'index.html', 'images/logo.svg']) {
+        expect(await read(url + path, customer)).toBeUndefined();
+      }
+      expect(await read(keep, customer)).toBe(before);
+      const catalog = customer ? await read(prefix + '/catalog.json', customer) : objects.get('meta/catalog.json')?.body;
+      expect(catalog).not.toContain(slug);
+      expect(catalog).toContain((customer ?? 'public') + '-v1');
     }
   } finally {
     cli.close();

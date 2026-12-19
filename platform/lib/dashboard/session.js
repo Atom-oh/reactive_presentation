@@ -193,7 +193,7 @@ const messages = {
   bad_request: '입력 내용을 확인하세요. 슬라이드는 1~300장까지 지원합니다.',
 };
 
-export async function api(path, method = 'GET', data) {
+export async function api(path, method = 'GET', data, { verifyDeletion = false } = {}) {
   const saved = currentSession();
   if (saved.expires <= Date.now() + 60000) await refresh(saved);
   const body = JSON.stringify(data);
@@ -203,20 +203,69 @@ export async function api(path, method = 'GET', data) {
     headers['x-amz-content-sha256'] = Array.from(await hash(body), b => b.toString(16).padStart(2, '0')).join('');
   }
   let sent;
-  const send = () => {
+  const send = async () => {
     sent = currentSession();
-    return fetch(config.baseUrl + '/api/v1/' + path, {
-      method, body, credentials: 'omit', redirect: 'error', headers: { ...headers, 'x-remarp-token': sent.id },
-    });
+    const options = {
+      method, body, credentials: 'omit', headers: { ...headers, 'x-remarp-token': sent.id },
+      // Manual redirects distinguish a 3xx from a lost DELETE response without following it.
+      redirect: method === 'DELETE' ? 'manual' : 'error',
+      ...(method === 'DELETE' || verifyDeletion ? { signal: AbortSignal.timeout(30000) } : {}),
+    };
+    try {
+      return await fetch(config.baseUrl + '/api/v1/' + path, options);
+    } catch (error) {
+      if (method === 'DELETE' && (error instanceof TypeError || error.name === 'TimeoutError')) {
+        throw Object.assign(new Error('삭제 응답을 받지 못했습니다.'), { lostResponse: true });
+      }
+      throw error;
+    }
   };
   let response = await send();
   if (response.status === 401) {
     await refresh(sent);
+    if (method === 'DELETE' || verifyDeletion) {
+      throw Object.assign(new Error('로그인 정보가 갱신되었습니다. 삭제할 자료를 다시 확인하세요.'), { status: 401 });
+    }
     response = await send();
     if (response.status === 401) return invalidate(sent);
   }
   const result = response.status === 204 ? undefined : await response.json().catch(() => ({}));
   currentSession();
-  if (!response.ok) throw new Error(messages[result.code] || '요청을 처리하지 못했습니다. 목록을 새로 고쳐 확인하세요.');
+  if (method === 'DELETE' && response.status !== 204) {
+    if (path.includes('/cleanup?') && response.status === 404) {
+      throw Object.assign(new Error('정리 요청을 처리할 수 없습니다. 공유 주소와 목록을 확인하세요.'), { status: 404 });
+    }
+    if (response.status === 409 && result?.code === 'stale_base') {
+      throw new Error('새 버전이 있어 삭제하지 않았습니다. 목록에서 최신 버전을 확인하고 다시 선택하세요.');
+    }
+    if (response.status === 403 || response.status === 404 || response.status === 409) {
+      throw new Error(messages[result?.code] || '권한과 자료 상태를 확인하세요.');
+    }
+    throw Object.assign(new Error('삭제 결과를 확인할 수 없습니다. 목록과 게시 주소를 확인하세요.'), { status: response.status });
+  }
+  if (!response.ok) {
+    throw Object.assign(new Error(messages[result?.code] || '요청을 처리하지 못했습니다. 목록을 새로 고쳐 확인하세요.'), {
+      status: response.status,
+    });
+  }
   return result;
+}
+
+export function uncertainDeletion(error) {
+  return error.status >= 500 && error.status < 600 || error.lostResponse === true;
+}
+
+export async function cleanupDeletedDeck(account, slug, baseRev) {
+  const current = await api('me', 'GET', undefined, { verifyDeletion: true });
+  if (current.sub !== account.sub || current.isAdmin !== account.isAdmin) throw expired();
+  const path = 'decks/' + slug;
+  try {
+    const latest = await api(path, 'GET', undefined, { verifyDeletion: true });
+    if (latest?.slug !== slug || latest.headRev !== baseRev) throw new Error('자료 또는 버전이 변경되었습니다.');
+    return false;
+  } catch (error) {
+    if (error.status !== 404) throw error;
+  }
+  await api(path + '/cleanup?baseRev=' + baseRev, 'DELETE');
+  return true;
 }

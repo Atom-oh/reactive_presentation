@@ -53,6 +53,7 @@ export const routes: Route[] = [
   { method: 'GET', path: '/api/v1/decks/{slug}', run: getDeckDetail },
   { method: 'PATCH', path: '/api/v1/decks/{slug}', run: patchDeck },
   { method: 'DELETE', path: '/api/v1/decks/{slug}', run: deleteDeck },
+  { method: 'DELETE', path: '/api/v1/decks/{slug}/cleanup', run: ctx => deleteDeck(ctx, true) },
   { method: 'GET', path: '/api/v1/decks/{slug}/files', run: getDeckFiles },
   { method: 'PUT', path: '/api/v1/decks/{slug}/editors', run: putEditors },
   { method: 'POST', path: '/api/v1/decks/{slug}/takedown', run: takedownDeck },

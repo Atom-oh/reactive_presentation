@@ -225,7 +225,7 @@ function confirmDeletion(deck, button) {
   const dialog = $('deleteDialog');
   $('deleteTitle').textContent = deck.title;
   $('deleteAddress').textContent = deckPath(deck.slug, deck.customer);
-  $('deleteScope').textContent = '공개 범위 · ' + audience(deck.customer) +
+  $('deleteScope').textContent = '공개 범위 / ' + audience(deck.customer) +
     (deck.takenDown ? ' (게시 중단)' : '') + ' / 버전 ' + deck.headRev;
   $('cancelDelete').onclick = () => dialog.close();
   $('confirmDelete').onclick = () => {

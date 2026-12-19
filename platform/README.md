@@ -183,6 +183,8 @@ platform/cli/remarp --base-url <base> publish ./my-deck-rev3 --slug my-deck --ov
 Deleting a deck (`DELETE /api/v1/decks/<slug>`, by its owner or an admin) is permanent in phase 1: the deck stops being served, and its slug cannot be used for a new deck.
 Send `DELETE /api/v1/decks/<slug>?baseRev=N` with no body and the confirmed `headRev` as a nonnegative safe integer. A malformed revision returns 400. A newer or different live head returns 409 `stale_base` with the current `headRev`. Refetch and reconfirm before deleting. Success returns 204. Retrying a completed deletion reconciles routing and listings. Legacy requests that omit `baseRev` delete without a revision check.
 
+After a 5xx or lost deletion response, recheck the account and GET the same deck. Only after a 404, send a bodyless `DELETE /api/v1/decks/<slug>/cleanup?baseRev=N` with the original revision. This endpoint only reconciles routing and listings for an already deleted deck. It returns 204 on success, 400 for missing or invalid revisions, 409 `not_deleted` for live decks and 409 `stale_base` for a mismatched deleted revision. Never fall back to the original DELETE for cleanup.
+
 Admin-only import of this repository (the 13 decks linked from the hub, the static prefixes, `robots.txt` and the temporary hub page):
 
 ```bash

@@ -218,7 +218,7 @@ export async function putEditors({ caller, params, body }: RouteContext): Promis
 }
 
 /** Idempotent (R15): the owner or an admin may repeat it, so a retry clears a key a failed reconcile left. */
-export async function deleteDeck({ caller, params, query, body, deps }: RouteContext): Promise<RouteResult> {
+export async function deleteDeck({ caller, params, query, body, deps }: RouteContext, cleanupOnly = false): Promise<RouteResult> {
   if (!validateSlug(params.slug).ok) throw notFound();
   const deck = await getDeck(params.slug);
   if (!deck) throw notFound();
@@ -228,7 +228,11 @@ export async function deleteDeck({ caller, params, query, body, deps }: RouteCon
   if (query.baseRev !== undefined && (!/^\d+$/.test(query.baseRev) || !Number.isSafeInteger(baseRev))) {
     throw badRequest('invalid baseRev');
   }
-  if (!deck.deleted) {
+  if (cleanupOnly) {
+    if (baseRev === undefined) throw badRequest('baseRev is required for cleanup');
+    if (deck.deleted !== true) throw new HttpError(409, 'not_deleted');
+    if (baseRev !== deck.headRev) throw staleBase(deck.headRev);
+  } else if (!deck.deleted) {
     if (baseRev !== undefined && baseRev !== deck.headRev) throw staleBase(deck.headRev);
     const guard = baseRev === undefined ? undefined : allOf(DECK_NOT_DELETED, headRevIs(baseRev));
     try {

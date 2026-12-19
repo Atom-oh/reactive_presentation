@@ -109,6 +109,80 @@ describe('isolated dashboard sessions', () => {
     await expect(remove()).resolves.toBeUndefined();
   });
 
+  it('only considers a failed DELETE transport or 5xx eligible for recovery', async () => {
+    const session = await tab('first');
+    const request = vi.mocked(fetch);
+    const remove = () => session.api('decks/demo?baseRev=2', 'DELETE').catch(session.uncertainDeletion);
+    for (const status of [200, 202, 301, 307, 401, 403, 404, 409, 429, 500, 503]) {
+      request.mockResolvedValueOnce(new Response(null, { status }));
+      expect(await remove()).toBe(status >= 500);
+    }
+    request.mockRejectedValueOnce(new DOMException('cancel', 'AbortError'));
+    expect(await remove()).toBe(false);
+    request.mockRejectedValueOnce(new TypeError('connection lost'));
+    expect(await remove()).toBe(true);
+    expect(request).toHaveBeenLastCalledWith(origin + '/api/v1/decks/demo?baseRev=2',
+      expect.objectContaining({ redirect: 'manual' }));
+    vi.setSystemTime(Date.now() + hour);
+    renew.mockRejectedValueOnce(new TypeError('token server offline'));
+    request.mockClear();
+    expect(await remove()).toBe(false);
+    expect(request.mock.calls.some(([, options]) => options?.method === 'DELETE')).toBe(false);
+  });
+
+  it('stops at a cleanup 404 without falling back to a normal DELETE', async () => {
+    const session = await tab('first');
+    const account = { sub: 'first', isAdmin: false };
+    const request = vi.mocked(fetch);
+    request.mockClear()
+      .mockResolvedValueOnce(Response.json(account))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    await expect(session.cleanupDeletedDeck(account, 'demo', 2)).rejects.toThrow('정리 요청');
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(request).toHaveBeenLastCalledWith(origin + '/api/v1/decks/demo/cleanup?baseRev=2',
+      expect.objectContaining({ method: 'DELETE' }));
+  });
+
+  it('sends only a cleanup request for the same account and missing revision', async () => {
+    const session = await tab('first');
+    const account = { sub: 'first', isAdmin: false };
+    const request = vi.mocked(fetch);
+    request.mockClear()
+      .mockResolvedValueOnce(Response.json(account))
+      .mockResolvedValueOnce(Response.json({ code: 'not_found' }, { status: 404 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(session.cleanupDeletedDeck(account, 'demo', 2)).resolves.toBe(true);
+    expect(request.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [origin + '/api/v1/me', 'GET'],
+      [origin + '/api/v1/decks/demo', 'GET'],
+      [origin + '/api/v1/decks/demo/cleanup?baseRev=2', 'DELETE'],
+    ]);
+  });
+
+  it.each([200, 401, 403, 503])('never retries deletion after a detail response of %s', async status => {
+    const session = await tab('first');
+    const account = { sub: 'first', isAdmin: false };
+    const request = vi.mocked(fetch);
+    request.mockClear().mockResolvedValueOnce(Response.json(account)).mockResolvedValueOnce(Response.json({}, { status }));
+    const result = session.cleanupDeletedDeck(account, 'demo', 2);
+    if (status === 200) await expect(result).resolves.toBe(false);
+    else await expect(result).rejects.toThrow();
+    expect(request.mock.calls.some(([, options]) => options?.method === 'DELETE')).toBe(false);
+  });
+
+  it('aborts cleanup when another tab switches accounts during the 404 check', async () => {
+    const session = await tab('first');
+    const account = { sub: 'first', isAdmin: false };
+    const request = vi.mocked(fetch);
+    request.mockClear().mockResolvedValueOnce(Response.json(account)).mockImplementationOnce(async () => {
+      shared.set(key, JSON.stringify({ ...saved(), sub: 'other', login: 'new' }));
+      return Response.json({ code: 'not_found' }, { status: 404 });
+    });
+    await expect(session.cleanupDeletedDeck(account, 'demo', 2)).rejects.toThrow('만료');
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it('renews hourly through a 12-hour day and restores a window without extending the 30-day limit', async () => {
     const start = Date.now();
     const deadline = start + 30 * 24 * hour;

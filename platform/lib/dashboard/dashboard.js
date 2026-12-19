@@ -1,6 +1,6 @@
 import { deckSlug } from './deck-name.js';
 import { isSilentMp4, motionLimit } from './motion.js';
-import { initialize, logout, api, hasSession } from './session.js';
+import { initialize, logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion } from './session.js';
 import { importSlides } from './import.js';
 
 const $ = id => document.getElementById(id);
@@ -115,6 +115,7 @@ async function refreshList() {
   const next = await api('workspace');
   customers = next.canPublish || me.isAdmin ? (await api('customers')).customers : [];
   workspace = next;
+  renderCleanupRetries();
   clearMotion();
   for (const id of ['drafts', 'decks', 'managed', 'clients', 'logoClient']) $(id).replaceChildren();
   for (const draft of workspace.drafts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) {
@@ -236,6 +237,53 @@ function confirmDeletion(deck, button) {
   dialog.showModal();
 }
 
+const pendingCleanup = new Map();
+
+function saveCleanupRetries() {
+  const key = 'cleanup:' + me.sub;
+  try {
+    if (pendingCleanup.size) sessionStorage.setItem(key, JSON.stringify([...pendingCleanup]));
+    else sessionStorage.removeItem(key);
+  } catch { /* Keep retries available in memory if tab storage is full. */ }
+}
+
+function renderCleanupRetries() {
+  $('cleanupRetries').replaceChildren();
+  for (const [slug, rev] of pendingCleanup) {
+    const retry = document.createElement('button');
+    retry.textContent = '/' + slug + ' / 버전 ' + rev + ' 공유 주소와 목록 정리 재시도';
+    retry.onclick = () => {
+      if (retry.disabled || !retry.isConnected) return;
+      retry.disabled = true;
+      run(() => recoverDeletion(slug, rev));
+    };
+    $('cleanupRetries').append(retry);
+  }
+}
+
+async function recoverDeletion(slug, rev) {
+  message('삭제 상태와 공유 주소를 확인하고 있습니다…');
+  pendingCleanup.set(slug, rev);
+  saveCleanupRetries();
+  let cleaned = false;
+  let notice;
+  try {
+    cleaned = await cleanupDeletedDeck(me, slug, rev);
+    notice = cleaned ? '공유 주소와 목록 정리를 완료했습니다.' : '자료가 남아 있습니다. 목록에서 다시 확인하세요.';
+    pendingCleanup.delete(slug);
+  } catch (error) {
+    if (!hasSession()) throw new Error('공유 주소와 목록 정리를 확인하지 못했습니다. 다시 로그인하세요.');
+    notice = '공유 주소가 아직 열릴 수 있습니다. ';
+    if (uncertainDeletion(error) || error instanceof TypeError || error.name === 'TimeoutError') {
+      notice += '게시 및 공동 편집에서 주소와 목록 정리를 다시 시도하세요.';
+    } else {
+      pendingCleanup.delete(slug);
+      notice += error.message + ' 관리자에게 문의하세요.';
+    }
+  }
+  await showDeletionResult(slug, cleaned, notice);
+}
+
 async function deletePublished(deck, button) {
   const path = 'decks/' + deck.slug;
   const unknown = '삭제 결과를 확인할 수 없습니다. 목록과 게시 주소를 확인하세요.';
@@ -262,15 +310,20 @@ async function deletePublished(deck, button) {
     notice = '「' + deck.title + '」 자료를 삭제했습니다.';
   } catch (error) {
     if (!hasSession()) throw new Error((sent ? unknown + ' ' : '') + '다시 로그인하세요.');
+    if (sent && uncertainDeletion(error)) return recoverDeletion(deck.slug, deck.headRev);
     notice = error instanceof TypeError || error.name === 'TimeoutError'
-      ? (sent ? unknown : '연결 문제로 삭제를 시작하지 못했습니다.') : error.message;
+      ? '연결 문제로 삭제를 시작하지 못했습니다.' : error.message;
   }
+  await showDeletionResult(deck.slug, deleted, notice);
+}
 
-  // Even a lost response can follow a committed deletion. Only retry the read.
+async function showDeletionResult(slug, deleted, notice) {
+  if (deleted) pendingCleanup.delete(slug);
+  saveCleanupRetries();
   try {
     await refreshList();
-    if (deleted && workspace.decks.some(item => item.slug === deck.slug)) {
-      workspace.decks = workspace.decks.filter(item => item.slug !== deck.slug);
+    if (deleted && workspace.decks.some(item => item.slug === slug)) {
+      workspace.decks = workspace.decks.filter(item => item.slug !== slug);
       renderDecks();
     }
     show('list');
@@ -748,6 +801,12 @@ run(async () => {
   baseUrl = start.baseUrl;
   openCustomers = start.openCustomers;
   me = await api('me');
+  try {
+    for (const [slug, rev] of JSON.parse(sessionStorage.getItem('cleanup:' + me.sub) || '[]')) {
+      if (typeof slug === 'string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug) &&
+          Number.isSafeInteger(rev) && rev > 0) pendingCleanup.set(slug, rev);
+    }
+  } catch { /* Ignore an unreadable tab-local retry list. */ }
   $('name').textContent = me.name;
   $('home').href = baseUrl;
   $('logout').hidden = false;

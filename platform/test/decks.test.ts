@@ -217,6 +217,7 @@ describe('authentication and dispatch', () => {
     ['PATCH', '/api/v1/decks/deck-a'],
     ['PUT', '/api/v1/decks/deck-a/editors'],
     ['DELETE', '/api/v1/decks/deck-a'],
+    ['DELETE', '/api/v1/decks/deck-a/cleanup'],
     ['POST', '/api/v1/decks/deck-a/takedown'],
     ['POST', '/api/v1/decks/deck-a/uploads'],
     ['POST', '/api/v1/decks/deck-a/versions'],
@@ -732,7 +733,34 @@ describe('DELETE /api/v1/decks/{slug}', () => {
     expect(edgeMap.remove).not.toHaveBeenCalled();
   });
 
-  it.each([undefined, '1'])('reconciles after KVS failure and GET 404 with baseRev %s', async baseRev => {
+  it('never writes a live deck or changes its route during cleanup', async () => {
+    const path = '/api/v1/decks/deck-a/cleanup';
+    const query = { baseRev: '1' };
+    for (const token of ['owner', 'admin']) {
+      expect(await call('DELETE', path, { token, query })).toMatchObject({ statusCode: 409, json: { code: 'not_deleted' } });
+    }
+    expect((await call('DELETE', path, { token: 'editor', query })).statusCode).toBe(403);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+    expect(edgeMap.remove).not.toHaveBeenCalled();
+    expect(s3.commandCalls(PutObjectCommand)).toHaveLength(0);
+  });
+
+  it('requires a matching deleted revision and owner or admin for cleanup', async () => {
+    decks.set('deck-a', { ...decks.get('deck-a')!, deleted: true });
+    const path = '/api/v1/decks/deck-a/cleanup';
+    const query = { baseRev: '1' };
+    expect((await call('DELETE', path, { token: 'owner' })).statusCode).toBe(400);
+    expect((await call('DELETE', path, { token: 'owner', query: { baseRev: '-1' } })).statusCode).toBe(400);
+    expect(await call('DELETE', path, { token: 'owner', query: { baseRev: '0' } })).toMatchObject({
+      statusCode: 409, json: { code: 'stale_base' },
+    });
+    expect((await call('DELETE', path, { token: 'editor', query })).statusCode).toBe(404);
+    expect(edgeMap.remove).not.toHaveBeenCalled();
+    expect((await call('DELETE', path, { token: 'admin', query })).statusCode).toBe(204);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+  });
+
+  it.each([[undefined, ''], ['1', ''], ['1', '/cleanup']])('reconciles after KVS failure and GET 404 with baseRev %s at %s', async (baseRev, suffix) => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const request = { token: 'owner', query: baseRev === undefined ? undefined : { baseRev } };
     kvs.set('deck-a', 'd:v1-aaaaaaaa');
@@ -741,7 +769,7 @@ describe('DELETE /api/v1/decks/{slug}', () => {
     expect(decks.get('deck-a')!.deleted).toBe(true);
     expect(kvs.get('deck-a')).toBe('d:v1-aaaaaaaa');
     expect((await call('GET', '/api/v1/decks/deck-a', { token: 'owner' })).statusCode).toBe(404);
-    expect((await call('DELETE', '/api/v1/decks/deck-a', request)).statusCode).toBe(204);
+    expect((await call('DELETE', '/api/v1/decks/deck-a' + suffix, request)).statusCode).toBe(204);
     expect(ddb.commandCalls(UpdateCommand)).toHaveLength(1);
     expect(lastCatalog().map(d => d.slug)).toEqual(['deck-b']);
     expect(kvs.has('deck-a')).toBe(false);

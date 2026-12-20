@@ -138,7 +138,7 @@ button:disabled, .button:has(:disabled) {
   cursor: not-allowed;
 }
 .primary { background: var(--color-accent); color: var(--color-background-surface); border-color: transparent; }
-.primary:hover { background: var(--color-text-blue); }
+.primary:not(:disabled):hover { background: var(--color-text-blue); }
 .card, .grid, dialog, .signed-out main {
   background: var(--color-background-card);
   border: thin solid var(--color-border);

@@ -48,9 +48,10 @@ function show(view) {
   window.scrollTo(0, 0);
 }
 
-function card(parent, label, title, detail, action) {
+function card(parent, label, title, detail, action, status = '') {
   const button = document.createElement('button');
   button.className = 'card';
+  if (status) button.classList.add(status);
   for (const [tag, text] of [['small', label], ['h3', title], ['p', detail]]) {
     const el = document.createElement(tag);
     el.textContent = text;
@@ -103,9 +104,10 @@ function renderDecks() {
     const role = deck.owned ? '소유자' : deck.editable ? '편집자' : '관리자';
     const topic = workspace.folders?.find(item => item.id === deck.folderId);
     const scope = topic && !deck.customer ? '공개 / ' + topic.name : audience(deck.customer);
-    const state = deck.takenDown ? '게시 중단' : deck.headRev ? scope : '게시 대기';
+    const [state, status] = deck.takenDown ? ['게시 중단', 'withdrawn']
+      : deck.headRev ? [scope, 'published'] : ['게시 대기', 'pending'];
     card(deck.editable ? 'decks' : 'managed', role + ' / ' + state, deck.title,
-      '/' + deck.slug + ' / 버전 ' + deck.headRev, () => historyView(deck.slug));
+      '/' + deck.slug + ' / 버전 ' + deck.headRev, () => historyView(deck.slug), status);
   }
   if (!$('decks').childElementCount) $('decks').textContent = '표시할 발표자료가 없습니다.';
   $('other').hidden = !$('managed').childElementCount;
@@ -399,6 +401,7 @@ async function historyView(slug) {
     row.className = 'row card';
     const date = document.createElement('span');
     const current = version.rev === deck.headRev;
+    if (current) row.classList.add('current');
     date.textContent = (current ? '현재 / ' : '') + '버전 ' + version.rev + ' / ' + new Date(version.createdAt).toLocaleString('ko-KR');
     row.append(date);
     if (!current && workspace.canPublish && info.editable && !deck.takenDown) {

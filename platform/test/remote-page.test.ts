@@ -29,13 +29,14 @@ async function phone() {
     className = '';
     scrollTop = 0;
     disabled = false;
+    hidden = false;
     attributes = new Map<string, string>();
     appendChild = vi.fn();
     replaceChildren = vi.fn();
     scrollIntoView = vi.fn();
     setAttribute = vi.fn((name: string, value: string) => { this.attributes.set(name, value); });
     getAttribute(name: string) { return this.attributes.get(name); }
-    removeAttribute = vi.fn();
+    removeAttribute(name: string) { this.attributes.delete(name); }
   }
   const elements = new Map<string, Element>();
   function element(id: string) {
@@ -45,6 +46,8 @@ async function phone() {
   const buttons = ['go', 'prev', 'first', 'black', 'timer'].map(element);
   element('go').setAttribute('data-c', 'next');
   element('prev').setAttribute('data-c', 'prev');
+  element('first').setAttribute('data-c', 'first');
+  element('black').setAttribute('data-c', 'blackout');
   element('noteText').parentElement = element('notes');
   const document = {
     getElementById: element, addEventListener: vi.fn(),
@@ -52,9 +55,10 @@ async function phone() {
     createTextNode: vi.fn(), createElement: () => new Element(),
     scrollingElement: element('page'),
   };
+  const vibrate = vi.fn();
   runInNewContext(script, {
     location: { hash: '#' + hash }, history: { replaceState: vi.fn() }, document,
-    navigator: { userAgent: 'Android' }, URLSearchParams, TextEncoder, TextDecoder,
+    navigator: { userAgent: 'Android', vibrate }, URLSearchParams, TextEncoder, TextDecoder,
     atob, btoa, crypto: webcrypto, setInterval: vi.fn(), setTimeout: vi.fn(), clearTimeout: vi.fn(),
     WebSocket: class { constructor() { return socket; } },
     getComputedStyle: (node: Element) => ({ overflowY: node === element('notes') ? 'auto' : 'visible' }),
@@ -93,8 +97,85 @@ async function phone() {
     page.scrollTop += scroll;
     card.dispatchEvent(Object.assign(new Event('touchend'), { changedTouches: [{ clientX: 200 + dx, clientY: 300 + dy }] }));
   };
-  return { device, element, buttons, receive, sent, state, tap, commands, swipe };
+  return { device, element, buttons, receive, sent, state, tap, commands, swipe, vibrate };
 }
+
+it.each(['touch', 'mouse'])('rejects %s presses across waiting and reconnect without swallowing the next activation', async pointerType => {
+  const { buttons, state, receive, sent, commands, vibrate } = await phone();
+  const down = (button: EventTarget) => button.dispatchEvent(Object.assign(new Event('pointerdown'), {
+    pointerType, isPrimary: true, button: 0,
+  }));
+  const click = (button: EventTarget, detail = 1) => button.dispatchEvent(Object.assign(new Event('click'), { detail }));
+  let seq = 1;
+  const expected: string[] = [];
+  for (const button of buttons) {
+    state(++seq, { total: 0 });
+    await vi.waitFor(() => expect(button.disabled).toBe(true));
+    down(button);
+    state(++seq, { total: 2, index: 0 });
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    click(button);
+
+    down(button);
+    receive({ op: 'offline' });
+    await vi.waitFor(() => expect(button.disabled).toBe(true));
+    state(++seq, { total: 2, index: 0 });
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    click(button);
+    down(button);
+    button.dispatchEvent(new Event('pointercancel'));
+    click(button);
+    expect(vibrate).toHaveBeenCalledTimes(expected.length);
+
+    for (const detail of [1, 0]) {
+      if (detail) down(button);
+      click(button, detail);
+      expected.push(button.getAttribute('data-c') ?? 'pause');
+      await vi.waitFor(() => expect(commands()).toEqual(expected));
+      receive({ op: 'ack', seq: sent.at(-1) });
+    }
+  }
+  expect(vibrate).toHaveBeenCalledTimes(expected.length);
+});
+
+it('clears presenter content and queued commands while paired before Play, then resumes on the same socket', async () => {
+  const { buttons, element, state, receive, commands, swipe, tap, sent } = await phone();
+  const waiting = { total: 0, index: 0, paused: true, elapsed: 0, nextIndex: -1, title: '연결됨 · Mac에서 발표 시작을 기다리는 중' };
+  const live = { total: 3, index: 0, nextIndex: 1, notes: '도입', hasCard: true };
+  state(2, { ...live, paused: true, blackout: true });
+  await vi.waitFor(() => expect(element('notes').textContent).toBe('도입'));
+  tap();
+  tap();
+  await vi.waitFor(() => expect(commands()).toEqual(['pause']));
+  state(3, waiting);
+  await vi.waitFor(() => expect(element('banner').textContent).toContain('발표 시작'));
+  expect(element('dot').className).toBe('on');
+  expect(buttons.every(button => button.disabled)).toBe(true);
+  expect(element('card').hidden).toBe(true);
+  expect(element('timer').hidden).toBe(true);
+  expect(element('timer').getAttribute('aria-label')).toBeUndefined();
+  for (const id of ['timer', 'notes', 'nextTitle', 'title']) expect(element(id).textContent).toBe('');
+  receive({ op: 'ack', seq: 2 });
+  buttons.forEach(button => button.dispatchEvent(new Event('click')));
+  swipe(0, 160);
+  swipe(-160, 0);
+  receive({ op: 'offline' });
+  await vi.waitFor(() => expect(element('dot').className).toBe('off'));
+  receive({ op: 'online' });
+  await vi.waitFor(() => expect(sent).toEqual([1, 2, 3]));
+  receive({ op: 'ack', seq: 3 });
+  state(4, waiting);
+  await vi.waitFor(() => expect(element('dot').className).toBe('on'));
+  expect(commands()).toEqual(['pause']);
+  expect(buttons.every(button => button.disabled)).toBe(true);
+  state(5, live);
+  await vi.waitFor(() => expect(element('notes').textContent).toBe('도입'));
+  expect(element('card').hidden || element('timer').hidden).toBe(false);
+  expect(element('banner').textContent).toBe('');
+  expect(buttons.every(button => !button.disabled)).toBe(true);
+  swipe(0, 160);
+  await vi.waitFor(() => expect(commands()).toEqual(['pause', 'next']));
+});
 
 it('ignores ping and mismatched errors before changing the UI or releasing a queued command', async () => {
   const { device, element, buttons, receive, sent, tap } = await phone();

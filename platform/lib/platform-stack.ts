@@ -212,7 +212,13 @@ export class PlatformStack extends Stack {
         ...(publisherGroup ? { PUBLISHER_GROUP: publisherGroup } : {}),
       },
     });
-    if (this.optionalContext('remoteRelay') === 'true') addRemote(this, api);
+    const attachRelay = this.optionalContext('remoteRelay') === 'true'
+      ? addRemote(this, api, {
+        baseUrl,
+        edgeUrls: this.optionalContext('remoteRelayEdgeUrls') === 'true',
+        enforceEdge: this.optionalContext('remoteRelayEnforceEdge') === 'true',
+      })
+      : undefined;
     bucket.grantRead(api);
     bucket.grantPut(api);
     drafts.grantReadWriteData(api);
@@ -310,6 +316,8 @@ export class PlatformStack extends Stack {
     });
 
     addMacInstaller(this, distribution, this.optionalContext('macInstallerCommit'), this.optionalContext('macInstallerSha256'));
+    // After the installer: CDK numbers origins in order, so existing origin IDs stay put.
+    attachRelay?.(distribution);
 
     Annotations.of(distribution).acknowledgeWarning(
       '@aws-cdk/aws-cloudfront-origins:listBucketSecurityRisk',

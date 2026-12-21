@@ -287,7 +287,7 @@ describe('POST /api/v1/decks', () => {
     expect(put.Item).not.toHaveProperty('headVid');
   });
 
-  it.each(['common', 'mac'])('rejects reserved slug %s with 400 reserved', async (slug) => {
+  it.each(['common', 'mac', 'relay'])('rejects reserved slug %s with 400 reserved', async (slug) => {
     const r = await call('POST', '/api/v1/decks', { token: 'owner', body: { slug, title: 'x' } });
     expect(r.statusCode).toBe(400);
     expect(r.json.code).toBe('reserved');

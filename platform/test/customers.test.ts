@@ -32,6 +32,7 @@ const ACME = 'c:32bfded024c81120d4569ec5f00b530a8b958e303680832d0309607c3d820b25
 const USERS: Record<string, Record<string, unknown>> = {
   user: { sub: 'sub-user', name: 'User', email: 'user@x.io' },
   admin: { sub: 'sub-admin', name: 'Admin', email: 'admin@x.io', 'cognito:groups': ['admins'] },
+  demo: { sub: 'sub-demo', name: 'Demo', email: 'Demo@AtomAI.click' },
 };
 const verifier: IdTokenVerifier = {
   verify: async (t) => {
@@ -109,6 +110,7 @@ afterAll(() => {
 });
 beforeEach(() => {
   vi.stubEnv('PUBLISHER_GROUP', '');
+  vi.stubEnv('PASSWORD_VIEW_DENY', 'demo@atomai.click');
   ddb.reset();
   s3.reset();
   kms.reset();
@@ -413,6 +415,7 @@ describe('GET /api/v1/customers', () => {
         { name: 'acme', decks: 2, password: 'reset_required' },
         { name: 'beta', decks: 0, password: 'reset_required' },
       ],
+      canViewPasswords: true,
     });
     expect(r.body).not.toContain('c:');
     expect(r.body).not.toContain('32bfded0');
@@ -437,7 +440,7 @@ describe('GET /api/v1/customers', () => {
     const r = await call('GET', '/api/v1/customers', 'user');
     errors.mockRestore();
     expect(r.statusCode).toBe(200);
-    expect(r.json).toEqual({ customers: [{ name: 'acme', decks: 0 }] });
+    expect(r.json).toEqual({ customers: [{ name: 'acme', decks: 0 }], canViewPasswords: true });
   });
 });
 
@@ -525,6 +528,61 @@ describe('GET /api/v1/customers/{customer}/password', () => {
     expect((await view('user')).r.json.password).toBe(reset.json.password);
     expect((await call('DELETE', '/api/v1/admin/customers/acme', 'admin')).statusCode).toBe(204);
     expect(secrets.has('acme')).toBe(false);
+  });
+});
+
+describe('password view deny list', () => {
+  const quiet = async <T>(fn: () => Promise<T>) => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const result = await fn();
+    const audit = info.mock.calls.map((c) => JSON.parse(String(c[0])));
+    info.mockRestore();
+    return { result, audit };
+  };
+
+  it('refuses the shared demo account by its verified email claim, case-insensitively, and audits it', async () => {
+    await quiet(() => call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD }));
+    ddb.resetHistory();
+    kms.resetHistory();
+    const { result: r, audit } = await quiet(() => call('GET', '/api/v1/customers/acme/password', 'demo'));
+    expect(r.statusCode).toBe(403);
+    expect(r.json.code).toBe('password_view_denied');
+    expect(r.body).not.toContain(PASSWORD);
+    expect(audit).toEqual([{
+      event: 'customer_password_view', customer: 'acme', sub: 'sub-demo', email: 'Demo@AtomAI.click', outcome: 'denied', at: expect.any(String),
+    }]);
+    expect(kms.commandCalls(DecryptCommand)).toHaveLength(0);
+    expect(ddb.commandCalls(GetCommand).filter((c) => c.args[0].input.TableName === SECRETS)).toHaveLength(0);
+  });
+
+  it('ignores identity the client sends itself', async () => {
+    await quiet(() => call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD }));
+    const res = await quiet(() => handle({
+      ...req('GET', '/api/v1/customers/acme/password', 'demo'),
+      headers: { 'x-remarp-token': 'demo', 'x-remarp-email': 'user@x.io', email: 'user@x.io' },
+      queryStringParameters: { email: 'user@x.io', sub: 'sub-user' },
+    }));
+    expect(res.result.statusCode).toBe(403);
+  });
+
+  it('tells the list who may view, so clients can hide the button', async () => {
+    kvs.set('acme', ACME);
+    expect((await call('GET', '/api/v1/customers', 'demo')).json).toMatchObject({ canViewPasswords: false, customers: [{ name: 'acme' }] });
+    expect((await call('GET', '/api/v1/customers', 'user')).json.canViewPasswords).toBe(true);
+    expect((await call('GET', '/api/v1/customers', 'admin')).json.canViewPasswords).toBe(true);
+  });
+
+  it('follows PASSWORD_VIEW_DENY, by sub as well as email', async () => {
+    await quiet(() => call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD }));
+    vi.stubEnv('PASSWORD_VIEW_DENY', 'none');
+    expect((await quiet(() => call('GET', '/api/v1/customers/acme/password', 'demo'))).result.statusCode).toBe(200);
+    vi.stubEnv('PASSWORD_VIEW_DENY', 'other@x.io,0a1b2c3d-1111-4222-8333-444455556666');
+    USERS.user.sub = '0a1b2c3d-1111-4222-8333-444455556666';
+    try {
+      expect((await quiet(() => call('GET', '/api/v1/customers/acme/password', 'user'))).result.json.code).toBe('password_view_denied');
+    } finally {
+      USERS.user.sub = 'sub-user';
+    }
   });
 });
 

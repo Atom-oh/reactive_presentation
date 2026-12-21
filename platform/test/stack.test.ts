@@ -296,13 +296,23 @@ describe('PlatformStack', () => {
     const env = p.Environment.Variables;
     expect(Object.keys(env).sort()).toEqual(
       ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'WEB_CLIENT_ID', 'TABLE_DRAFTS', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID',
-        'TABLE_CUSTOMER_SECRETS', 'CUSTOMER_KEY_ID'].sort(),
+        'TABLE_CUSTOMER_SECRETS', 'CUSTOMER_KEY_ID', 'PASSWORD_VIEW_DENY'].sort(),
     );
     expect(env.USER_POOL_ID).toBe('ap-northeast-2_TEST');
     expect(env.BASE_URL).toBe('https://presentation.atomai.click');
+    expect(env.PASSWORD_VIEW_DENY).toBe('demo@atomai.click');
     // A distribution reference here would be a dependency cycle (R6).
     expect(JSON.stringify(env)).not.toContain('Distribution');
   });
+
+  it('takes the password view deny list from context and refuses a malformed one', () => {
+    const sub = '0a1b2c3d-1111-4222-8333-444455556666';
+    const { template: t } = synth({ ...CONTEXT, passwordViewDeny: 'demo@atomai.click,' + sub });
+    t.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: { Variables: Match.objectLike({ PASSWORD_VIEW_DENY: 'demo@atomai.click,' + sub }) },
+    });
+    expect(() => synth({ ...CONTEXT, passwordViewDeny: 'demo' })).toThrow(/neither an email nor a Cognito sub/);
+  }, 180_000);
 
   it('passes PUBLISHER_GROUP and baseUrl from context', () => {
     const { template: t } = synth({ ...CONTEXT, publisherGroup: 'publishers', baseUrl: 'https://example.test' });

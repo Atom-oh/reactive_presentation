@@ -29,6 +29,9 @@ window.sharePDF = async function sharePDF(entry) {
   source.setAttribute('aria-hidden', 'true');
 
   async function load(url) {
+    // A frame's load event also fires for the platform's HTML error pages.
+    const response = await fetch(url, { method: 'HEAD', cache: 'no-store', mode: 'same-origin' });
+    if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) throw Error();
     await new Promise((resolve, reject) => {
       const timeout = setTimeout(reject, 45000);
       source.onload = () => {
@@ -81,7 +84,14 @@ window.sharePDF = async function sharePDF(entry) {
       const bitmap = print.createElement('img');
       bitmap.className = canvas.className;
       bitmap.style.cssText = canvas.style.cssText;
-      bitmap.src = canvases[index].toDataURL();
+      try {
+        bitmap.src = canvases[index].toDataURL();
+      } catch {
+        // Cross-origin images can disallow pixel reads. Keep a display-only
+        // copy instead, without serializing its pixels into the document.
+        canvas.getContext('2d').drawImage(canvases[index], 0, 0);
+        return;
+      }
       canvas.replaceWith(bitmap);
     });
     copy.querySelectorAll(excluded).forEach(node => node.remove());

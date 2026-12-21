@@ -17,10 +17,23 @@
           .rp-save-pdf { position: fixed; right: 12px; top: 12px; z-index: 1000;
             font: 500 14px system-ui; padding: 7px 12px; border-radius: 20px;
             color: #175cd3; background: white; border: 1px solid #d6dce5; cursor: pointer }
+          .rp-save-pdf.idle:not(:focus-visible, :hover) { opacity: 0; pointer-events: none }
           :fullscreen .rp-save-pdf { display: none }
           @media print { .rp-save-pdf { display: none } }`;
         document.head.append(style);
         document.body.append(button);
+        let timer;
+        function showButton() {
+          clearTimeout(timer);
+          button.classList.remove('idle');
+          timer = setTimeout(() => button.classList.add('idle'), 3500);
+        }
+        showButton();
+        document.addEventListener('pointermove', event => {
+          if (event.clientY < 80) showButton();
+        });
+        document.addEventListener('pointerdown', showButton);
+        document.addEventListener('keydown', () => button.classList.add('idle'));
       };
       document.head.append(script);
     }

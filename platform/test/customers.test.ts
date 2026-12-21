@@ -542,11 +542,32 @@ describe('PUT /api/v1/admin/customers/{customer} secret storage failures', () =>
     expect(r.json.password).toBeUndefined();
     expect(kvs.get('acme')).toMatch(/^c:/);
     expect(logged).not.toMatch(/[a-km-zA-HJ-NP-Z2-9]{4}-[a-km-zA-HJ-NP-Z2-9]{4}/);
+    expect(s3Put('meta/customers/acme/catalog.json')).toHaveLength(1);
     ddb.on(PutCommand, { TableName: SECRETS }).callsFake(async (input) => {
       secrets.set(input.Item.customer, input.Item);
       return {};
     });
     expect((await call('GET', '/api/v1/customers', 'admin')).json.customers[0].password).toBe('reset_required');
+    // As the error says: a retry with create is refused, one without it recovers.
+    expect((await call('PUT', '/api/v1/admin/customers/acme', 'admin', { generate: true, create: true })).json.code).toBe('customer_exists');
+    const retry = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { generate: true });
+    expect(retry.statusCode).toBe(200);
+    expect(kvs.get('acme')).toBe('c:' + customerHash('acme', retry.json.password));
+    expect((await call('GET', '/api/v1/customers', 'admin')).json.customers[0].password).toBe('stored');
+  });
+
+  it('audits every create and reset without the password', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const made = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { generate: true, create: true });
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    const lines = info.mock.calls.map((c) => String(c[0]));
+    info.mockRestore();
+    expect(lines.map((l) => JSON.parse(l))).toEqual([
+      { event: 'customer_password_set', customer: 'acme', sub: 'sub-admin', email: 'admin@x.io', created: true, generated: true, stored: true, at: expect.any(String) },
+      { event: 'customer_password_set', customer: 'acme', sub: 'sub-admin', email: 'admin@x.io', created: false, generated: false, stored: true, at: expect.any(String) },
+    ]);
+    expect(lines.join()).not.toContain(made.json.password);
+    expect(lines.join()).not.toContain(PASSWORD);
   });
 
   it('rejects a typed password longer than 128 characters', async () => {

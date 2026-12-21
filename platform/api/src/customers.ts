@@ -82,15 +82,26 @@ export async function putCustomer({ caller, params, body, deps }: RouteContext):
     if (!(error instanceof KeyExistsError)) throw error;
     throw isCustomerValue(error.value) ? customerExists(name) : routeTaken(name);
   }
+  const created = current === undefined;
+  const at = new Date().toISOString();
   // After the KVS write: a failure here only leaves a secret that no longer matches, shown as reset_required.
+  let stored = true;
   try {
-    await putSecret({ customer: name, ciphertext, routeDigest: routeDigest(value), updatedAt: new Date().toISOString(), updatedBy: caller.sub });
+    await putSecret({ customer: name, ciphertext, routeDigest: routeDigest(value), updatedAt: at, updatedBy: caller.sub });
   } catch (error) {
+    stored = false;
     console.error('customer secret not stored', { customer: name, error: error instanceof Error ? error.name : 'unknown' });
-    throw new HttpError(503, 'password_not_stored', `${name} now uses the new password, but it could not be stored for viewing; reset it again`);
   }
+  console.info(JSON.stringify({
+    event: 'customer_password_set', customer: name, sub: caller.sub, email: caller.email, created, generated, stored, at,
+  }));
+  // The customer exists in the KVS either way, so its catalog must too.
   await publishListings(deps.edgeMap);
-  const result = { customer: name, created: current === undefined };
+  if (!stored) {
+    throw new HttpError(503, 'password_not_stored',
+      `${name} now uses the new password, but it could not be stored for viewing; reset it again without create`);
+  }
+  const result = { customer: name, created };
   return { status: 200, body: generated ? { ...result, password, generated: true } : result };
 }
 

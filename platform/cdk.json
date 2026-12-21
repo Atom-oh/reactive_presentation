@@ -1,7 +1,7 @@
 {
   "app": "npx tsx bin/platform.ts",
   "context": {
-    "remoteRelayStage": "urls",
+    "remoteRelayStage": "enforce",
     "remoteRelayOriginDomain": "remarp-relay-origin.atomai.click"
   }
 }

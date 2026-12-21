@@ -6,6 +6,7 @@ import {
   logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion,
 } from './session.js';
 import { importSlides } from './import.js';
+import { passwordMessages, passwordProblem } from './password-rule.js';
 
 const $ = id => document.getElementById(id);
 let baseUrl, me, workspace, customers, revision, savedPathSlug, dirty = false;
@@ -50,7 +51,7 @@ function show(view) {
   $('tools').hidden = !!publishing || (!canReadCustomers() && view === 'list');
   $('library').setAttribute('aria-current', view !== 'customers');
   $('accounts').setAttribute('aria-current', view === 'customers');
-  $('password').value = '';
+  clearPasswordField();
   hideRevealed();
   window.scrollTo(0, 0);
 }
@@ -109,11 +110,24 @@ async function revealPassword(name) {
   }
 }
 
-function syncPasswordMode() {
-  const manual = !$('generatePassword').checked;
-  $('passwordField').hidden = !manual;
-  $('password').required = manual;
-  if (!manual) $('password').value = '';
+function showPasswordError(text) {
+  $('passwordError').textContent = text;
+  $('passwordError').hidden = !text;
+  if (text) $('password').setAttribute('aria-invalid', 'true');
+  else $('password').removeAttribute('aria-invalid');
+}
+
+function showTypedPassword(visible) {
+  $('password').type = visible ? 'text' : 'password';
+  $('togglePassword').textContent = visible ? '숨기기' : '보기';
+  $('togglePassword').setAttribute('aria-label', visible ? '비밀번호 숨기기' : '비밀번호 보기');
+}
+
+// Also masks the field again: form.reset() leaves the input type as it was.
+function clearPasswordField() {
+  $('password').value = '';
+  showPasswordError('');
+  showTypedPassword(false);
 }
 
 // Without an action the card is plain text, so keyboards and screen readers get no dead button.
@@ -216,7 +230,7 @@ async function refreshList() {
       if (me.isAdmin) {
         clearMotion();
         $('customer').value = $('logoClient').value = customer.name;
-        $('password').value = '';
+        clearPasswordField();
       }
       await revealPassword(customer.name);
     }, state);
@@ -706,7 +720,7 @@ on('cancel', endPublish);
 on('reload', reloadBrowser);
 on('settings', () => {
   $('passwordForm').reset();
-  syncPasswordMode();
+  clearPasswordField();
   $('returnToBrowser').hidden = false;
   show('customers');
   requestAnimationFrame(() => $('customer').focus());
@@ -778,8 +792,18 @@ const STEP_WARNINGS = {
 };
 const stepWarnings = (warnings) => (Array.isArray(warnings) ? warnings : [])
   .map(w => ' ' + (STEP_WARNINGS[w] || '일부 후속 작업이 실패했습니다(' + w + ').')).join('');
-on('passwordForm', async () => {
+// A typed password is the default: customer pages hold only a logo and decks, and the customer must retype it.
+async function savePassword(generate) {
   const name = $('customer').value;
+  const typed = generate ? '' : $('password').value;
+  const problem = !generate && passwordProblem(typed);
+  if (problem) {
+    showPasswordError(passwordMessages[problem]);
+    // Not inside run(): the app is inert until the action returns.
+    requestAnimationFrame(() => $('password').focus());
+    return;
+  }
+  showPasswordError('');
   if (publishing && name === publishing.slug) throw new Error('초안 게시 경로와 다른 고객 경로를 입력하세요.');
   const known = customers.some(c => c.name === name);
   const latest = await api('customers');
@@ -788,18 +812,25 @@ on('passwordForm', async () => {
     throw new Error('고객 목록이 변경되었습니다. 경로를 다시 확인하세요.');
   }
   const action = known ? '비밀번호를 재설정' : '고객 경로를 생성';
-  const warning = known ? ' 지금 비밀번호로는 더 이상 열람할 수 없습니다.' : '';
+  const warning = (generate ? ' 비밀번호는 자동으로 생성됩니다.' : '') + (known ? ' 지금 비밀번호로는 더 이상 열람할 수 없습니다.' : '');
   if (!await ask('/' + name + '/ ' + action + '할까요?' + warning)) return;
   // create keeps a stale list from silently replacing a customer someone else just added.
-  const body = $('generatePassword').checked ? { generate: true } : { password: $('password').value };
+  const body = generate ? { generate: true } : { password: typed };
   if (!known) body.create = true;
-  $('password').value = '';
+  clearPasswordField();
   // Whatever was shown is about to stop opening the gate.
   hideRevealed();
   let result;
   try {
     result = await api('admin/customers/' + name, 'PUT', body);
   } catch (error) {
+    // Rejected before anything changed: keep the value so the admin can fix it in place.
+    if (Object.hasOwn(passwordMessages, error.code ?? '')) {
+      $('password').value = typed;
+      showPasswordError(error.message);
+      requestAnimationFrame(() => $('password').focus());
+      return;
+    }
     // These leave the customer in the KVS, so the list must show it before the admin follows the message.
     if (!['customer_exists', 'route_taken', 'password_not_stored'].includes(error.code)) throw error;
     await refreshList().catch(() => {});
@@ -821,10 +852,14 @@ on('passwordForm', async () => {
   }
   $('logoClient').value = name;
   message((known ? '비밀번호를 재설정했습니다.' : '고객 경로를 만들었습니다.') + stepWarnings(result.warnings));
-}, 'submit');
-$('generatePassword').onchange = syncPasswordMode;
-// A restored form state can uncheck the box without a change event.
-syncPasswordMode();
+}
+on('passwordForm', () => savePassword(false), 'submit');
+// Skips the password field's checks but not the customer path's.
+$('generatePassword').addEventListener('click', () => {
+  if ($('customer').reportValidity()) run(() => savePassword(true));
+});
+$('togglePassword').onclick = () => showTypedPassword($('password').type === 'password');
+$('password').oninput = () => showPasswordError('');
 on('copyPassword', async () => {
   await navigator.clipboard.writeText($('revealedPassword').textContent);
   message('비밀번호를 복사했습니다.');

@@ -39,7 +39,10 @@ export type RelayServerOptions = {
   /** Per-socket token bucket: frames per second and burst. */
   frameRate?: number;
   frameBurst?: number;
-  /** Relay operations in flight across the task (the reserved concurrency of the Lambda relay). */
+  /**
+   * Relay operations in flight across the task. Not the Lambda relay's reserved concurrency (12,
+   * beyond which it throttled): here it only stays below the table's 500 request units a second.
+   */
   maxInFlight?: number;
   /** Frames one socket may have waiting on the table. Further frames are refused. */
   maxPending?: number;

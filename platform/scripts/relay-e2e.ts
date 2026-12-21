@@ -133,6 +133,17 @@ async function edgeChecks() {
   check('socket from a foreign page refused', foreign === 403, { status: foreign });
 }
 
+// CloudFront must send the viewer address for this to hold: 50 sockets without a login, then 503.
+async function viewerLimit() {
+  const opened: Peer[] = [], refused: string[] = [];
+  await Promise.all(Array.from({ length: 55 }, () => peer().then(p => { opened.push(p); }, e => { refused.push(String(e.message)); })));
+  check('one viewer holds at most 50 sockets without a login', opened.length === 50 && refused.every(m => m === 'HTTP 503'),
+    { opened: opened.length, refused });
+  const started = Date.now();
+  const codes = await Promise.all(opened.map(p => p.closed));
+  check('sockets without a login are closed at the deadline', codes.every(c => c === 1008), { seconds: Math.round((Date.now() - started) / 1000) });
+}
+
 async function directAlb() {
   if (!albHost) return;
   const answers = await lookup(albHost, { all: true });
@@ -158,6 +169,7 @@ async function main() {
   log('room seeded');
   await edgeChecks();
   await directAlb();
+  if (mode === 'node') await viewerLimit();
 
   let { mac } = await host();
   check('host ready', true);

@@ -502,7 +502,7 @@ viewer ─▶ CloudFront /relay/, /relay/ws ─▶ VPC origin ─▶ internal AL
   always enforced (AWSCURRENT or AWSPREVIOUS, five-minute cache), the health check
   is `/healthz` (ALB only; CloudFront answers 404). It recreates the limits API
   Gateway applied: text frames only, 32 KiB frames, 30,000-byte messages, 40
-  frames/s per socket (burst 80), 256 relay operations in flight, 1,000 sockets,
+  frames/s per socket (burst 80), 256 relay operations in flight (the Lambda relay had 12), 1,000 sockets,
   a 10-second login deadline and 30-second WebSocket pings. Frames waiting on a
   slow table are capped at 80 per socket and 64 MiB per task. One viewer address
   (`CloudFront-Viewer-Address`, IPv6 by /64) may hold 50 sockets without a login,
@@ -519,7 +519,7 @@ viewer ─▶ CloudFront /relay/, /relay/ws ─▶ VPC origin ─▶ internal AL
   and closes its sockets when the 10-second deregistration delay ends (clients saw
   1006); a task that still holds sockets at SIGTERM closes them with 1012. **Every
   deploy that changes the task, and every task replacement, pauses the relay for
-  about one to two minutes** (the test stack measured 74 seconds from the close
+  about one to two minutes** (the test stack measured 74 and 79 seconds from the close
   until both peers were paired again). Any edit under `api/src`, and any change to
   `package.json`, `package-lock.json` or `tsconfig.json`, rebuilds the image and so
   replaces the task. Deploy outside talks.

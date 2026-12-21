@@ -7,6 +7,7 @@ import urllib.parse
 from types import SimpleNamespace
 
 from remarp_cli.api import ApiError
+from remarp_cli.cli import JS_WHITESPACE
 
 UUID_V4 = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
 
@@ -32,6 +33,7 @@ class FakePlatform:
         self.editors = []
         self.customers = {}   # name -> {} (the API keeps only a hash, in the KVS)
         self.customer_errors = []  # ApiErrors raised by the next admin customer calls, in order
+        self.customer_warnings = []  # warnings a successful customer PUT reports
         self.session = SimpleNamespace(transport=self.transport, base_url='https://fake.test')
 
     # --- helpers for tests
@@ -135,14 +137,14 @@ class FakePlatform:
         if method == 'PUT':
             password = body.get('password')
             # Code points without edge whitespace, as the API counts the minimum.
-            if not isinstance(password, str) or len(password.strip()) < 8:
+            if not isinstance(password, str) or len(password.strip(JS_WHITESPACE)) < 8:
                 raise ApiError(400, 'weak_password', {'code': 'weak_password',
                                                       'error': 'password must be at least 8 characters'})
             if name in self.decks:
                 raise ApiError(409, 'deck_route', {'code': 'deck_route', 'error': 'a deck is named %s' % name})
             created = name not in self.customers
             self.customers[name] = {}
-            return {'customer': name, 'created': created}
+            return {'customer': name, 'created': created, **({'warnings': self.customer_warnings} if self.customer_warnings else {})}
         if method == 'DELETE':
             if name not in self.customers:
                 raise ApiError(404, 'not_found', {'code': 'not_found'})

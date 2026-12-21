@@ -558,6 +558,15 @@ describe('GET /api/v1/customers/{customer}/password', () => {
     expect(kms.commandCalls(DecryptCommand)).toHaveLength(0);
   });
 
+  it('audits an encoded slash, but not a path segment that is not valid percent-encoding, which never reaches the route', async () => {
+    const slash = await view('user', 'a%2Fb');
+    expect(slash.r.statusCode).toBe(404);
+    expect(slash.audit.map((a) => [a.customer, a.outcome])).toEqual([['a/b', 'not_found']]);
+    const broken = await view('user', '%zz');
+    expect(broken.r.statusCode).toBe(404);
+    expect(broken.audit).toEqual([]);
+  });
+
   it('caps the audited name of an invalid path', async () => {
     const { r, audit } = await view('user', 'x'.repeat(300));
     expect(r.statusCode).toBe(404);

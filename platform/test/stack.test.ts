@@ -62,16 +62,148 @@ const deploymentTo = (prefix: string) => {
 };
 
 describe('PlatformStack', () => {
-  it('isolates the opt-in phone origin and caps the WebSocket relay', () => {
-    const { template: remote } = synth({ ...CONTEXT, remoteRelay: 'true' });
-    remote.hasResourceProperties('AWS::ApiGatewayV2::Api', { ProtocolType: 'WEBSOCKET' });
-    remote.hasResourceProperties('AWS::ApiGatewayV2::Api', { ProtocolType: 'HTTP' });
-    remote.hasResourceProperties('AWS::ApiGatewayV2::Route', { RouteKey: 'GET /' });
-    remote.hasResourceProperties('AWS::Lambda::Function', { ReservedConcurrentExecutions: 12 });
-    remote.hasResourceProperties('AWS::DynamoDB::Table', {
-      TimeToLiveSpecification: { AttributeName: 'expiresAt', Enabled: true },
+  describe('phone relay', () => {
+    const PROD = { ...CONTEXT, baseUrl: 'https://presentation.atomai.click', remoteRelay: 'true', remoteRelayStage: 'paths' };
+    let relay: Template;
+    let edge: Template;
+    beforeAll(() => {
+      relay = synth(PROD).template;
+      edge = synth({ ...PROD, remoteRelayStage: 'urls' }).template;
+    }, 360_000);
+    const of = (t: Template, type: string) => Object.entries(t.toJSON().Resources as Record<string, Resource>).filter(([, r]) => r.Type === type);
+    const fn = (t: Template, prefix: string) => of(t, 'AWS::Lambda::Function').filter(([id]) => id.startsWith(prefix)).map(([, r]) => r.Properties);
+    const behavior = (t: Template, path: string) => {
+      const [[, cdn]] = of(t, 'AWS::CloudFront::Distribution').filter(([id]) => id.startsWith('Cdn'));
+      const cfg = cdn.Properties.DistributionConfig;
+      const b = cfg.CacheBehaviors.find((x: { PathPattern: string }) => x.PathPattern === path);
+      return { b, origin: cfg.Origins.find((o: { Id: string }) => o.Id === b.TargetOriginId), cfg };
+    };
+
+    it('caps the WebSocket relay and keeps the legacy page for phase 1', () => {
+      relay.hasResourceProperties('AWS::ApiGatewayV2::Api', { ProtocolType: 'WEBSOCKET' });
+      // The legacy execute-api page stays until phase 2; old QRs and sockets keep working.
+      relay.hasResourceProperties('AWS::ApiGatewayV2::Api', { ProtocolType: 'HTTP' });
+      relay.hasResourceProperties('AWS::ApiGatewayV2::Route', { RouteKey: 'GET /' });
+      relay.hasResourceProperties('AWS::Lambda::Function', { ReservedConcurrentExecutions: 12 });
+      relay.hasResourceProperties('AWS::DynamoDB::Table', {
+        TimeToLiveSpecification: { AttributeName: 'expiresAt', Enabled: true },
+      });
+      for (const api of of(relay, 'AWS::ApiGatewayV2::Api')) expect(api[1].Properties.DisableExecuteApiEndpoint).toBeUndefined();
     });
-  }, 180_000);
+
+    it('serves /relay/ from an IAM-auth Function URL behind OAC on the platform domain', () => {
+      const { b, origin } = behavior(relay, '/relay/');
+      expect(b.CachePolicyId).toBe('4135ea2d-6df8-44a3-9df3-4b5a84be39ad'); // CACHING_DISABLED
+      expect(b.ViewerProtocolPolicy).toBe('https-only');
+      expect(b.AllowedMethods).toEqual(['GET', 'HEAD']);
+      expect(b.OriginRequestPolicyId).toBeUndefined();
+      expect(b.FunctionAssociations).toHaveLength(1);
+      expect(origin.OriginAccessControlId).toBeDefined();
+      const urls = of(relay, 'AWS::Lambda::Url').map(([, r]) => r.Properties);
+      expect(urls).toHaveLength(2);
+      for (const url of urls) expect(url.AuthType).toBe('AWS_IAM');
+      const [[cdnId]] = of(relay, 'AWS::CloudFront::Distribution').filter(([id]) => id.startsWith('Cdn'));
+      const perms = of(relay, 'AWS::Lambda::Permission').map(([, r]) => r.Properties)
+        .filter(p => p.Principal === 'cloudfront.amazonaws.com');
+      expect(perms).toHaveLength(4);
+      for (const p of perms) expect(JSON.stringify(p.SourceArn)).toContain(JSON.stringify({ Ref: cdnId }));
+    });
+
+    it('routes /relay/ws to the WebSocket API with only the handshake headers and a secret reference', () => {
+      const { b, origin } = behavior(relay, '/relay/ws');
+      expect(b.CachePolicyId).toBe('4135ea2d-6df8-44a3-9df3-4b5a84be39ad');
+      expect(b.ViewerProtocolPolicy).toBe('https-only');
+      expect(b.AllowedMethods).toEqual(['GET', 'HEAD']);
+      expect(b.Compress).toBe(false);
+      expect(JSON.stringify(origin.DomainName)).toContain('execute-api');
+      expect(origin.CustomOriginConfig).toMatchObject({ OriginProtocolPolicy: 'https-only', OriginSSLProtocols: ['TLSv1.2'] });
+      expect(origin.OriginCustomHeaders).toHaveLength(1);
+      expect(origin.OriginCustomHeaders[0].HeaderName).toBe('x-remarp-edge');
+      // A dynamic reference resolved by CloudFormation, never a literal in the template.
+      expect(JSON.stringify(origin.OriginCustomHeaders[0].HeaderValue)).toMatch(/\{\{resolve:secretsmanager:/);
+      const [[, policy]] = of(relay, 'AWS::CloudFront::OriginRequestPolicy').filter(([id]) => id.startsWith('RelaySocket'));
+      const cfg = policy.Properties.OriginRequestPolicyConfig;
+      expect(cfg.CookiesConfig.CookieBehavior).toBe('none');
+      expect(cfg.QueryStringsConfig.QueryStringBehavior).toBe('none');
+      expect(cfg.HeadersConfig.Headers.map((h: string) => h.toLowerCase()).sort()).toEqual([
+        'origin', 'sec-websocket-accept', 'sec-websocket-extensions', 'sec-websocket-key', 'sec-websocket-protocol', 'sec-websocket-version',
+      ]);
+      relay.hasResourceProperties('AWS::SecretsManager::Secret', {
+        GenerateSecretString: Match.objectLike({ PasswordLength: 64, ExcludePunctuation: true }),
+      });
+      const [relayFn] = fn(relay, 'RemoteRelay');
+      expect(relayFn.Environment.Variables.REMOTE_EDGE_ENFORCE).toBe('false');
+      expect(JSON.stringify(relayFn.Environment.Variables)).not.toContain('resolve:secretsmanager');
+    });
+
+    it('rewrites only the exact relay paths at the edge', async () => {
+      const code = (t: Template, prefix: string) => of(t, 'AWS::CloudFront::Function').find(([id]) => id.startsWith(prefix))![1].Properties.FunctionCode as string;
+      const run = (source: string, uri: string) => new Function(source + '; return handler;')()({ request: { uri } });
+      const socketRoute = code(relay, 'RelaySocketRoute');
+      expect(run(socketRoute, '/relay/ws')).toEqual({ uri: '/live' });
+      for (const uri of ['/relay/ws/', '/relay/%77s', '/relay//ws']) expect(run(socketRoute, uri).statusCode).toBe(404);
+      const pageRoute = code(relay, 'RelayPageRoute');
+      expect(run(pageRoute, '/relay/')).toEqual({ uri: '/' });
+      expect(run(pageRoute, '/relay/index.html').statusCode).toBe(404);
+    });
+
+    it('phase 1a keeps the execute-api URLs; phase 1b hands out the CloudFront paths', () => {
+      const env = (t: Template, prefix: string) => fn(t, prefix)[0].Environment.Variables;
+      for (const name of ['Api', 'RemoteRelay']) {
+        expect(JSON.stringify(env(relay, name).REMOTE_WS)).toContain('execute-api');
+        expect(env(edge, name).REMOTE_WS).toBe('wss://presentation.atomai.click/relay/ws');
+        expect(env(edge, name).REMOTE_PHONE).toBe('https://presentation.atomai.click/relay/');
+        // Management calls never go through CloudFront.
+        expect(JSON.stringify(env(edge, name).REMOTE_CALLBACK)).toContain('execute-api');
+      }
+      expect(env(edge, 'RemotePage').REMOTE_WS).toBe('wss://presentation.atomai.click/relay/ws');
+      const origins = JSON.stringify(env(edge, 'RemoteRelay').REMOTE_ORIGINS);
+      expect(origins).toContain('https://presentation.atomai.click ');
+      expect(origins).toContain('RemotePhone');
+    });
+
+    it('enforcement drops the legacy page origin', () => {
+      const enforced = synth({ ...PROD, remoteRelayStage: 'enforce' }).template;
+      const [vars] = fn(enforced, 'RemoteRelay').map(f => f.Environment.Variables);
+      expect(vars.REMOTE_EDGE_ENFORCE).toBe('true');
+      expect(vars.REMOTE_ORIGINS).toBe('https://presentation.atomai.click');
+      expect(fn(enforced, 'Api')[0].Environment.Variables.REMOTE_WS).toBe('wss://presentation.atomai.click/relay/ws');
+    }, 180_000);
+
+    it('takes the rollout step only from a known remoteRelayStage, committed in cdk.json', () => {
+      const committed = JSON.parse(readFileSync(new URL('../cdk.json', import.meta.url), 'utf8')).context;
+      expect(committed.remoteRelayStage).toBe('paths');
+      const { remoteRelayStage: _, ...missing } = PROD;
+      expect(() => synth(missing)).toThrow(/remoteRelayStage/);
+      expect(() => synth({ ...PROD, remoteRelayStage: 'url' })).toThrow(/paths, urls, enforce/);
+      // The retired per-step flags fail loudly instead of being ignored.
+      expect(() => synth({ ...PROD, remoteRelayEdgeUrls: 'true' })).toThrow(/replaced by remoteRelayStage/);
+      expect(() => synth({ ...PROD, remoteRelayEnforceEdge: 'true' })).toThrow(/replaced by remoteRelayStage/);
+      expect(() => synth({ ...PROD, remoteRelay: 'yes' })).toThrow(/true or false/);
+    });
+
+    it('pins the CloudFront header to a secret version only when one is committed', () => {
+      const header = (t: Template) => JSON.stringify(behavior(t, '/relay/ws').origin.OriginCustomHeaders[0].HeaderValue);
+      expect(header(relay)).toMatch(/:SecretString:::\}\}/);
+      const version = '0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b';
+      const pinned = synth({ ...PROD, remoteRelayEdgeSecretVersion: version }).template;
+      expect(header(pinned)).toContain(`:SecretString:::${version}}}`);
+      expect(() => synth({ ...PROD, remoteRelayEdgeSecretVersion: 'AWSCURRENT' })).toThrow(/VersionId/);
+      // Only the distribution changes: CloudFormation re-resolves the header, nothing else moves.
+      const before = relay.toJSON().Resources, after = pinned.toJSON().Resources;
+      const changed = Object.keys(after).filter(id => JSON.stringify(before[id]) !== JSON.stringify(after[id]));
+      expect(changed.every(id => id.startsWith('Cdn'))).toBe(true);
+      expect(changed.some(id => after[id].Type === 'AWS::CloudFront::Distribution')).toBe(true);
+    }, 180_000);
+
+    it('opens no network path and creates no VPC', () => {
+      const json = JSON.stringify(edge.toJSON());
+      expect(json).not.toMatch(/0\.0\.0\.0\/0|::\/0/);
+      for (const type of ['AWS::EC2::VPC', 'AWS::EC2::SecurityGroup', 'AWS::ElasticLoadBalancingV2::LoadBalancer']) {
+        expect(of(edge, type)).toHaveLength(0);
+      }
+    });
+  });
 
   it('only attaches the production alias with an explicit CloudFront certificate', () => {
     const arn = 'arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789abc';
@@ -82,7 +214,9 @@ describe('PlatformStack', () => {
       .toThrow(/us-east-1/);
     expect(() => synth({ ...CONTEXT, productionCertificateArn: arn, baseUrl: 'https://staging.example.com' }))
       .toThrow(/baseUrl/);
-    const production = synth({ ...CONTEXT, productionCertificateArn: arn }).template;
+    // The alias must state the relay: dropping the flag would plan its deletion.
+    expect(() => synth({ ...CONTEXT, productionCertificateArn: arn })).toThrow(/explicit remoteRelay/);
+    const production = synth({ ...CONTEXT, productionCertificateArn: arn, remoteRelay: 'false' }).template;
     production.hasResourceProperties('AWS::CloudFront::Distribution', {
       DistributionConfig: {
         Aliases: ['presentation.atomai.click'],
@@ -525,7 +659,7 @@ describe('Mac installer', () => {
     });
     try {
       const result = synth({
-        ...CONTEXT, remoteRelay: 'true', macInstallerCommit: commit, macInstallerSha256: digest,
+        ...CONTEXT, remoteRelay: 'true', remoteRelayStage: 'paths', macInstallerCommit: commit, macInstallerSha256: digest,
         'aws:cdk:disable-asset-staging': disabled,
       });
       expect(download).toHaveBeenCalledWith('curl', expect.arrayContaining([

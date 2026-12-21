@@ -3,7 +3,8 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const qr = new URLSearchParams(location.hash.slice(1));
-  history.replaceState(null, '', '/');
+  // Drop the secrets from the address bar but stay on the relay page (/relay/ on the platform domain).
+  history.replaceState(null, '', location.pathname);
   const sid = qr.get('sid'), device = qr.get('device');
   let invite = qr.get('invite'), rawKey = qr.get('key');
   qr.delete('invite');

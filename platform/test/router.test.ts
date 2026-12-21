@@ -6,6 +6,7 @@ const source = readFileSync(new URL('../lib/edge/router.js', import.meta.url), '
 const KVS = new Map<string, string>([
   ['common', 's'],
   ['mac', 'd:untrusted'],
+  ['relay', 'd:untrusted'],
   ['CallOps', 's'],
   ['favicon.png', 's'],
   ['sitemap.xml', 'm'],
@@ -56,6 +57,11 @@ describe('router', () => {
   );
   it.each(['/mac', '/mac/', '/mac/install.sh', '/mac/other.sh', '/%6dac/install.sh', '/mac%2finstall.sh'])(
     'refuses %s even with a stale deck mapping', async (path) => {
+      expect(await status(path)).toBe(404);
+    },
+  );
+  it.each(['/relay', '/relay/', '/relay/ws', '/relay/index.html', '/%72elay/', '/relay%2fws'])(
+    'refuses %s outside the relay behaviors even with a stale deck mapping', async (path) => {
       expect(await status(path)).toBe(404);
     },
   );

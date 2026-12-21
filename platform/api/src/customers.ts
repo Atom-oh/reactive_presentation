@@ -73,7 +73,8 @@ export async function putCustomer({ caller, params, body, deps }: RouteContext):
   if (current !== undefined && create) throw customerExists(name);
   // Encrypt before any write, so a KMS failure leaves the customer untouched.
   const ciphertext = await sealPassword(name, password);
-  if (current === undefined) await writeLogo(name, null);
+  // A refused create must leave a concurrent winner's logo alone, so it clears the logo only after winning.
+  if (current === undefined && !create) await writeLogo(name, null);
   const value = customerValue(customerHash(name, password));
   try {
     if (create) await deps.edgeMap.put(name, value, { ifAbsent: true });
@@ -82,6 +83,7 @@ export async function putCustomer({ caller, params, body, deps }: RouteContext):
     if (!(error instanceof KeyExistsError)) throw error;
     throw isCustomerValue(error.value) ? customerExists(name) : routeTaken(name);
   }
+  if (current === undefined && create) await writeLogo(name, null);
   const created = current === undefined;
   const at = new Date().toISOString();
   // After the KVS write: a failure here only leaves a secret that no longer matches, shown as reset_required.

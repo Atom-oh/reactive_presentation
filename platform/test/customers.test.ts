@@ -308,7 +308,13 @@ describe('PUT /api/v1/admin/customers/{customer} create and generate', () => {
       expect(r.json.code).toBe(code);
       expect(r.json.password).toBeUndefined();
       expect(kvs.get('acme')).toBe(value);
+      expect(s3Put('meta/customers/acme/logo.json')).toHaveLength(0);
     }
+  });
+
+  it('clears the logo of a customer it creates with create', async () => {
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { generate: true, create: true });
+    expect(s3Put('meta/customers/acme/logo.json').map((i) => i.Body)).toEqual(['null']);
   });
 
   it('creates with a typed password under create and returns no password', async () => {

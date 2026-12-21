@@ -45,7 +45,7 @@ Context values (`-c key=value`):
 | `authDomain` | yes | the pool's managed login domain prefix (the part before `.auth.<region>.amazoncognito.com`) |
 | `baseUrl` | no | public base URL used in the generated `sitemap.xml` (`robots.txt` is copied from the repository as is); defaults to `https://presentation.atomai.click` |
 | `publisherGroup` | no | when set, only members of this Cognito group may create or publish decks |
-| `passwordViewDeny` | no | comma-separated emails and Cognito subs that may never view customer passwords, or `none`; defaults to the shared demo account `demo@atomai.click`. Emails are compared case-insensitively with the verified ID token `email` claim. Add the account's `sub` too: a user who can change their own email attribute (the pool's other app clients may allow it) would otherwise leave an email-only entry |
+| `passwordViewDeny` | no | comma-separated emails and Cognito subs that may never view customer passwords, or `none`; defaults to the shared demo account, by email `demo@atomai.click` and by its production-pool sub. Emails are compared case-insensitively with the verified ID token `email` claim and subs with the `sub` claim. List a sub for every account: most app clients in the shared pool let users write their own email, which would leave an email-only entry, and synth warns about a list with emails but no sub |
 | `productionCertificateArn` | production only | existing us-east-1 ACM certificate covering presentation.atomai.click. Include on every production synth, diff and deploy to retain the CloudFront alias. DNS is managed separately. |
 
 Check the template first (no AWS changes), then deploy with the output in a log and the exit code checked:

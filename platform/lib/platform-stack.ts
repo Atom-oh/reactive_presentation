@@ -34,7 +34,11 @@ export class PlatformStack extends Stack {
     const publisherGroup = this.optionalContext('publisherGroup');
     // Accounts that must never read customer passwords: emails and/or Cognito subs, or `none`.
     const passwordViewDeny = this.optionalContext('passwordViewDeny') ?? DEFAULT_PASSWORD_VIEW_DENY;
-    parseDenyList(passwordViewDeny);
+    const deny = parseDenyList(passwordViewDeny);
+    if (deny.emails.size && !deny.subs.size) {
+      Annotations.of(this).addWarning(
+        'passwordViewDeny lists emails but no Cognito sub: a user who changes their own email attribute leaves the list');
+    }
     const certificateArn = this.optionalContext('productionCertificateArn');
     if (certificateArn && baseUrl !== DEFAULT_BASE_URL) {
       throw new Error(`productionCertificateArn requires baseUrl ${DEFAULT_BASE_URL}`);

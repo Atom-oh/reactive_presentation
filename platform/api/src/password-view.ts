@@ -1,7 +1,11 @@
 import type { Caller } from './auth.js';
 
-/** Used when PASSWORD_VIEW_DENY is unset, so a missing setting still keeps the shared demo account out. */
-export const DEFAULT_PASSWORD_VIEW_DENY = 'demo@atomai.click';
+/**
+ * The shared demo account by email and by its Cognito sub in the production pool. The sub matters:
+ * the pool's other app clients let users write their own email, which would otherwise leave the list.
+ * Also used when PASSWORD_VIEW_DENY is unset, so a missing setting still keeps the account out.
+ */
+export const DEFAULT_PASSWORD_VIEW_DENY = 'demo@atomai.click,d4a80dfc-5071-7081-26ba-fa037d655bdd';
 
 const SUB = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const EMAIL = /^[^\s@,]+@[^\s@,]+$/;

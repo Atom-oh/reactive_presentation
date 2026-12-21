@@ -1,6 +1,6 @@
 {
   "app": "npx tsx bin/platform.ts",
   "context": {
-    "remoteRelayStage": "paths"
+    "remoteRelayStage": "urls"
   }
 }

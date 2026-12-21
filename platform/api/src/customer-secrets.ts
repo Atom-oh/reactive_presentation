@@ -4,7 +4,8 @@ import { DeleteCommand, GetCommand, PutCommand, ScanCommand } from '@aws-sdk/lib
 import { dynamo } from './aws-clients.js';
 import { requiredEnv } from './env.js';
 
-// The key policy statement on the API role requires this context, so the key decrypts nothing else.
+// The API role's IAM statement requires this context. The key policy is the CDK default (account root),
+// so other principals in the account with kms:Decrypt on the key could still decrypt.
 const PURPOSE = 'remarp-customer-password';
 
 let kmsClient: KMSClient | undefined;

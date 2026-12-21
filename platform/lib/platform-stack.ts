@@ -276,7 +276,7 @@ export class PlatformStack extends Stack {
 
     // Only these exact HTML paths get a separate browsing context group. Decks
     // never receive these headers. The account frame requires crossOriginIsolated.
-    const portalPages = ['mine', 'auth', 'signin'];
+    const portalPages = ['mine', 'customers', 'auth', 'signin'];
     const portalHeaders = new cloudfront.ResponseHeadersPolicy(this, 'PortalSecurity', {
       customHeadersBehavior: { customHeaders: [
         { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },

@@ -1,5 +1,6 @@
 import { deckSlug } from './deck-name.js';
 import { isSilentMp4, motionLimit } from './motion.js';
+import { showLibrary } from './customer-library.js';
 import {
   sharedStorage, tabStorage, initialize, notifyHub, onAccountChange, retryLogin,
   logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion,
@@ -25,6 +26,7 @@ async function run(action) {
       dirty = false;
       hideRevealed();
       $('app').hidden = true;
+      $('customerLibrary').hidden = true;
       $('logout').hidden = true;
       $('name').textContent = '';
       $('login').hidden = false;
@@ -45,7 +47,7 @@ function on(id, action, event = 'click') {
 
 function show(view) {
   for (const id of ['list', 'editor', 'history', 'customers', 'destination']) $(id).hidden = view !== id;
-  document.querySelector('.tabs').hidden = !!publishing;
+  $('tools').hidden = !!publishing || (!canReadCustomers() && view === 'list');
   $('library').setAttribute('aria-current', view !== 'customers');
   $('accounts').setAttribute('aria-current', view === 'customers');
   $('password').value = '';
@@ -233,7 +235,9 @@ function ask(text, withInput = false) {
   dialog.returnValue = '';
   $('yes').onclick = () => dialog.close('ok');
   $('no').onclick = () => dialog.close();
-  field.onkeydown = event => { if (event.key === 'Enter') dialog.close('ok'); };
+  field.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) dialog.close('ok');
+  };
   return new Promise(resolve => {
     dialog.onclose = () => {
       const accepted = dialog.returnValue === 'ok';
@@ -946,14 +950,26 @@ run(async () => {
     location.replace(baseUrl + '/hub/mine/' + (location.hash === '#customers' ? '#customers' : ''));
     return;
   }
-  const start = await initialize({ page, manage: params.has('manage'), returnTo: params.get('returnTo') });
+  const start = await initialize({
+    page, manage: params.has('manage'), logout: params.has('logout'), returnTo: params.get('returnTo'),
+  });
   if (!start) return;
   baseUrl = start.baseUrl;
   openCustomers = start.openCustomers;
   me = await api('me');
-  $('name').textContent = me.name;
-  $('home').href = baseUrl;
+  $('home').href = $('public').href = baseUrl + '/';
+  $('customersLink').href = baseUrl + '/hub/customers/';
+  $('mine').href = $('name').href = baseUrl + '/hub/mine/';
+  $('name').textContent = (me.name || '발표자') + ' (로그인됨)';
+  $('name').title = '내 발표자료';
   $('logout').hidden = false;
+  $(page === 'customers' ? 'customersLink' : 'mine').setAttribute('aria-current', 'page');
+  document.querySelector('header').hidden = false;
+  if (page === 'customers') return showLibrary(baseUrl);
+  if (params.has('logout') && await ask('로그아웃할까요?')) {
+    me = null;
+    return logout();
+  }
   try {
     for (const [slug, rev] of JSON.parse(tabStorage.getItem('cleanup:' + me.sub) || '[]')) {
       if (typeof slug === 'string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug) &&

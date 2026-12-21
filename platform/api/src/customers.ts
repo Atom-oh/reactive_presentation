@@ -287,9 +287,12 @@ async function writeLogo(customer: string, logo: Logo) {
       condition = { IfNoneMatch: '*' };
     }
   }
+  // Keep the catalog label atomic with the artwork and readable via HeadObject.
+  const label = logo && typeof logo === 'object' && logo.displayName || customer;
   await s3().send(new PutObjectCommand({
     ...target,
     ...condition,
+    Metadata: { 'display-name': Buffer.from(label).toString('base64') },
     Body: JSON.stringify(logo),
     ContentType: 'application/json',
     CacheControl: 'private, no-store',

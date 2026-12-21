@@ -1,6 +1,6 @@
 # Remarp platform
 
-Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. Web login returns to the initiating hub URL. The signed-in link opens the existing dashboard.
+Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. Web login returns to the initiating hub URL. The signed-in header links to customer materials and the publishing dashboard.
 
 How it fits together:
 
@@ -102,14 +102,18 @@ to `/`. The original same-origin path, query and fragment are kept in the tab's 
 The previous CloudFront web callback and sign-out URLs remain registered. Direct visits
 to the old Web origin and `/login/` open the existing dashboard at `/hub/mine/`.
 Use the actual staging origin as baseUrl when testing.
+The customer library at `/hub/customers/` uses the same reader policy as the catalog API.
+It lists live decks by customer display name or path. The customer viewer checks the
+existing customer password cookie when opening a deck.
 
 The public hub stores only a display deadline for the account link. The existing isolated
-Web distribution retains the session and calls the API. The three static portal routes
+Web distribution retains the session and calls the API. The four static portal routes
 require COOP and COEP and deny framing. The edge blocks service worker registration on
-published paths and the portal unregisters old workers. Browsers blocking embedded storage
+published paths. The public hub and portal unregister old workers on entry. Previously registered workers can remain active until users visit one of these pages. Browsers blocking embedded storage
 may require a storage grant or an exception in site settings. Users may need to sign in
-once when moving from the previous top-level origin. Invalidate `/`, `/index.html`,
-`/login/*`, `/config.json` and `/hub/*` after rollout.
+once when moving from the previous top-level origin. After rollout, invalidate `/`,
+`/index.html`, `/login/*`, `/hub/*`, `/config.json` and `/meta/config.json`. The viewer
+request function rewrites `/config.json` to the CloudFront cache key `/meta/config.json`.
 
 Web and native clients receive one-hour ID and access tokens. Automatic renewal on demand lets users keep working through a 12-hour day without signing in again. Opening another dashboard window restores the shared session. The refresh window ends 30 days after the original sign-in, and renewals do not extend it.
 

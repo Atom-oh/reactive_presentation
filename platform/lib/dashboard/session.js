@@ -272,8 +272,9 @@ export async function initialize(portal) {
   }
   session = readSession();
   notifyHub('session', session?.deadline ?? null);
+  if (!session && portal.logout) return notifyHub('reload', '/');
   const destination = portal.page === 'signin' ? retryDestination :
-    '/hub/mine/' + (portal.manage ? '#customers' : '');
+    portal.page === 'customers' ? '/hub/customers/' : '/hub/mine/' + (portal.manage ? '#customers' : '');
   if (!session) return login(destination);
   if (portal.page === 'signin') return notifyHub('route', destination);
   return { baseUrl: config.baseUrl, openCustomers: portal.manage };

@@ -14,6 +14,7 @@ import {
   putEditors,
   takedownDeck,
 } from './decks.js';
+import { customerLibrary } from './customer-library.js';
 import { edgeMap } from './edge-map.js';
 import { HttpError } from './http-error.js';
 import type { Deps, Route } from './route.js';
@@ -48,6 +49,7 @@ export const routes: Route[] = [
   { method: 'POST', path: '/api/v1/drafts/{slug}/publish', run: publishDraft },
   { method: 'POST', path: '/api/v1/decks/{slug}/restore', run: restoreVersion },
   { method: 'PUT', path: '/api/v1/admin/customers/{customer}/logo', run: putLogo },
+  { method: 'GET', path: '/api/v1/customer-library', run: customerLibrary },
   { method: 'GET', path: '/api/v1/me', run: getMe },
   { method: 'POST', path: '/api/v1/decks', run: createDeck },
   { method: 'GET', path: '/api/v1/decks/{slug}', run: getDeckDetail },

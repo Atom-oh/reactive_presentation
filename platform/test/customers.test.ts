@@ -1,4 +1,4 @@
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { DecryptCommand, EncryptCommand, InvalidCiphertextException, KMSClient } from '@aws-sdk/client-kms';
 import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
@@ -426,6 +426,72 @@ describe('DELETE /api/v1/admin/customers/{customer}', () => {
     expect(s3Put('meta/customers/acme/logo.json')[0].Body).toBe('null');
     expect(kvs.has('acme')).toBe(false);
   });
+});
+
+it('authorizes the customer library before reading metadata and shows only live groups', async () => {
+  vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+  for (const name of ['acme', 'beta', 'empty', 'gamma']) kvs.set(name, ACME);
+  seedDeck({ slug: 'one', customer: 'acme' });
+  seedDeck({ slug: 'two', customer: 'beta' });
+  seedDeck({ slug: 'hidden', customer: 'empty', takenDown: true });
+  seedDeck({ slug: 'three', customer: 'gamma' });
+  seedDeck({ slug: 'public' });
+  s3.on(HeadObjectCommand).callsFake(async input => {
+    if (input.Key === 'meta/customers/gamma/logo.json') {
+      return { Metadata: { 'display-name': Buffer.from('고객 C').toString('base64') } };
+    }
+    if (input.Key === 'meta/customers/acme/logo.json') return { ETag: 'legacy' };
+    throw Object.assign(new Error(), { name: 'NotFound' });
+  });
+  s3.on(GetObjectCommand).callsFake(async input => {
+    if (input.Key === 'meta/customers/acme/logo.json') {
+      return { ETag: 'legacy', Body: { transformToString: async () => JSON.stringify({ displayName: '고객 A', poster: 'art' }) } };
+    }
+    throw Object.assign(new Error(), { name: 'NoSuchKey' });
+  });
+  const path = '/api/v1/customer-library';
+  expect((await call('GET', path, 'user')).statusCode).toBe(403);
+  expect(edgeMap.list).not.toHaveBeenCalled();
+  const result = await call('GET', path, 'admin');
+  expect(result.json.groups).toEqual([
+    { name: 'acme', displayName: '고객 A', entries: [expect.objectContaining({ slug: 'one' })] },
+    { name: 'beta', displayName: 'beta', entries: [expect.objectContaining({ slug: 'two' })] },
+    { name: 'gamma', displayName: '고객 C', entries: [expect.objectContaining({ slug: 'three' })] },
+  ]);
+  expect(result.body).not.toContain('ownerSub');
+  expect((await call('GET', path, 'admin')).json).toEqual(result.json);
+  expect(s3.commandCalls(GetObjectCommand)).toHaveLength(1);
+});
+
+it.each([
+  ['HEAD', 'AccessDenied'],
+  ['HEAD', 'SlowDown'],
+  ['GET', 'InternalError'],
+])('falls back only for the affected customer on logo %s %s and retries on the next visit', async (step, code) => {
+  kvs.set('alpha', ACME);
+  kvs.set('beta', ACME);
+  seedDeck({ slug: 'first', customer: 'alpha' });
+  seedDeck({ slug: 'second', customer: 'beta' });
+  const target = { Key: 'meta/customers/alpha/logo.json' };
+  const failure = Object.assign(new Error('S3 unavailable'), { name: code });
+  s3.on(HeadObjectCommand).resolves({ Metadata: { 'display-name': Buffer.from('두 번째').toString('base64') } });
+  const head = s3.on(HeadObjectCommand, target);
+  if (step === 'HEAD') {
+    head.rejectsOnce(failure);
+  } else {
+    head.resolvesOnce({ ETag: 'old' });
+    s3.on(GetObjectCommand, target).rejects(failure);
+  }
+  head.resolves({ Metadata: { 'display-name': Buffer.from('첫 번째').toString('base64') } });
+
+  const path = '/api/v1/customer-library';
+  const result = await call('GET', path, 'user');
+  expect(result.statusCode).toBe(200);
+  expect(result.json.groups).toEqual([
+    { name: 'alpha', displayName: 'alpha', entries: [expect.objectContaining({ slug: 'first' })] },
+    { name: 'beta', displayName: '두 번째', entries: [expect.objectContaining({ slug: 'second' })] },
+  ]);
+  expect((await call('GET', path, 'user')).json.groups[0].displayName).toBe('첫 번째');
 });
 
 describe('GET /api/v1/customers', () => {

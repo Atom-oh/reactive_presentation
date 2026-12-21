@@ -218,7 +218,8 @@ export class PlatformStack extends Stack {
     drafts.grantReadWriteData(api);
     decks.grantReadWriteData(api);
     versions.grantReadWriteData(api);
-    customerSecrets.grantReadWriteData(api);
+    // Only what customer-secrets.ts sends: no batch, update, query or stream access to the password copies.
+    customerSecrets.grant(api, 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:Scan');
     api.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['kms:Encrypt', 'kms:Decrypt'],

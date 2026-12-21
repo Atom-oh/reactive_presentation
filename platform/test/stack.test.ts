@@ -364,6 +364,9 @@ describe('PlatformStack', () => {
     expect(crypt[0].Condition).toEqual({ StringEquals: { 'kms:EncryptionContext:purpose': 'remarp-customer-password' } });
     const [secretsId] = resource('AWS::DynamoDB::Table', 'CustomerSecrets');
     expect(env(fnId).TABLE_CUSTOMER_SECRETS).toEqual({ Ref: secretsId });
+    // Only the four calls customer-secrets.ts makes on the password copies.
+    const onSecrets = statements.filter((s) => JSON.stringify(s.Resource).includes(`"${secretsId}"`));
+    expect(onSecrets.flatMap(actionsOf).sort()).toEqual(['dynamodb:DeleteItem', 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Scan']);
     const listUsers = statements.find((s) => actionsOf(s).includes('cognito-idp:ListUsers'));
     expect(JSON.stringify(listUsers!.Resource)).toContain('userpool/ap-northeast-2_TEST');
     expect(statements.filter((s) => s.Resource === '*')).toEqual([]);

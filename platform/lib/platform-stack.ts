@@ -1,5 +1,6 @@
 import { addMacInstaller } from './mac-installer.js';
 import { addRemote } from './remote.js';
+import { DEFAULT_PASSWORD_VIEW_DENY, parseDenyList } from '../api/src/password-view.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Annotations, CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
@@ -31,6 +32,9 @@ export class PlatformStack extends Stack {
     const authPrefix = this.requiredContext('authDomain', "the user pool's managed login domain prefix");
     const baseUrl = this.optionalContext('baseUrl') ?? DEFAULT_BASE_URL;
     const publisherGroup = this.optionalContext('publisherGroup');
+    // Accounts that must never read customer passwords: emails and/or Cognito subs, or `none`.
+    const passwordViewDeny = this.optionalContext('passwordViewDeny') ?? DEFAULT_PASSWORD_VIEW_DENY;
+    parseDenyList(passwordViewDeny);
     const certificateArn = this.optionalContext('productionCertificateArn');
     if (certificateArn && baseUrl !== DEFAULT_BASE_URL) {
       throw new Error(`productionCertificateArn requires baseUrl ${DEFAULT_BASE_URL}`);
@@ -196,6 +200,7 @@ export class PlatformStack extends Stack {
         TABLE_VERSIONS: versions.tableName,
         TABLE_CUSTOMER_SECRETS: customerSecrets.tableName,
         CUSTOMER_KEY_ID: customerKey.keyArn,
+        PASSWORD_VIEW_DENY: passwordViewDeny,
         BUCKET: bucket.bucketName,
         KVS_ARN: kvs.keyValueStoreArn,
         // Not the distribution domain: that would be a dependency cycle.

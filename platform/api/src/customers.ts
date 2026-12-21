@@ -7,6 +7,7 @@ import { requiredEnv } from './env.js';
 import { catalogEntries } from './catalog.js';
 import { deleteSecret, getSecret, openPassword, putSecret, routeDigest, sealPassword, secretDigests } from './customer-secrets.js';
 import { KeyExistsError } from './edge-map.js';
+import { canViewPasswords } from './password-view.js';
 import { customerHash, customerValue, isCustomerValue, listCustomers } from './customer.js';
 import { forbidden, notFound, requireCustomerReader } from './deck-access.js';
 import { HttpError } from './http-error.js';
@@ -140,7 +141,8 @@ export async function getCustomers({ caller, deps }: RouteContext): Promise<Rout
     decks: catalogEntries(decks, name).length,
     ...(digests && { password: digests.get(name) === routeDigest(values.get(name)!) ? 'stored' : 'reset_required' }),
   }));
-  return { status: 200, body: { customers } };
+  // Lets the app and the dashboard hide "view" for accounts that would get password_view_denied.
+  return { status: 200, body: { customers, canViewPasswords: canViewPasswords(caller) } };
 }
 
 type PasswordView =
@@ -155,6 +157,10 @@ export async function getCustomerPassword(ctx: RouteContext): Promise<RouteResul
   const audit = (outcome: string) => console.info(JSON.stringify({
     event: 'customer_password_view', customer: name, sub: caller.sub, email: caller.email, outcome, at: new Date().toISOString(),
   }));
+  if (!canViewPasswords(caller)) {
+    audit('denied');
+    throw new HttpError(403, 'password_view_denied', 'this account may not view customer passwords');
+  }
   let view: PasswordView;
   const secret = await getSecret(name);
   if (!secret) {

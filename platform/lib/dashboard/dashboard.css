@@ -180,6 +180,14 @@ form { display: grid; grid-template-columns: 1.6fr 1fr; gap: 1rem; margin: 1.25r
 label { display: grid; gap: .5rem; min-width: 0; }
 label.choice { display: flex; align-items: center; gap: .5rem; }
 .hint { color: var(--color-text-secondary); }
+.field { display: grid; gap: .5rem; min-width: 0; align-content: start; }
+.password-input { display: flex; gap: .5rem; }
+.password-input input { flex: 1; min-width: 0; }
+.field-error { color: var(--color-text-error); }
+#password[aria-invalid=true] { border-color: var(--color-text-error); }
+#passwordForm > label { align-content: start; }
+#passwordForm .row { grid-column: 1 / -1; margin: 0; }
+#passwordForm .row > :first-child { margin-right: 0; }
 #revealed { display: grid; gap: .75rem; margin-top: 1rem; }
 #revealed h2 { margin: 0; }
 #revealedPassword {

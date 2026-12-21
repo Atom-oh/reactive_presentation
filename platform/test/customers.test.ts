@@ -8,6 +8,7 @@ import { KeyExistsError, type EdgeMap } from '../api/src/edge-map.js';
 import { customerHash } from '../api/src/customer.js';
 import { createHandler, type FunctionUrlRequest } from '../api/src/handler.js';
 import type { DeckItem } from '../api/src/store.js';
+import { passwordProblem } from '../lib/dashboard/password-rule.js';
 import { conditionHolds } from './fake-condition.js';
 
 const ddb = mockClient(DynamoDBDocumentClient);
@@ -855,6 +856,18 @@ describe('PUT /api/v1/admin/customers/{customer} secret storage failures', () =>
     expect(r.statusCode).toBe(400);
     expect(r.json.code).toBe('password_too_long');
     expect(kms.commandCalls(EncryptCommand)).toHaveLength(0);
+  });
+
+  // The dashboard checks a typed password before its confirmation; it must not refuse what the API takes, or the reverse.
+  it.each([
+    ['1234567'], ['12345678'], [' '.repeat(8)], ['  abcdefg  '], [' abcdefgh '], ['\u3000abcdefg\u3000'],
+    ['🔑🔑🔑🔑'], ['🔑'.repeat(8)], ['x'.repeat(128)], ['x'.repeat(129)], ['🔑'.repeat(64)], ['🔑'.repeat(65)],
+  ])('the dashboard rule judges %j as the API does', async (password) => {
+    const quiet = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password });
+    quiet.mockRestore();
+    expect([200, 400]).toContain(r.statusCode);
+    expect(passwordProblem(password)).toBe(r.statusCode === 200 ? null : r.json.code);
   });
 });
 

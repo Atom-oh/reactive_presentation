@@ -219,6 +219,7 @@ export class PlatformStack extends Stack {
         baseUrl,
         stage: this.requiredContext('remoteRelayStage', 'the relay rollout step, committed in cdk.json') as RelayStage,
         edgeSecretVersion: this.optionalContext('remoteRelayEdgeSecretVersion'),
+        originDomain: this.relayOriginDomain(),
       })
       : undefined;
     bucket.grantRead(api);
@@ -426,6 +427,17 @@ export class PlatformStack extends Stack {
       throw new Error('The production alias requires an explicit remoteRelay=true (or false to remove the relay)');
     }
     return relay === 'true';
+  }
+
+  /** The committed origin name; its certificate and zone come with the production context. */
+  private relayOriginDomain() {
+    const name = this.optionalContext('remoteRelayOriginDomain');
+    if (!name) return undefined;
+    return {
+      name,
+      certificateArn: this.requiredContext('remoteRelayOriginCertificateArn', `an existing ACM certificate in ${this.region} covering ${name}`),
+      zoneId: this.requiredContext('remoteRelayOriginZoneId', `the public hosted zone that holds ${name}`),
+    };
   }
 
   private optionalContext(key: string): string | undefined {

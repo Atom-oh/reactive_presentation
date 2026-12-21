@@ -72,10 +72,13 @@ Review `tools/remarp-mac/scripts/install-personal.sh` in Atom-oh/oh-my-cloud-ski
 
 ```bash
 -c productionCertificateArn="${CERT_ARN:?}" -c remoteRelay=true \
--c macInstallerCommit="${REVIEWED_COMMIT:?}" -c macInstallerSha256="${REVIEWED_SHA256:?}"
+-c macInstallerCommit="${REVIEWED_COMMIT:?}" -c macInstallerSha256="${REVIEWED_SHA256:?}" \
+-c remoteRelayOriginCertificateArn="${RELAY_CERT_ARN:?}" -c remoteRelayOriginZoneId="${ZONE_ID:?}"
 ```
 
-The relay rollout step is not a command-line flag. It lives in `platform/cdk.json` as `remoteRelayStage` (`paths`, `urls` or `enforce`), so every synth, diff and deploy from a checkout uses the committed step. Change it only in a reviewed commit. Synthesis fails on a missing or unknown step, on the retired `remoteRelayEdgeUrls`/`remoteRelayEnforceEdge` flags, and on the production alias without an explicit `remoteRelay=true` (or `false` to remove the relay on purpose). A command-line `-c remoteRelayStage=…` overrides the file and is meant only for a rollback deploy, which the next commit must then record.
+The last two belong to the relay origin domain committed as `remoteRelayOriginDomain` (phase 2a-1 below). Without that key they are ignored.
+
+The relay rollout step is not a command-line flag. It lives in `platform/cdk.json` as `remoteRelayStage` (`paths`, `urls`, `enforce` or `closed`), so every synth, diff and deploy from a checkout uses the committed step. Change it only in a reviewed commit. Synthesis fails on a missing or unknown step, on the retired `remoteRelayEdgeUrls`/`remoteRelayEnforceEdge` flags, and on the production alias without an explicit `remoteRelay=true` (or `false` to remove the relay on purpose). A command-line `-c remoteRelayStage=…` overrides the file and is meant only for a rollback deploy, which the next commit must then record.
 
 Synthesis uses curl to fetch the fixed raw GitHub path at the full 40-character commit. Both pins use lowercase hex. A partial pair, failed download, empty file or SHA-256 mismatch stops synthesis before deployment. The verified bytes go to a private S3 bucket under a digest prefix before CloudFront switches origins. The exact HTTPS path serves plain text directly with caching disabled and `Cache-Control: no-store`. A missing object returns 404.
 
@@ -392,8 +395,8 @@ All messages are JSON text. All binary values use unpadded base64url.
 
 | | `/relay/` | `/relay/ws` |
 | --- | --- | --- |
-| Origin | RemotePage Function URL, `AWS_IAM`, OAC, `aws:SourceArn` = this distribution | WebSocket API execute-api host, HTTPS only, TLS 1.2 |
-| Viewer function | exact `/relay/` → `/`, otherwise 404 | exact `/relay/ws` → `/live` (the stage), otherwise 404 |
+| Origin | RemotePage Function URL, `AWS_IAM`, OAC, `aws:SourceArn` = this distribution; adds `x-remarp-edge` | WebSocket API: the custom domain `remoteRelayOriginDomain` (API mapping key `live`) once committed, the execute-api host before; HTTPS only, TLS 1.2; adds `x-remarp-edge` |
+| Viewer function | exact `/relay/` → `/`, otherwise 404 | exact `/relay/ws` → `/live` (the stage, or the mapping key), otherwise 404 |
 | Cache | `CachingDisabled`; the page also sends `private, no-store` | `CachingDisabled`, compression off |
 | Forwarded | nothing | `Origin`, `Sec-WebSocket-Key/Version/Protocol/Extensions/Accept`; no Host, cookies or query strings |
 | Methods | GET, HEAD | GET, HEAD (the upgrade) |
@@ -405,16 +408,26 @@ reconnect after a close, so neither limit ends a talk. The origin read timeout
 (30 seconds) does not apply to an open socket; a 150-second idle socket still
 answered a ping through CloudFront in the scratch check.
 
-API Gateway has no OAC. CloudFront adds `x-remarp-edge` to every socket request
+API Gateway has no OAC. CloudFront adds `x-remarp-edge` to every socket and page request
 from the generated secret (a CloudFormation dynamic reference, never a literal
 in the template). `$connect` reads the `AWSCURRENT` value at runtime, caches it
 for five minutes and compares in constant time. Only on a mismatch does it also
 read and cache `AWSPREVIOUS`, so a rotation never refuses the value CloudFront is
 still sending. A wrong header is refused, and an unreadable secret answers 503. A missing
-header means the client reached execute-api directly. The relay logs only an
+header means the client reached API Gateway directly. The relay logs only an
 embedded metric `Remarp/Relay Connect` with `Path=Edge|Direct`, never headers.
-Browser sockets must also come from `REMOTE_ORIGINS`: the platform origin, and
-during phase 1 the legacy execute-api page.
+The page runs the same check and logs `Remarp/Relay Page` the same way: `Edge` is
+a load through CloudFront, `Direct` a load of the legacy execute-api page (CloudFront
+never sends the header there). Browser sockets must also come from `REMOTE_ORIGINS`:
+the platform origin, and until `enforce` the legacy execute-api page.
+
+The custom domain is a public regional endpoint like execute-api: anyone who knows
+the name can open a socket there, and no VPC, security group or IP rule sits in
+front of it (none is added). Only the header check refuses such sockets, from
+`enforce` on, inside `$connect`. The name, the alias record and `closed` (which
+removes the execute-api names) narrow the surface, but none of them is access
+control. Keep the secret out of logs, rotate it if it leaks (below), and treat
+`get-distribution`/`get-distribution-config` output as secret: it shows the header value.
 
 Moving the page onto the platform domain gives up the separate page origin. Any
 published deck now passes the `Origin` check, so the relay depends on its
@@ -446,22 +459,62 @@ URLs it was created with for up to four hours, including reconnects.
    Doing 1a and 1b in one deploy could hand out URLs before CloudFront has the
    new behaviors, because the Lambda environment cannot depend on the
    distribution without a cycle.
-3. **2a: enforce, then switch the origin.** Wait until `Path=Direct` has stayed 0
-   for at least a day (rooms last four hours), and `Path=Edge` keeps arriving (a
-   silent metric is not proof). Then commit `remoteRelayStage: "enforce"`: sockets
-   without the header and the legacy page origin are refused. Phase 2 also removes the RemotePhone HTTP API. Before
-   2b, add an API Gateway custom domain for the WebSocket API: a regional ACM
-   certificate in ap-northeast-2, an API mapping for the `live` stage, and an
-   alias record in the `atomai.click` zone. Then point the CloudFront origin and
-   `REMOTE_CALLBACK` (`https://<domain>` with no stage path) at it.
-4. **2b: `disableExecuteApiEndpoint: true`.** Only after 2a is live, in a window
-   with no live rooms. Synthesis must refuse the disable unless the stage is `enforce`. The scratch check
-   showed that disabling the default endpoint immediately refuses new
-   sockets through a CloudFront origin on the execute-api host. Frames on
-   sockets already open stopped reaching the relay. The custom-domain origin is
-   therefore not optional. The custom domain is still a regional endpoint that
-   anyone can reach. The header enforcement from 2a is what limits it to
-   CloudFront. 2b removes the second, unprotected name.
+3. **2a-1: move the origin to the custom domain** (still soft). A reviewed commit
+   adds `remoteRelayOriginDomain` (`remarp-relay-origin.atomai.click`) to `cdk.json`.
+   Every production synth, diff and deploy then also needs
+   `-c remoteRelayOriginCertificateArn="${RELAY_CERT_ARN:?}"` (the existing ACM
+   certificate for `*.atomai.click` in ap-northeast-2; no new certificate) and
+   `-c remoteRelayOriginZoneId="${ZONE_ID:?}"` (the public `atomai.click` zone).
+   Synthesis fails when either is missing. The deploy creates the regional custom
+   domain (TLS 1.2), the API mapping with key `live`, and an alias A record. It also
+   points the `/relay/ws` origin and `REMOTE_CALLBACK` (`https://<domain>/live`,
+   PostToConnection) at the domain. The distribution and Lambdas wait for the mapping and record.
+   CloudFront starts sending the header to the page origin too. Nothing is refused
+   yet. Verify a CloudFront pairing, then `Connect`/`Page` `Path=Edge`. A direct socket on
+   the domain without the header still opens (counted `Direct`). Roll back with
+   `-c remoteRelayOriginDomain=` (empty), then revert the commit.
+4. **2a-2: enforce** (`remoteRelayStage: "enforce"`). Wait until `Path=Direct` has stayed 0
+   for `Connect` and `Page` for at least a day (rooms last four hours), and `Path=Edge` keeps arriving (a
+   silent metric is not proof). Only the RemoteRelay and RemotePage environments change, because
+   CloudFront already sends the header everywhere after 2a-1. From then on `$connect` (both execute-api and the
+   custom domain) refuses a socket without a valid header, as well as the legacy page origin.
+   The page refuses the legacy execute-api route with 403. Synthesis refuses `enforce` without
+   `remoteRelayOriginDomain`. Roll back with `-c remoteRelayStage=urls`, then revert the commit.
+5. **2b: close the default endpoints** (`remoteRelayStage: "closed"`). Only after 2a-2 is live.
+   `disableExecuteApiEndpoint` is set on both APIs, and nothing else changes. Synthesis refuses `closed`
+   without `remoteRelayOriginDomain`. Roll back with `-c remoteRelayStage=enforce`. Disabling
+   execute-api also ends a CloudFront origin on the execute-api host: new sockets fail, and frames on
+   open ones stop reaching the relay. That is why 2a-1 moves the origin and the callback first.
+   The custom domain remains the regional endpoint described above. The header enforcement
+   from 2a-2 is what limits it to CloudFront, and 2b removes the second, unprotected names.
+
+Phase 2 was rehearsed on a temporary stack (`RemarpRelayDomainCheck`, deleted
+afterwards) with the same `addRemote` code and a temporary name under `atomai.click`:
+- 2a-1: a full pairing through CloudFront, with every relay reply posted through
+  `https://<domain>/live`. The page loaded through OAC with the header. The legacy page and
+  direct sockets (execute-api and the domain) were still admitted.
+- 2a-2: execute-api, the domain without the header or with a wrong one, and the legacy page origin
+  answered 403. The legacy page answered 403 `Forbidden`. A real Chromium phone paired through
+  CloudFront: no command while waiting, `next` while presenting.
+- 2b:
+  - Both APIs reported `DisableExecuteApiEndpoint: true`.
+  - A socket on the execute-api name got 403 without invoking the relay.
+  - A socket on the domain without the header got 403 from the relay.
+  - The legacy page answered 404.
+  - A CloudFront pairing still delivered both ways.
+  - A CloudFront socket pair kept open across the 2b deploy exchanged frames every 20 seconds
+    for seven minutes without a failure.
+
+Installed Macs do not hold relay addresses. Every build with the internet remote (0.3.1 to 0.3.16,
+the untagged first `remarp-personal` build, and main) keeps the session only in memory
+(`RelayHost.session`). It is created by `POST /api/v1/remote/sessions` each time the remote is turned on,
+and dropped on stop, expiry or quit. Its sockets use an ephemeral `URLSession` with no cookie or cache
+store, and nothing about the relay goes to UserDefaults or a file. A Mac therefore follows whatever
+the server hands out at the next session. Since 1b (2026-12-21 11:28 UTC) that is CloudFront for every
+version. `enforce` can break only rooms created before 1b, which end within four hours, and phones still
+on a legacy page loaded for such a room. A room created before 1b reconnects to execute-api
+for its lifetime. A scan at 11:30 UTC on the day of 1b found no such room. Re-check the metrics and
+the table (rows with an `owner`) right before 2a-2.
 
 #### Rotating the CloudFront header secret
 

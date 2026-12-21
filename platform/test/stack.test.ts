@@ -64,6 +64,11 @@ const deploymentTo = (prefix: string) => {
 describe('PlatformStack', () => {
   describe('phone relay', () => {
     const PROD = { ...CONTEXT, baseUrl: 'https://presentation.atomai.click', remoteRelay: 'true', remoteRelayStage: 'paths' };
+    const DOMAIN = {
+      remoteRelayOriginDomain: 'remarp-relay-origin.atomai.click',
+      remoteRelayOriginCertificateArn: 'arn:aws:acm:ap-northeast-2:123456789012:certificate/12345678-1234-1234-1234-123456789abc',
+      remoteRelayOriginZoneId: 'Z0123456789ABCDEFGHIJ',
+    };
     let relay: Template;
     let edge: Template;
     beforeAll(() => {
@@ -99,6 +104,9 @@ describe('PlatformStack', () => {
       expect(b.OriginRequestPolicyId).toBeUndefined();
       expect(b.FunctionAssociations).toHaveLength(1);
       expect(origin.OriginAccessControlId).toBeDefined();
+      // Signed by OAC, and carrying the header the page checks once enforced.
+      expect(origin.OriginCustomHeaders.map((h: { HeaderName: string }) => h.HeaderName)).toEqual(['x-remarp-edge']);
+      expect(JSON.stringify(origin.OriginCustomHeaders[0].HeaderValue)).toMatch(/\{\{resolve:secretsmanager:/);
       const urls = of(relay, 'AWS::Lambda::Url').map(([, r]) => r.Properties);
       expect(urls).toHaveLength(2);
       for (const url of urls) expect(url.AuthType).toBe('AWS_IAM');
@@ -162,20 +170,114 @@ describe('PlatformStack', () => {
       expect(origins).toContain('RemotePhone');
     });
 
-    it('enforcement drops the legacy page origin', () => {
-      const enforced = synth({ ...PROD, remoteRelayStage: 'enforce' }).template;
-      const [vars] = fn(enforced, 'RemoteRelay').map(f => f.Environment.Variables);
-      expect(vars.REMOTE_EDGE_ENFORCE).toBe('true');
-      expect(vars.REMOTE_ORIGINS).toBe('https://presentation.atomai.click');
-      expect(fn(enforced, 'Api')[0].Environment.Variables.REMOTE_WS).toBe('wss://presentation.atomai.click/relay/ws');
-    }, 180_000);
+    describe('phase 2: custom domain origin, enforcement, closed default endpoints', () => {
+      let domain: Template;
+      let enforced: Template;
+      let closed: Template;
+      beforeAll(() => {
+        domain = synth({ ...PROD, ...DOMAIN, remoteRelayStage: 'urls' }).template;
+        enforced = synth({ ...PROD, ...DOMAIN, remoteRelayStage: 'enforce' }).template;
+        closed = synth({ ...PROD, ...DOMAIN, remoteRelayStage: 'closed' }).template;
+      }, 540_000);
+      const changed = (a: Template, b: Template) => {
+        const before = a.toJSON().Resources, after = b.toJSON().Resources;
+        return [...new Set([...Object.keys(before), ...Object.keys(after)])]
+          .filter(id => JSON.stringify(before[id]) !== JSON.stringify(after[id])).sort();
+      };
+
+      it('2a-1: moves the CloudFront origin and PostToConnection to the custom domain, still soft', () => {
+        domain.hasResourceProperties('AWS::ApiGatewayV2::DomainName', {
+          DomainName: 'remarp-relay-origin.atomai.click',
+          DomainNameConfigurations: [{
+            CertificateArn: DOMAIN.remoteRelayOriginCertificateArn, EndpointType: 'REGIONAL', SecurityPolicy: 'TLS_1_2',
+          }],
+        });
+        domain.hasResourceProperties('AWS::ApiGatewayV2::ApiMapping', { ApiMappingKey: 'live', Stage: Match.anyValue() });
+        domain.hasResourceProperties('AWS::Route53::RecordSet', {
+          Name: 'remarp-relay-origin.atomai.click.', Type: 'A', HostedZoneId: DOMAIN.remoteRelayOriginZoneId,
+          AliasTarget: Match.objectLike({ DNSName: Match.anyValue() }),
+        });
+        // Existing ACM certificate only, no new one.
+        expect(of(domain, 'AWS::CertificateManager::Certificate')).toHaveLength(0);
+        const { origin, b } = behavior(domain, '/relay/ws');
+        expect(origin.DomainName).toBe('remarp-relay-origin.atomai.click');
+        expect(origin.OriginCustomHeaders[0].HeaderName).toBe('x-remarp-edge');
+        // The mapping key keeps /live, so the edge function stays as it is.
+        expect(b.FunctionAssociations).toEqual(behavior(edge, '/relay/ws').b.FunctionAssociations);
+        for (const name of ['Api', 'RemoteRelay']) {
+          const vars = fn(domain, name)[0].Environment.Variables;
+          expect(vars.REMOTE_CALLBACK).toBe('https://remarp-relay-origin.atomai.click/live');
+          expect(vars.REMOTE_WS).toBe('wss://presentation.atomai.click/relay/ws');
+        }
+        for (const name of ['RemoteRelay', 'RemotePage']) expect(fn(domain, name)[0].Environment.Variables.REMOTE_EDGE_ENFORCE).toBe('false');
+        // CloudFront and the Lambdas wait for the mapping and the DNS record.
+        const resources = domain.toJSON().Resources as Record<string, Resource & { DependsOn?: string[] }>;
+        const ids = (prefix: string) => Object.keys(resources).filter(id => id.startsWith(prefix));
+        const [mapping] = ids('RemoteOriginMapping'), [record] = ids('RemoteOriginRecord');
+        const waiting = [...ids('Cdn'), ...ids('RemoteRelay'), ...ids('Api')]
+          .filter(i => ['AWS::CloudFront::Distribution', 'AWS::Lambda::Function'].includes(resources[i].Type));
+        expect(waiting.map(i => resources[i].Type).sort()).toEqual(['AWS::CloudFront::Distribution', 'AWS::Lambda::Function', 'AWS::Lambda::Function']);
+        for (const id of waiting) expect(resources[id].DependsOn).toEqual(expect.arrayContaining([mapping, record]));
+        // Nothing else under them (OACs, permissions, roles) gains a dependency.
+        const others = Object.keys(resources).filter(id => !waiting.includes(id) && (resources[id].DependsOn ?? []).includes(mapping));
+        expect(others).toEqual([]);
+        for (const api of of(domain, 'AWS::ApiGatewayV2::Api')) expect(api[1].Properties.DisableExecuteApiEndpoint).toBeUndefined();
+      });
+
+      it('2a-2: enforcement changes only the relay and page environments', () => {
+        for (const name of ['RemoteRelay', 'RemotePage']) expect(fn(enforced, name)[0].Environment.Variables.REMOTE_EDGE_ENFORCE).toBe('true');
+        const [vars] = fn(enforced, 'RemoteRelay').map(f => f.Environment.Variables);
+        expect(vars.REMOTE_ORIGINS).toBe('https://presentation.atomai.click');
+        expect(fn(enforced, 'Api')[0].Environment.Variables.REMOTE_WS).toBe('wss://presentation.atomai.click/relay/ws');
+        // CloudFront already sends the header everywhere: no distribution change races the flip.
+        const ids = changed(domain, enforced);
+        expect(ids.map(id => enforced.toJSON().Resources[id].Type)).toEqual(['AWS::Lambda::Function', 'AWS::Lambda::Function']);
+        expect(ids.every(id => /^Remote(Relay|Page)/.test(id))).toBe(true);
+        expect(() => synth({ ...PROD, remoteRelayStage: 'enforce' })).toThrow(/requires remoteRelayOriginDomain/);
+      });
+
+      it('2b: closed turns off both execute-api endpoints and nothing else', () => {
+        const apis = of(closed, 'AWS::ApiGatewayV2::Api');
+        expect(apis).toHaveLength(2);
+        for (const [, api] of apis) expect(api.Properties.DisableExecuteApiEndpoint).toBe(true);
+        const ids = changed(enforced, closed);
+        expect(ids.map(id => closed.toJSON().Resources[id].Type)).toEqual(['AWS::ApiGatewayV2::Api', 'AWS::ApiGatewayV2::Api']);
+        for (const name of ['RemoteRelay', 'RemotePage']) expect(fn(closed, name)[0].Environment.Variables.REMOTE_EDGE_ENFORCE).toBe('true');
+        expect(() => synth({ ...PROD, remoteRelayStage: 'closed' })).toThrow(/requires remoteRelayOriginDomain/);
+      });
+
+      it('validates the origin domain context', () => {
+        const at = (extra: Record<string, string>) => () => synth({ ...PROD, ...DOMAIN, remoteRelayStage: 'urls', ...extra });
+        const { remoteRelayOriginCertificateArn: _c, ...noCert } = DOMAIN;
+        expect(() => synth({ ...PROD, ...noCert, remoteRelayStage: 'urls' })).toThrow(/remoteRelayOriginCertificateArn/);
+        const { remoteRelayOriginZoneId: _z, ...noZone } = DOMAIN;
+        expect(() => synth({ ...PROD, ...noZone, remoteRelayStage: 'urls' })).toThrow(/remoteRelayOriginZoneId/);
+        expect(at({ remoteRelayOriginCertificateArn: DOMAIN.remoteRelayOriginCertificateArn.replace('ap-northeast-2', 'us-east-1') }))
+          .toThrow(/regional certificate/);
+        expect(at({ remoteRelayOriginZoneId: 'zone' })).toThrow(/hosted zone ID/);
+        expect(at({ remoteRelayOriginDomain: 'presentation.atomai.click' })).toThrow(/differ from the platform host/);
+        for (const bad of ['atomai.click', 'Relay.atomai.click', 'relay.atomai.click/x', 'https://relay.atomai.click']) {
+          expect(at({ remoteRelayOriginDomain: bad })).toThrow(/remoteRelayOriginDomain/);
+        }
+      });
+
+      it('opens no network path and creates no VPC', () => {
+        for (const t of [domain, closed]) {
+          expect(JSON.stringify(t.toJSON())).not.toMatch(/0\.0\.0\.0\/0|::\/0/);
+          for (const type of ['AWS::EC2::VPC', 'AWS::EC2::SecurityGroup', 'AWS::ElasticLoadBalancingV2::LoadBalancer']) {
+            expect(of(t, type)).toHaveLength(0);
+          }
+        }
+      });
+    });
 
     it('takes the rollout step only from a known remoteRelayStage, committed in cdk.json', () => {
       const committed = JSON.parse(readFileSync(new URL('../cdk.json', import.meta.url), 'utf8')).context;
       expect(committed.remoteRelayStage).toBe('urls');
+      expect(committed.remoteRelayOriginDomain).toBe(DOMAIN.remoteRelayOriginDomain);
       const { remoteRelayStage: _, ...missing } = PROD;
       expect(() => synth(missing)).toThrow(/remoteRelayStage/);
-      expect(() => synth({ ...PROD, remoteRelayStage: 'url' })).toThrow(/paths, urls, enforce/);
+      expect(() => synth({ ...PROD, remoteRelayStage: 'url' })).toThrow(/paths, urls, enforce, closed/);
       // The retired per-step flags fail loudly instead of being ignored.
       expect(() => synth({ ...PROD, remoteRelayEdgeUrls: 'true' })).toThrow(/replaced by remoteRelayStage/);
       expect(() => synth({ ...PROD, remoteRelayEnforceEdge: 'true' })).toThrow(/replaced by remoteRelayStage/);

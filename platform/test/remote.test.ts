@@ -227,6 +227,27 @@ describe('CloudFront origin header', () => {
     expect((await connect({ 'x-remarp-edge': SECRET })).statusCode).toBe(200);
   });
 
+  it('serves the page to CloudFront, counts the legacy route and refuses it once enforced', async () => {
+    const load = (headers: Record<string, string>) => page({ headers });
+    expect((await load({ 'x-remarp-edge': SECRET })).statusCode).toBe(200);
+    // The legacy execute-api route: CloudFront never sends the header there.
+    expect((await load({})).statusCode).toBe(200);
+    expect(log.mock.calls.map(([line]) => JSON.parse(line)).map(m => [m.Path, m.Page])).toEqual([['Edge', 1], ['Direct', 1]]);
+    vi.stubEnv('REMOTE_EDGE_ENFORCE', 'true');
+    const refused = await load({});
+    expect(refused).toMatchObject({ statusCode: 403, body: 'Forbidden' });
+    expect(refused.headers['Cache-Control']).toBe('no-store');
+    expect((await load({ 'x-remarp-edge': 'X'.repeat(64) })).statusCode).toBe(403);
+    const served = await load({ 'X-Remarp-Edge': SECRET });
+    expect(served.statusCode).toBe(200);
+    expect(served.body).toContain('<script>');
+    secrets.reset();
+    secrets.on(GetSecretValueCommand).rejects(new Error('throttled'));
+    resetEdgeCache();
+    expect((await load({ 'x-remarp-edge': SECRET })).statusCode).toBe(503);
+    expect(JSON.stringify(log.mock.calls)).not.toContain(SECRET.slice(0, 16));
+  });
+
   it('refuses with 503 while the secret is unreadable and retries on the next socket', async () => {
     secrets.reset();
     secrets.on(GetSecretValueCommand, { VersionStage: 'AWSCURRENT' }).rejectsOnce(new Error('throttled')).resolves({ SecretString: SECRET });

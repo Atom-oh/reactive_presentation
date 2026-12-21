@@ -14,14 +14,14 @@ const CONTEXT = { userPoolId: 'ap-northeast-2_TEST', authDomain: 'example-auth' 
 const outdirs: string[] = [];
 afterAll(() => outdirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
-function synth(context: Record<string, string>) {
+function synth(context: Record<string, string>, account?: string) {
   const dir = mkdtempSync(join(tmpdir(), 'remarp-stack-'));
   outdirs.push(dir);
   const app = new App({ context, outdir: dir });
   // Silences CDK's "Bundling asset ..." progress line.
   const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   try {
-    const stack = new PlatformStack(app, 'Test', { env: { region: 'ap-northeast-2' } });
+    const stack = new PlatformStack(app, 'Test', { env: { account, region: 'ap-northeast-2' } });
     return { app, stack, template: Template.fromStack(stack) };
   } finally {
     stderr.mockRestore();
@@ -67,7 +67,7 @@ describe('PlatformStack', () => {
     const DOMAIN = {
       productionCertificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789abc',
       remoteRelayOriginDomain: 'remarp-relay-origin.atomai.click',
-      remoteRelayOriginCertificateArn: 'arn:aws:acm:ap-northeast-2:123456789012:certificate/12345678-1234-1234-1234-123456789abc',
+      remoteRelayOriginCertificateId: '12345678-1234-1234-1234-123456789abc',
       remoteRelayOriginZoneId: 'Z0123456789ABCDEFGHIJ',
     };
     let relay: Template;
@@ -190,9 +190,13 @@ describe('PlatformStack', () => {
         domain.hasResourceProperties('AWS::ApiGatewayV2::DomainName', {
           DomainName: 'remarp-relay-origin.atomai.click',
           DomainNameConfigurations: [{
-            CertificateArn: DOMAIN.remoteRelayOriginCertificateArn, EndpointType: 'REGIONAL', SecurityPolicy: 'TLS_1_2',
+            CertificateArn: Match.anyValue(), EndpointType: 'REGIONAL', SecurityPolicy: 'TLS_1_2',
           }],
         });
+        // The ARN comes from the stack's own account and region plus the committed certificate ID.
+        const [[, name]] = of(domain, 'AWS::ApiGatewayV2::DomainName');
+        expect(JSON.stringify(name.Properties.DomainNameConfigurations[0].CertificateArn))
+          .toMatch(new RegExp(`"arn:aws:acm:ap-northeast-2:",\\{"Ref":"AWS::AccountId"\\},":certificate/${DOMAIN.remoteRelayOriginCertificateId}"`));
         domain.hasResourceProperties('AWS::ApiGatewayV2::ApiMapping', { ApiMappingKey: 'live', Stage: Match.anyValue() });
         domain.hasResourceProperties('AWS::Route53::RecordSet', {
           Name: 'remarp-relay-origin.atomai.click.', Type: 'A', HostedZoneId: DOMAIN.remoteRelayOriginZoneId,
@@ -249,12 +253,18 @@ describe('PlatformStack', () => {
 
       it('validates the origin domain context', () => {
         const at = (extra: Record<string, string>) => () => synth({ ...PROD, ...DOMAIN, remoteRelayStage: 'urls', ...extra });
-        const { remoteRelayOriginCertificateArn: _c, ...noCert } = DOMAIN;
-        expect(() => synth({ ...PROD, ...noCert, remoteRelayStage: 'urls' })).toThrow(/remoteRelayOriginCertificateArn/);
+        const { remoteRelayOriginCertificateId: _c, ...noCert } = DOMAIN;
+        expect(() => synth({ ...PROD, ...noCert, remoteRelayStage: 'urls' })).toThrow(/"remoteRelayOriginCertificateId".*in cdk\.json/);
         const { remoteRelayOriginZoneId: _z, ...noZone } = DOMAIN;
-        expect(() => synth({ ...PROD, ...noZone, remoteRelayStage: 'urls' })).toThrow(/remoteRelayOriginZoneId/);
-        expect(at({ remoteRelayOriginCertificateArn: DOMAIN.remoteRelayOriginCertificateArn.replace('ap-northeast-2', 'us-east-1') }))
-          .toThrow(/regional certificate/);
+        expect(() => synth({ ...PROD, ...noZone, remoteRelayStage: 'urls' })).toThrow(/"remoteRelayOriginZoneId".*in cdk\.json/);
+        expect(at({ remoteRelayOriginCertificateId: 'arn:aws:acm:ap-northeast-2:123456789012:certificate/12345678-1234-1234-1234-123456789abc' }))
+          .toThrow(/not an ARN/);
+        // The first draft's flag is accepted only when it names the committed certificate.
+        const draftArn = `arn:aws:acm:ap-northeast-2:123456789012:certificate/${DOMAIN.remoteRelayOriginCertificateId}`;
+        expect(at({ remoteRelayOriginCertificateArn: draftArn.replace('12345678-', '87654321-') })).toThrow(/conflicts with remoteRelayOriginCertificateId/);
+        expect(at({ remoteRelayOriginCertificateArn: draftArn.replace('ap-northeast-2', 'us-east-1') })).toThrow(/conflicts/);
+        expect(() => synth({ ...PROD, ...DOMAIN, remoteRelayStage: 'urls', remoteRelayOriginCertificateArn: draftArn }, '210987654321'))
+          .toThrow(/conflicts/);
         expect(at({ remoteRelayOriginZoneId: 'zone' })).toThrow(/hosted zone ID/);
         expect(at({ remoteRelayOriginDomain: 'presentation.atomai.click' })).toThrow(/differ from the platform host/);
         for (const bad of ['atomai.click', 'Relay.atomai.click', 'relay.atomai.click/x', 'https://relay.atomai.click']) {
@@ -266,7 +276,7 @@ describe('PlatformStack', () => {
         expect(of(staging, 'AWS::ApiGatewayV2::DomainName')).toHaveLength(0);
         expect(JSON.stringify(behavior(staging, '/relay/ws').origin.DomainName)).toContain('execute-api');
         expect(() => synth({ ...PROD, ...elsewhere, remoteRelayStage: 'enforce' })).toThrow(/only the production alias/);
-      });
+      }, 180_000);
 
       it('opens no network path and creates no VPC', () => {
         for (const t of [domain, closed]) {
@@ -282,6 +292,28 @@ describe('PlatformStack', () => {
       const committed = JSON.parse(readFileSync(new URL('../cdk.json', import.meta.url), 'utf8')).context;
       expect(committed.remoteRelayStage).toBe('enforce');
       expect(committed.remoteRelayOriginDomain).toBe(DOMAIN.remoteRelayOriginDomain);
+      // The existing production command (no relay-origin flags) gets everything from cdk.json.
+      expect(Object.keys(committed).sort())
+        .toEqual(['remoteRelayOriginCertificateId', 'remoteRelayOriginDomain', 'remoteRelayOriginZoneId', 'remoteRelayStage']);
+      // No account ID in the public repository: only the certificate's ID is committed.
+      expect(JSON.stringify(committed)).not.toMatch(/\d{12}|arn:/);
+      const account = '123456789012';
+      const fromFile = synth({ ...PROD, productionCertificateArn: DOMAIN.productionCertificateArn, ...committed }, account).template;
+      fromFile.hasResourceProperties('AWS::ApiGatewayV2::DomainName', {
+        DomainName: committed.remoteRelayOriginDomain,
+        DomainNameConfigurations: [Match.objectLike({
+          CertificateArn: `arn:aws:acm:ap-northeast-2:${account}:certificate/${committed.remoteRelayOriginCertificateId}`,
+        })],
+      });
+      fromFile.hasResourceProperties('AWS::Route53::RecordSet', { HostedZoneId: committed.remoteRelayOriginZoneId });
+      // A deploy script that already passes the first draft's flags with the same values gets the same template.
+      const withFlags = synth({
+        ...PROD, productionCertificateArn: DOMAIN.productionCertificateArn, ...committed,
+        remoteRelayOriginCertificateArn: `arn:aws:acm:ap-northeast-2:${account}:certificate/${committed.remoteRelayOriginCertificateId}`,
+        remoteRelayOriginZoneId: committed.remoteRelayOriginZoneId,
+      }, account).template;
+      const resources = (t: Template) => JSON.stringify(t.toJSON().Resources);
+      expect(resources(withFlags)).toBe(resources(fromFile));
       const { remoteRelayStage: _, ...missing } = PROD;
       expect(() => synth(missing)).toThrow(/remoteRelayStage/);
       expect(() => synth({ ...PROD, remoteRelayStage: 'url' })).toThrow(/paths, urls, enforce, closed/);
@@ -289,7 +321,7 @@ describe('PlatformStack', () => {
       expect(() => synth({ ...PROD, remoteRelayEdgeUrls: 'true' })).toThrow(/replaced by remoteRelayStage/);
       expect(() => synth({ ...PROD, remoteRelayEnforceEdge: 'true' })).toThrow(/replaced by remoteRelayStage/);
       expect(() => synth({ ...PROD, remoteRelay: 'yes' })).toThrow(/true or false/);
-    });
+    }, 180_000);
 
     it('pins the CloudFront header to a secret version only when one is committed', () => {
       const header = (t: Template) => JSON.stringify(behavior(t, '/relay/ws').origin.OriginCustomHeaders[0].HeaderValue);

@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { type CfnResource, Duration, SecretValue, Token, type Stack } from 'aws-cdk-lib';
+import { ArnFormat, type CfnResource, Duration, SecretValue, Token, type Stack } from 'aws-cdk-lib';
 import {
   ApiMapping, CfnApi, DomainName, EndpointType, HttpApi, HttpMethod, HttpStage, SecurityPolicy, WebSocketApi, WebSocketStage,
 } from 'aws-cdk-lib/aws-apigatewayv2';
@@ -13,6 +13,7 @@ import { LogLevel, NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import { ARecord, HostedZone, RecordTarget } from 'aws-cdk-lib/aws-route53';
 import { ApiGatewayv2DomainProperties } from 'aws-cdk-lib/aws-route53-targets';
 import { Secret } from 'aws-cdk-lib/aws-secretsmanager';
+import { RegionInfo } from 'aws-cdk-lib/region-info';
 
 const file = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
@@ -51,8 +52,11 @@ export type RemoteOptions = {
 export type OriginDomain = {
   /** e.g. remarp-relay-origin.atomai.click. The hosted zone is the name without its first label. */
   name: string;
-  /** An existing ACM certificate in the stack's region that covers the name. */
-  certificateArn: string;
+  /**
+   * ID (the UUID after `certificate/`) of an existing ACM certificate in the stack's account and
+   * region that covers the name. The ARN is built from the stack, so no account ID is committed.
+   */
+  certificateId: string;
   /** Public hosted zone that gets the alias record. */
   zoneId: string;
 };
@@ -62,10 +66,8 @@ function checkDomain(stack: Stack, base: URL, domain: OriginDomain) {
     throw new Error('remoteRelayOriginDomain must be a lowercase host name below a hosted zone, e.g. relay.example.com');
   }
   if (domain.name === base.hostname) throw new Error('remoteRelayOriginDomain must differ from the platform host');
-  const arn = /^arn:aws[\w-]*:acm:([a-z0-9-]+):\d{12}:certificate\/[\w-]+$/.exec(domain.certificateArn);
-  if (!arn) throw new Error('remoteRelayOriginCertificateArn must be an ACM certificate ARN');
-  if (!Token.isUnresolved(stack.region) && arn[1] !== stack.region) {
-    throw new Error(`remoteRelayOriginCertificateArn must be in ${stack.region}: API Gateway regional domains use a regional certificate`);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(domain.certificateId)) {
+    throw new Error('remoteRelayOriginCertificateId must be the ID of an ACM certificate (the UUID after certificate/), not an ARN');
   }
   if (!/^Z[A-Z0-9]{5,31}$/.test(domain.zoneId)) throw new Error('remoteRelayOriginZoneId must be a Route 53 hosted zone ID');
 }
@@ -102,7 +104,12 @@ export function addRemote(stack: Stack, api: NodejsFunction, options: RemoteOpti
   const custom = domain && (() => {
     const name = new DomainName(stack, 'RemoteOriginDomain', {
       domainName: domain.name,
-      certificate: Certificate.fromCertificateArn(stack, 'RemoteOriginCertificate', domain.certificateArn),
+      // API Gateway regional domains need a certificate in the stack's own account and region.
+      // A concrete region also fixes the partition, so the production template keeps a literal ARN.
+      certificate: Certificate.fromCertificateArn(stack, 'RemoteOriginCertificate', stack.formatArn({
+        partition: Token.isUnresolved(stack.region) ? undefined : RegionInfo.get(stack.region).partition,
+        service: 'acm', resource: 'certificate', resourceName: domain.certificateId, arnFormat: ArnFormat.SLASH_RESOURCE_NAME,
+      })),
       endpointType: EndpointType.REGIONAL,
       securityPolicy: SecurityPolicy.TLS_1_2,
     });

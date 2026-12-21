@@ -2,6 +2,8 @@
   "app": "npx tsx bin/platform.ts",
   "context": {
     "remoteRelayStage": "enforce",
-    "remoteRelayOriginDomain": "remarp-relay-origin.atomai.click"
+    "remoteRelayOriginDomain": "remarp-relay-origin.atomai.click",
+    "remoteRelayOriginCertificateId": "bac93ff4-7f88-4318-a7f0-21396a0a682b",
+    "remoteRelayOriginZoneId": "Z01703432E9KT1G1FIRFM"
   }
 }

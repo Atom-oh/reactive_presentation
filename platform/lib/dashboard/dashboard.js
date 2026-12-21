@@ -52,6 +52,8 @@ function show(view) {
 // Same rule as the API: publishers (every signed-in account unless publisherGroup is set) and admins.
 const canReadCustomers = () => !!(workspace?.canPublish || me?.isAdmin);
 let revealTimer;
+// From GET /customers; an older API without the flag lets everyone try.
+let canViewPasswords = true;
 
 function hideRevealed() {
   clearTimeout(revealTimer);
@@ -71,11 +73,19 @@ function showRevealed(name, password, note, autoHide = true) {
   $('revealed').scrollIntoView({ block: 'nearest' });
 }
 
-const passwordLabel = customer => ({ stored: '비밀번호 보기', reset_required: '확인 불가, 재설정 필요' })[customer.password] ??
-  '비밀번호 상태 확인 불가';
+const passwordLabel = customer => !canViewPasswords ? '비밀번호 보기 권한 없음' :
+  ({ stored: '비밀번호 보기', reset_required: '확인 불가, 재설정 필요' })[customer.password] ?? '비밀번호 상태 확인 불가';
 
 async function revealPassword(name) {
-  const view = await api('customers/' + encodeURIComponent(name) + '/password');
+  // Denied accounts get no request at all; the notice above the list says why.
+  if (!canViewPasswords) return;
+  let view;
+  try {
+    view = await api('customers/' + encodeURIComponent(name) + '/password');
+  } catch (error) {
+    if (error.code === 'password_view_denied') await refreshList().catch(() => {});
+    throw error;
+  }
   if (view.status === 'available') {
     showRevealed(name, view.password, '마지막 변경 ' + new Date(view.updatedAt).toLocaleString('ko-KR') + ' / 60초 뒤 자동으로 숨깁니다.');
   } else {
@@ -158,7 +168,10 @@ function renderDecks() {
 
 async function refreshList() {
   const next = await api('workspace');
-  customers = next.canPublish || me.isAdmin ? (await api('customers')).customers : [];
+  const listing = next.canPublish || me.isAdmin ? await api('customers') : { customers: [] };
+  customers = listing.customers;
+  canViewPasswords = listing.canViewPasswords !== false;
+  $('passwordViewNotice').hidden = canViewPasswords || !customers.length;
   workspace = next;
   renderCleanupRetries();
   clearMotion();
@@ -180,7 +193,9 @@ async function refreshList() {
   $('customerAdmin').hidden = !me.isAdmin;
   for (const customer of customers) {
     if (me.isAdmin) $('logoClient').add(new Option(customer.name, customer.name));
-    const state = { stored: 'published', reset_required: 'pending' }[customer.password] ?? '';
+    // A denied non-admin has nothing to open, so the row is not presented as a button target.
+    const state = canViewPasswords ? { stored: 'published', reset_required: 'pending' }[customer.password] ?? ''
+      : me.isAdmin ? '' : 'locked';
     card('clients', passwordLabel(customer), '/' + customer.name + '/', '자료 ' + customer.decks + '개', async () => {
       if (me.isAdmin) {
         clearMotion();

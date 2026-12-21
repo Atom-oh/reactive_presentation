@@ -239,6 +239,16 @@ export class PlatformStack extends Stack {
     // Only these exact HTML paths get a separate browsing context group. Decks
     // never receive these headers. The account frame requires crossOriginIsolated.
     const portalPages = ['mine', 'customers', 'auth', 'signin'];
+    const publicHeaders = new cloudfront.ResponseHeadersPolicy(this, 'PublicHubSecurity', {
+      customHeadersBehavior: { customHeaders: [
+        { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
+        { header: 'Cross-Origin-Embedder-Policy', value: 'credentialless', override: true },
+      ] },
+      securityHeadersBehavior: {
+        frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
+        contentTypeOptions: { override: true },
+      },
+    });
     const portalHeaders = new cloudfront.ResponseHeadersPolicy(this, 'PortalSecurity', {
       customHeadersBehavior: { customHeaders: [
         { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
@@ -261,7 +271,9 @@ export class PlatformStack extends Stack {
       runtime: cloudfront.FunctionRuntime.JS_2_0,
       code: cloudfront.FunctionCode.fromInline(`
         function handler(event) {
-          event.request.uri = '/hub/portal.html';
+          const request = event.request;
+          if (request.headers && request.headers['service-worker']) return { statusCode: 403 };
+          request.uri = request.uri === '/' || request.uri === '/index.html' ? '/hub/index.html' : '/hub/portal.html';
           return event.request;
         }
       `),
@@ -274,6 +286,7 @@ export class PlatformStack extends Stack {
       functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: portalRoute }],
     };
 
+    const publicHubBehavior = { ...portalBehavior, responseHeadersPolicy: publicHeaders };
     const distribution = new cloudfront.Distribution(this, 'Cdn', {
       domainNames: certificateArn ? [new URL(DEFAULT_BASE_URL).hostname] : undefined,
       certificate: certificateArn ? acm.Certificate.fromCertificateArn(this, 'ProductionCertificate', certificateArn) : undefined,
@@ -288,6 +301,8 @@ export class PlatformStack extends Stack {
         functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: router }],
       },
       additionalBehaviors: {
+        '/': publicHubBehavior,
+        '/index.html': publicHubBehavior,
         ...Object.fromEntries(portalPages.map(page => [`/hub/${page}/`, portalBehavior])),
         '/api/*': {
           origin: apiOrigin,

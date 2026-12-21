@@ -152,7 +152,7 @@ export async function initialize(portal) {
   config = await (await fetch('/web.json', { cache: 'no-store' })).json();
   // Only an isolated, top-level hub shell can delegate this browser capability.
   // A deck cannot opt into it via its URL, DOM attributes or a referrer policy.
-  if (window.parent !== window.top || (portal.page !== 'public' && !window.crossOriginIsolated)) {
+  if (window.parent !== window.top || !window.crossOriginIsolated) {
     throw new Error('공개 발표자료에서 다시 열어 주세요.');
   }
   callback = config.baseUrl + '/hub/auth/';

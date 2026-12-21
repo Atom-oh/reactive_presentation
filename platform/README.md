@@ -108,8 +108,11 @@ Set baseUrl to the staging content origin before testing. Invalidate the public 
 `/index.html`, `/login/`, `/login/index.html`, `/config.json` and `/hub/*` after rollout.
 
 The existing private web asset bucket and Web distribution serve an embedded account frame.
-Only the four exact account routes receive COOP same-origin, COEP require-corp and
-frame-ancestors none. Their viewer request function always selects the same static portal.
+The public root and /index.html use COOP same-origin and COEP credentialless.
+The four exact account routes receive COOP same-origin, COEP require-corp and
+frame-ancestors none. The viewer request function serves only the static hub or portal.
+The edge rejects service worker scripts, and the hub and portal unregister earlier workers
+before loading account UI. Published decks must use ordinary scripts.
 The callback opens in an isolated browsing context group and passes the response directly
 to the private frame with an origin-bound message. The frame checks browser isolation
 before starting any private page. Preserve these headers when changing the distribution.

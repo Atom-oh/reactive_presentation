@@ -110,14 +110,16 @@ describe('isolated dashboard sessions', () => {
     }
   });
 
-  it('keeps anonymous public visits passive and rejects private frames without browser isolation', async () => {
+  it('requires isolation for both menus and account views, keeping anonymous visits passive', async () => {
     vi.resetModules();
     vi.stubGlobal('window', { parent, top: parent, crossOriginIsolated: false });
     vi.stubGlobal('sessionStorage', { removeItem: vi.fn() });
     parent.postMessage.mockClear();
     const session = await import(dashboard + 'session.js');
-    await expect(session.initialize({ page: 'public' })).resolves.toBeUndefined();
+    await expect(session.initialize({ page: 'public' })).rejects.toThrow('공개 발표자료');
     await expect(session.initialize({ page: 'mine' })).rejects.toThrow('공개 발표자료');
+    vi.stubGlobal('window', { parent, top: parent, crossOriginIsolated: true });
+    await expect(session.initialize({ page: 'public' })).resolves.toBeUndefined();
     expect(parent.postMessage).not.toHaveBeenCalled();
   });
 

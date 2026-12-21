@@ -24,12 +24,17 @@
     }
     if (location.hash === '#customers') params.set('manage', '1');
     if (location.hash === '#logout') params.set('logout', '1');
-    if (page === 'signin' || page === 'auth') history.replaceState(null, '', location.pathname);
+    history.replaceState(null, '', location.pathname);
     if (page === 'mine') document.title = '내 발표자료 / Reactive Presentations';
     if (page === 'customers') document.title = '고객 전용 자료 / Reactive Presentations';
 
     async function mount() {
       if (!window.crossOriginIsolated || window.top !== window) throw new Error();
+      // Retire registrations from before the edge denied service worker scripts.
+      if (navigator.serviceWorker) {
+        const registrations = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(registrations.map(registration => registration.unregister()));
+      }
       const config = await (await fetch('/config.json', { cache: 'no-store' })).json();
       if (!config.accountOrigin) throw new Error();
       const frame = document.createElement('iframe');

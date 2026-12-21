@@ -419,6 +419,11 @@ describe('isolated web publisher', () => {
     }
     const handler = new Function(fn.Properties.FunctionCode + '\nreturn handler;')();
     expect(handler({ request: { uri: '/hub/mine/' } }).uri).toBe('/hub/portal.html');
+    expect(handler({ request: { uri: '/' } }).uri).toBe('/hub/index.html');
+    expect(handler({ request: { uri: '/index.html' } }).uri).toBe('/hub/index.html');
+    const [publicId] = resource('AWS::CloudFront::ResponseHeadersPolicy', 'PublicHubSecurity');
+    const hub = cfg.CacheBehaviors.filter((b: any) => b.ResponseHeadersPolicyId?.Ref === publicId);
+    expect(hub.map((b: any) => b.PathPattern).sort()).toEqual(['/', '/index.html']);
     expect(cfg.DefaultCacheBehavior.ResponseHeadersPolicyId).toBeUndefined();
   });
 

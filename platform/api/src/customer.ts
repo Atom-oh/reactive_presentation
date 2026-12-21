@@ -15,8 +15,8 @@ export const isCustomerValue = (v: string | undefined): v is string =>
   v !== undefined && v.startsWith(PREFIX) && v.length > PREFIX.length;
 
 /** Every customer name in the KVS, sorted by code unit. */
-export async function listCustomers(edgeMap: EdgeMap): Promise<string[]> {
-  return (await edgeMap.list())
+export async function listCustomers(edgeMap: EdgeMap, items?: { key: string; value: string }[]): Promise<string[]> {
+  return (items ?? await edgeMap.list())
     .filter((i) => isCustomerValue(i.value))
     .map((i) => i.key)
     .sort();

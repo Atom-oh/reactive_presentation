@@ -3,7 +3,7 @@ import type { LambdaFunctionURLEvent, LambdaFunctionURLResult } from 'aws-lambda
 import { createSession, deleteSession } from './remote.js';
 import { requireCaller } from './auth.js';
 import { getDraft, preview, previewPath, publishDraft, publishPath, restoreVersion, saveDraft, savePathDraft, workspace } from './workspace.js';
-import { putLogo, deleteCustomer, getCustomerCatalog, getCustomers, putCustomer } from './customers.js';
+import { putLogo, deleteCustomer, getCustomerCatalog, getCustomerPassword, getCustomers, putCustomer } from './customers.js';
 import {
   createDeck,
   deleteDeck,
@@ -67,6 +67,7 @@ export const routes: Route[] = [
   { method: 'DELETE', path: '/api/v1/admin/customers/{customer}', run: deleteCustomer },
   { method: 'GET', path: '/api/v1/customers', run: getCustomers },
   { method: 'GET', path: '/api/v1/customers/{customer}/catalog', run: getCustomerCatalog },
+  { method: 'GET', path: '/api/v1/customers/{customer}/password', run: getCustomerPassword },
 ];
 
 const HEADERS = { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' };

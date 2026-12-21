@@ -1,4 +1,4 @@
-import { GetObjectCommand } from '@aws-sdk/client-s3';
+import { GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { s3 } from './aws-clients.js';
 import { catalogEntries, type CatalogEntry } from './catalog.js';
 import { listCustomers } from './customer.js';
@@ -7,17 +7,29 @@ import { requiredEnv } from './env.js';
 import type { RouteContext, RouteResult } from './route.js';
 import { listDecks } from './store.js';
 
+// Earlier uploads store the name only in the JSON. Reuse it while the same object version is live.
+const legacyNames = new Map<string, { etag: string; label: string }>();
+
 async function displayName(name: string): Promise<string> {
+  const target = { Bucket: requiredEnv('BUCKET'), Key: `meta/customers/${name}/logo.json` };
   try {
-    const logo = await s3().send(new GetObjectCommand({
-      Bucket: requiredEnv('BUCKET'), Key: `meta/customers/${name}/logo.json`,
-    }));
+    const head = await s3().send(new HeadObjectCommand(target));
+    const encoded = head.Metadata?.['display-name'];
+    if (encoded) return Buffer.from(encoded, 'base64').toString('utf8').trim() || name;
+    const cached = legacyNames.get(name);
+    if (cached && cached.etag === head.ETag) return cached.label;
+    const logo = await s3().send(new GetObjectCommand(target));
     const data = JSON.parse(await logo.Body!.transformToString());
-    if (typeof data?.displayName === 'string') return data.displayName.trim() || name;
+    const label = typeof data?.displayName === 'string' && data.displayName.trim() || name;
+    if (logo.ETag) {
+      if (legacyNames.size >= 256) legacyNames.clear();
+      legacyNames.set(name, { etag: logo.ETag, label });
+    }
+    return label;
   } catch (error) {
-    if (!(error instanceof SyntaxError || (error instanceof Error && error.name === 'NoSuchKey'))) throw error;
+    if (error instanceof SyntaxError || (error instanceof Error && ['NotFound', 'NoSuchKey'].includes(error.name))) return name;
+    throw error;
   }
-  return name;
 }
 
 export async function customerLibrary({ caller, deps }: RouteContext): Promise<RouteResult> {

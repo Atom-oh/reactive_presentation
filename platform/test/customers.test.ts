@@ -429,15 +429,23 @@ describe('DELETE /api/v1/admin/customers/{customer}', () => {
 
 it('authorizes the customer library before reading metadata and shows only live groups', async () => {
   vi.stubEnv('PUBLISHER_GROUP', 'publishers');
-  for (const name of ['acme', 'beta', 'empty']) kvs.set(name, ACME);
+  for (const name of ['acme', 'beta', 'empty', 'gamma']) kvs.set(name, ACME);
   seedDeck({ slug: 'one', customer: 'acme' });
   seedDeck({ slug: 'two', customer: 'beta' });
   seedDeck({ slug: 'hidden', customer: 'empty', takenDown: true });
+  seedDeck({ slug: 'three', customer: 'gamma' });
   seedDeck({ slug: 'public' });
-  const { GetObjectCommand } = await import('@aws-sdk/client-s3');
+  const { GetObjectCommand, HeadObjectCommand } = await import('@aws-sdk/client-s3');
+  s3.on(HeadObjectCommand).callsFake(async input => {
+    if (input.Key === 'meta/customers/gamma/logo.json') {
+      return { Metadata: { 'display-name': Buffer.from('고객 C').toString('base64') } };
+    }
+    if (input.Key === 'meta/customers/acme/logo.json') return { ETag: 'legacy' };
+    throw Object.assign(new Error(), { name: 'NotFound' });
+  });
   s3.on(GetObjectCommand).callsFake(async input => {
     if (input.Key === 'meta/customers/acme/logo.json') {
-      return { Body: { transformToString: async () => JSON.stringify({ displayName: '고객 A', poster: 'art' }) } };
+      return { ETag: 'legacy', Body: { transformToString: async () => JSON.stringify({ displayName: '고객 A', poster: 'art' }) } };
     }
     throw Object.assign(new Error(), { name: 'NoSuchKey' });
   });
@@ -448,8 +456,11 @@ it('authorizes the customer library before reading metadata and shows only live 
   expect(result.json.groups).toEqual([
     { name: 'acme', displayName: '고객 A', entries: [expect.objectContaining({ slug: 'one' })] },
     { name: 'beta', displayName: 'beta', entries: [expect.objectContaining({ slug: 'two' })] },
+    { name: 'gamma', displayName: '고객 C', entries: [expect.objectContaining({ slug: 'three' })] },
   ]);
   expect(result.body).not.toContain('ownerSub');
+  expect((await call('GET', path, 'admin')).json).toEqual(result.json);
+  expect(s3.commandCalls(GetObjectCommand)).toHaveLength(1);
 });
 
 describe('GET /api/v1/customers', () => {

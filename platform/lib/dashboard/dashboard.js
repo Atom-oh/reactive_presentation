@@ -235,7 +235,9 @@ function ask(text, withInput = false) {
   dialog.returnValue = '';
   $('yes').onclick = () => dialog.close('ok');
   $('no').onclick = () => dialog.close();
-  field.onkeydown = event => { if (event.key === 'Enter') dialog.close('ok'); };
+  field.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) dialog.close('ok');
+  };
   return new Promise(resolve => {
     dialog.onclose = () => {
       const accepted = dialog.returnValue === 'ok';

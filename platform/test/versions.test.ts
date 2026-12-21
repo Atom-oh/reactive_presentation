@@ -1179,6 +1179,7 @@ describe('private web drafts through the authenticated handler', () => {
     for (const replacement of [poster, logo]) {
       expect((await put('admin', replacement)).statusCode).toBe(204);
       expect(latestLogo().IfMatch).toBe('"fixture-etag"');
+      expect(latestLogo().Metadata?.['display-name']).toBe(Buffer.from('예시기업').toString('base64'));
       const artwork = typeof replacement === 'string' ? { poster } : replacement;
       expect(JSON.parse(String(latestLogo().Body))).toEqual({ ...artwork, displayName: '예시기업' });
     }

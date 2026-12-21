@@ -16,9 +16,18 @@ export interface EdgeMap {
   get(key: string): Promise<string | undefined>;
   /** Every key, across all pages. */
   list(): Promise<{ key: string; value: string }[]>;
-  put(key: string, value: string): Promise<void>;
+  /** With `ifAbsent`, throws KeyExistsError instead of replacing a present key. */
+  put(key: string, value: string, opts?: { ifAbsent?: boolean }): Promise<void>;
   /** Removing a missing key is not an error. */
   remove(key: string): Promise<void>;
+}
+
+/** `put(..., { ifAbsent: true })` found the key; `value` is what it holds. */
+export class KeyExistsError extends Error {
+  constructor(readonly key: string, readonly value: string) {
+    super(`${key} already exists`);
+    this.name = 'KeyExistsError';
+  }
 }
 
 const MAX_RETRIES = 5;
@@ -43,16 +52,18 @@ export function createEdgeMap(opts: { client: CloudFrontKeyValueStoreClient; kvs
     }
   }
 
+  async function get(key: string): Promise<string | undefined> {
+    try {
+      const { Value } = await client.send(new GetKeyCommand({ KvsARN: kvsArn, Key: key }));
+      return Value;
+    } catch (e) {
+      if (errName(e) === 'ResourceNotFoundException') return undefined;
+      throw e;
+    }
+  }
+
   return {
-    get: async (key) => {
-      try {
-        const { Value } = await client.send(new GetKeyCommand({ KvsARN: kvsArn, Key: key }));
-        return Value;
-      } catch (e) {
-        if (errName(e) === 'ResourceNotFoundException') return undefined;
-        throw e;
-      }
-    },
+    get,
     list: async () => {
       const items: { key: string; value: string }[] = [];
       let token: string | undefined;
@@ -63,8 +74,16 @@ export function createEdgeMap(opts: { client: CloudFrontKeyValueStoreClient; kvs
       } while (token);
       return items;
     },
-    put: (key, value) =>
-      withEtag((etag) => client.send(new PutKeyCommand({ KvsARN: kvsArn, Key: key, Value: value, IfMatch: etag }))),
+    put: (key, value, opts) =>
+      withEtag(async (etag) => {
+        // The ETag covers the whole store and was taken before this read, so any write to the key
+        // after the read fails the put with ConflictException and the retry reads again.
+        if (opts?.ifAbsent) {
+          const current = await get(key);
+          if (current !== undefined) throw new KeyExistsError(key, current);
+        }
+        await client.send(new PutKeyCommand({ KvsARN: kvsArn, Key: key, Value: value, IfMatch: etag }));
+      }),
     remove: (key) =>
       withEtag(async (etag) => {
         try {
@@ -85,6 +104,6 @@ const lazyDefault = (): EdgeMap =>
 export const edgeMap: EdgeMap = {
   get: (key) => lazyDefault().get(key),
   list: () => lazyDefault().list(),
-  put: (key, value) => lazyDefault().put(key, value),
+  put: (key, value, opts) => lazyDefault().put(key, value, opts),
   remove: (key) => lazyDefault().remove(key),
 };

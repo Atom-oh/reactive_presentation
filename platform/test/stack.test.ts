@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { App } from 'aws-cdk-lib';
-import { Match, Template } from 'aws-cdk-lib/assertions';
+import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { fetchMacInstaller } from '../lib/mac-installer.js';
 import { PlatformStack } from '../lib/platform-stack.js';
@@ -22,13 +22,13 @@ function synth(context: Record<string, string>) {
   const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   try {
     const stack = new PlatformStack(app, 'Test', { env: { region: 'ap-northeast-2' } });
-    return { app, template: Template.fromStack(stack) };
+    return { app, stack, template: Template.fromStack(stack) };
   } finally {
     stderr.mockRestore();
   }
 }
 
-type Statement = { Effect: string; Principal?: unknown; Action: string | string[]; Resource?: unknown };
+type Statement = { Effect: string; Principal?: unknown; Action: string | string[]; Resource?: unknown; Condition?: unknown };
 type Resource = { Type: string; Properties: Record<string, any> };
 
 const actionsOf = (s: Statement) => (Array.isArray(s.Action) ? s.Action : [s.Action]);
@@ -261,7 +261,7 @@ describe('PlatformStack', () => {
 
   it('creates encrypted, PITR-enabled, retained tables with the keys the API uses', () => {
     const tables = ofType('AWS::DynamoDB::Table');
-    expect(tables).toHaveLength(3);
+    expect(tables).toHaveLength(4);
     for (const [, t] of tables) {
       expect((t as Resource & { DeletionPolicy?: string }).DeletionPolicy).toBe('Retain');
       expect(t.Properties.TableName).toBeUndefined();
@@ -272,6 +272,7 @@ describe('PlatformStack', () => {
     expect(schemas).toEqual(
       [
         [{ AttributeName: 'slug', KeyType: 'HASH' }],
+        [{ AttributeName: 'customer', KeyType: 'HASH' }],
         [{ AttributeName: 'ownerSub', KeyType: 'HASH' }, { AttributeName: 'slug', KeyType: 'RANGE' }],
         [
           { AttributeName: 'slug', KeyType: 'HASH' },
@@ -294,13 +295,27 @@ describe('PlatformStack', () => {
     expect(p.VpcConfig).toBeUndefined();
     const env = p.Environment.Variables;
     expect(Object.keys(env).sort()).toEqual(
-      ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'WEB_CLIENT_ID', 'TABLE_DRAFTS', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID'].sort(),
+      ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'WEB_CLIENT_ID', 'TABLE_DRAFTS', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID',
+        'TABLE_CUSTOMER_SECRETS', 'CUSTOMER_KEY_ID', 'PASSWORD_VIEW_DENY'].sort(),
     );
     expect(env.USER_POOL_ID).toBe('ap-northeast-2_TEST');
     expect(env.BASE_URL).toBe('https://presentation.atomai.click');
+    expect(env.PASSWORD_VIEW_DENY).toBe('demo@atomai.click,d4a80dfc-5071-7081-26ba-fa037d655bdd');
     // A distribution reference here would be a dependency cycle (R6).
     expect(JSON.stringify(env)).not.toContain('Distribution');
   });
+
+  it('takes the password view deny list from context and refuses a malformed one', () => {
+    const sub = '0a1b2c3d-1111-4222-8333-444455556666';
+    const { template: t } = synth({ ...CONTEXT, passwordViewDeny: 'demo@atomai.click,' + sub });
+    t.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: { Variables: Match.objectLike({ PASSWORD_VIEW_DENY: 'demo@atomai.click,' + sub }) },
+    });
+    expect(() => synth({ ...CONTEXT, passwordViewDeny: 'demo' })).toThrow(/neither an email nor a Cognito sub/);
+    const emailOnly = synth({ ...CONTEXT, passwordViewDeny: 'guest@x.io' });
+    Annotations.fromStack(emailOnly.stack).hasWarning('*', Match.stringLikeRegexp('no Cognito sub'));
+    Annotations.fromStack(synth(CONTEXT).stack).hasNoWarning('*', Match.stringLikeRegexp('no Cognito sub'));
+  }, 180_000);
 
   it('passes PUBLISHER_GROUP and baseUrl from context', () => {
     const { template: t } = synth({ ...CONTEXT, publisherGroup: 'publishers', baseUrl: 'https://example.test' });
@@ -309,7 +324,9 @@ describe('PlatformStack', () => {
     });
   }, 180_000);
 
-  it('grants the API role the S3, DynamoDB, KVS and ListUsers access it needs', () => {
+  const env = (fnId: string) => resources[fnId].Properties.Environment.Variables;
+
+  it('grants the API role the S3, DynamoDB, KVS, KMS and ListUsers access it needs', () => {
     const [, url] = onlyOne('AWS::Lambda::Url');
     const fnId = url.Properties.TargetFunctionArn['Fn::GetAtt'][0];
     const roleId = resources[fnId].Properties.Role['Fn::GetAtt'][0];
@@ -336,6 +353,20 @@ describe('PlatformStack', () => {
     ]);
     const [kvsId] = onlyOne('AWS::CloudFront::KeyValueStore');
     expect(kvs!.Resource).toEqual({ 'Fn::GetAtt': [kvsId, 'Arn'] });
+    const [keyId, key] = onlyOne('AWS::KMS::Key');
+    expect(key.Properties.EnableKeyRotation).toBe(true);
+    expect((key as Resource & { DeletionPolicy?: string }).DeletionPolicy).toBe('Retain');
+    expect(env(fnId).CUSTOMER_KEY_ID).toEqual({ 'Fn::GetAtt': [keyId, 'Arn'] });
+    const crypt = statements.filter((s) => actionsOf(s).some((a) => a.startsWith('kms:')));
+    expect(crypt).toHaveLength(1);
+    expect(actionsOf(crypt[0]).sort()).toEqual(['kms:Decrypt', 'kms:Encrypt']);
+    expect(crypt[0].Resource).toEqual({ 'Fn::GetAtt': [keyId, 'Arn'] });
+    expect(crypt[0].Condition).toEqual({ StringEquals: { 'kms:EncryptionContext:purpose': 'remarp-customer-password' } });
+    const [secretsId] = resource('AWS::DynamoDB::Table', 'CustomerSecrets');
+    expect(env(fnId).TABLE_CUSTOMER_SECRETS).toEqual({ Ref: secretsId });
+    // Only the four calls customer-secrets.ts makes on the password copies.
+    const onSecrets = statements.filter((s) => JSON.stringify(s.Resource).includes(`"${secretsId}"`));
+    expect(onSecrets.flatMap(actionsOf).sort()).toEqual(['dynamodb:DeleteItem', 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Scan']);
     const listUsers = statements.find((s) => actionsOf(s).includes('cognito-idp:ListUsers'));
     expect(JSON.stringify(listUsers!.Resource)).toContain('userpool/ap-northeast-2_TEST');
     expect(statements.filter((s) => s.Resource === '*')).toEqual([]);

@@ -62,14 +62,42 @@ class CustomerCommandTest(unittest.TestCase):
                 self.assertNotIn(second, out + err)
         self.assertEqual(self.api.calls, [])
 
-    def test_the_length_counts_utf16_units_like_the_api(self):
-        # 7 code points, 8 UTF-16 units: JavaScript's length is 8, so the API accepts it.
-        astral = 'abcdef\U0001F600'
-        self.assertEqual(len(astral), 7)
-        code, out, err = self.run_cli('customer', 'set', 'acme', passwords=[astral, astral])
+    def test_the_length_counts_like_the_api(self):
+        # Code points without edge whitespace for the minimum: 4 emoji (8 UTF-16 units) and 7 letters
+        # padded with spaces are too short for the API, so the CLI refuses them before asking twice.
+        for short in ('\U0001F511' * 4, '  abcdefg  ', ' ' * 8):
+            code, out, err = self.run_cli('customer', 'set', 'acme', passwords=[short, short])
+            self.assertEqual(code, 1, (short, err))
+            self.assertIn('at least 8 characters', err)
+            self.assertEqual(self.prompts.call_count, 1)
+        # UTF-16 code units for the maximum: 64 emoji are 128 units, one more is too long.
+        code, out, err = self.run_cli('customer', 'set', 'acme', passwords=['\U0001F511' * 65] * 2)
+        self.assertEqual(code, 1, err)
+        self.assertIn('at most 128 characters', err)
+        self.assertEqual(self.api.calls, [])
+        # Edge spaces stay in what is sent: the gate hashes what the customer types.
+        padded = ' ' + PASSWORD + ' '
+        longest = '\U0001F511' * 64
+        for password in (padded, longest):
+            code, out, err = self.run_cli('customer', 'set', 'acme', passwords=[password, password])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.customer_writes()[-1], ('PUT', '/api/v1/admin/customers/acme', {'password': password}))
+            self.assertNotIn(password.strip(), out + err)
+
+    def test_set_prints_api_warnings_but_still_succeeds(self):
+        self.api.customer_warnings = ['logo_not_cleared', 'catalog_not_published']
+        code, out, err = self.run_cli('customer', 'set', 'acme', passwords=[PASSWORD, PASSWORD])
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.customer_writes(), [('PUT', '/api/v1/admin/customers/acme', {'password': astral})])
-        self.assertNotIn(astral, out + err)
+        self.assertIn('Created customer acme', out)
+        self.assertIn('remarp: warning: the previous logo could not be cleared', err)
+        self.assertIn('remarp: warning: the catalogs could not be republished', err)
+        self.assertNotIn(PASSWORD, out + err)
+
+    def test_edge_whitespace_matches_javascript_trim(self):
+        # trim() removes U+FEFF and keeps U+001F; Python's bare strip() does the opposite.
+        for password, ok in (('\ufeff' + 'abcdefg', False), ('\x1f' + 'abcdefg', True)):
+            code, out, err = self.run_cli('customer', 'set', 'acme', passwords=[password, password])
+            self.assertEqual(code, 0 if ok else 1, (repr(password), err))
 
     def test_set_reports_api_refusals_without_the_password(self):
         self.api.seed('deck-a', {'index.html': b'x'})

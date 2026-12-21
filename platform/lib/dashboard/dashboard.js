@@ -23,6 +23,7 @@ async function run(action) {
     if (!me || !hasSession()) {
       if (dirty && me) tabStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
       dirty = false;
+      hideRevealed();
       $('app').hidden = true;
       $('logout').hidden = true;
       $('name').textContent = '';
@@ -48,11 +49,74 @@ function show(view) {
   $('library').setAttribute('aria-current', view !== 'customers');
   $('accounts').setAttribute('aria-current', view === 'customers');
   $('password').value = '';
+  hideRevealed();
   window.scrollTo(0, 0);
 }
 
+// Same rule as the API: publishers (every signed-in account unless publisherGroup is set) and admins.
+const canReadCustomers = () => !!(workspace?.canPublish || me?.isAdmin);
+let revealTimer;
+// Bumped whenever the shown password is cleared, so a view request that was in flight then is dropped on arrival.
+let revealSeq = 0;
+// From GET /customers; an older API without the flag lets everyone try.
+let canViewPasswords = true;
+
+function hideRevealed() {
+  revealSeq++;
+  clearTimeout(revealTimer);
+  $('revealed').hidden = true;
+  $('revealedPassword').textContent = '';
+}
+
+function showRevealed(name, password, note, autoHide = true) {
+  hideRevealed();
+  $('revealedFor').textContent = '/' + name + '/ 비밀번호';
+  $('revealed').classList.toggle('unavailable', !password);
+  $('revealedPassword').textContent = password;
+  $('revealedNote').textContent = note;
+  $('copyPassword').hidden = !password;
+  $('revealed').hidden = false;
+  if (password && autoHide) revealTimer = setTimeout(hideRevealed, 60000);
+  $('revealed').scrollIntoView({ block: 'nearest' });
+}
+
+const passwordLabel = customer => !canViewPasswords ? '비밀번호 보기 권한 없음' :
+  ({ stored: '비밀번호 보기', reset_required: '확인 불가, 재설정 필요' })[customer.password] ?? '비밀번호 상태 확인 불가';
+
+async function revealPassword(name) {
+  // Another customer's password must not stay up while this one loads or if it fails.
+  hideRevealed();
+  // Denied accounts get no request at all; the notice above the list says why.
+  if (!canViewPasswords) return;
+  const seq = revealSeq;
+  let view;
+  try {
+    view = await api('customers/' + encodeURIComponent(name) + '/password');
+  } catch (error) {
+    if (error.code === 'password_view_denied') await refreshList().catch(() => {});
+    if (seq !== revealSeq) return;
+    throw error;
+  }
+  // A reset, logout, view change or another card since the request: this answer may be stale.
+  if (seq !== revealSeq) return;
+  if (view.status === 'available') {
+    showRevealed(name, view.password, '마지막 변경 ' + new Date(view.updatedAt).toLocaleString('ko-KR') + ' / 60초 뒤 자동으로 숨깁니다.');
+  } else {
+    showRevealed(name, '', '확인 불가, 재설정 필요. ' +
+      (me.isAdmin ? '아래에서 비밀번호를 재설정하면 다시 확인할 수 있습니다.' : '관리자에게 비밀번호 재설정을 요청하세요.'));
+  }
+}
+
+function syncPasswordMode() {
+  const manual = !$('generatePassword').checked;
+  $('passwordField').hidden = !manual;
+  $('password').required = manual;
+  if (!manual) $('password').value = '';
+}
+
+// Without an action the card is plain text, so keyboards and screen readers get no dead button.
 function card(parent, label, title, detail, action, status = '') {
-  const button = document.createElement('button');
+  const button = document.createElement(action ? 'button' : 'div');
   button.className = 'card';
   if (status) button.classList.add(status);
   for (const [tag, text] of [['small', label], ['h3', title], ['p', detail]]) {
@@ -60,7 +124,7 @@ function card(parent, label, title, detail, action, status = '') {
     el.textContent = text;
     button.append(el);
   }
-  button.onclick = () => run(action);
+  if (action) button.onclick = () => run(action);
   $(parent).append(button);
 }
 
@@ -118,7 +182,10 @@ function renderDecks() {
 
 async function refreshList() {
   const next = await api('workspace');
-  customers = next.canPublish || me.isAdmin ? (await api('customers')).customers : [];
+  const listing = next.canPublish || me.isAdmin ? await api('customers') : { customers: [] };
+  customers = listing.customers;
+  canViewPasswords = listing.canViewPasswords !== false;
+  $('passwordViewNotice').hidden = canViewPasswords || !customers.length;
   workspace = next;
   renderCleanupRetries();
   clearMotion();
@@ -135,21 +202,25 @@ async function refreshList() {
   }
   renderDecks();
   if (!$('drafts').childElementCount) $('drafts').textContent = '저장한 초안이 없습니다.';
-  $('accounts').hidden = !me.isAdmin;
+  $('accounts').hidden = !canReadCustomers();
   $('publish').hidden = !workspace.canPublish;
-  if (me.isAdmin) {
-    for (const customer of customers) {
-      $('logoClient').add(new Option(customer.name, customer.name));
-      card('clients', '자료 ' + customer.decks + '개', '/' + customer.name + '/', '비밀번호 / 로고 관리', () => {
+  $('customerAdmin').hidden = !me.isAdmin;
+  for (const customer of customers) {
+    if (me.isAdmin) $('logoClient').add(new Option(customer.name, customer.name));
+    // A denied non-admin has nothing to open, so the row is not presented as a button target.
+    const state = canViewPasswords ? { stored: 'published', reset_required: 'pending' }[customer.password] ?? ''
+      : me.isAdmin ? '' : 'locked';
+    card('clients', passwordLabel(customer), '/' + customer.name + '/', '자료 ' + customer.decks + '개', state === 'locked' ? null : async () => {
+      if (me.isAdmin) {
         clearMotion();
         $('customer').value = $('logoClient').value = customer.name;
         $('password').value = '';
-        $('password').focus();
-      });
-    }
-    if (!customers.length) $('clients').textContent = '첫 고객 경로와 비밀번호를 등록하세요.';
-    $('motion').disabled = $('logo').disabled = $('removeLogo').disabled = !customers.length;
+      }
+      await revealPassword(customer.name);
+    }, state);
   }
+  if (!customers.length) $('clients').textContent = me.isAdmin ? '첫 고객 경로를 등록하세요.' : '등록된 고객이 없습니다.';
+  $('motion').disabled = $('logo').disabled = $('removeLogo').disabled = !customers.length;
 }
 
 // Browser prompts are suppressed in cross-origin frames.
@@ -631,6 +702,7 @@ on('cancel', endPublish);
 on('reload', reloadBrowser);
 on('settings', () => {
   $('passwordForm').reset();
+  syncPasswordMode();
   $('returnToBrowser').hidden = false;
   show('customers');
   requestAnimationFrame(() => $('customer').focus());
@@ -655,6 +727,7 @@ on('login', () => {
 on('logout', async () => {
   if (!await leaveEditor()) return;
   dirty = false;
+  hideRevealed();
   $('app').hidden = true;
   me = null;
   await logout();
@@ -694,6 +767,13 @@ on('preview', async () => {
   $('viewer').showModal();
 });
 $('close').onclick = () => $('viewer').close();
+// The API still set the password when a later step failed; these say what is left to do.
+const STEP_WARNINGS = {
+  logo_not_cleared: '이전 로고를 지우지 못했습니다. 로고 삭제를 다시 눌러 주세요.',
+  catalog_not_published: '고객 자료 목록을 게시하지 못했습니다. 다음 고객 변경이나 덱 게시 때 다시 게시됩니다.',
+};
+const stepWarnings = (warnings) => (Array.isArray(warnings) ? warnings : [])
+  .map(w => ' ' + (STEP_WARNINGS[w] || '일부 후속 작업이 실패했습니다(' + w + ').')).join('');
 on('passwordForm', async () => {
   const name = $('customer').value;
   if (publishing && name === publishing.slug) throw new Error('초안 게시 경로와 다른 고객 경로를 입력하세요.');
@@ -703,19 +783,49 @@ on('passwordForm', async () => {
     await refreshList();
     throw new Error('고객 목록이 변경되었습니다. 경로를 다시 확인하세요.');
   }
-  const action = known ? '비밀번호를 변경' : '고객 경로를 생성';
-  if (!await ask('/' + name + '/ ' + action + '할까요?')) return;
-  const password = $('password').value;
+  const action = known ? '비밀번호를 재설정' : '고객 경로를 생성';
+  const warning = known ? ' 지금 비밀번호로는 더 이상 열람할 수 없습니다.' : '';
+  if (!await ask('/' + name + '/ ' + action + '할까요?' + warning)) return;
+  // create keeps a stale list from silently replacing a customer someone else just added.
+  const body = $('generatePassword').checked ? { generate: true } : { password: $('password').value };
+  if (!known) body.create = true;
   $('password').value = '';
-  await api('admin/customers/' + name, 'PUT', { password });
+  // Whatever was shown is about to stop opening the gate.
+  hideRevealed();
+  let result;
+  try {
+    result = await api('admin/customers/' + name, 'PUT', body);
+  } catch (error) {
+    // These leave the customer in the KVS, so the list must show it before the admin follows the message.
+    if (!['customer_exists', 'route_taken', 'password_not_stored'].includes(error.code)) throw error;
+    await refreshList().catch(() => {});
+    if (error.body?.password) {
+      showRevealed(name, error.body.password, '고객 경로에는 이 비밀번호가 적용됐지만 확인용 사본을 저장하지 못했습니다. 지금 복사해 두고 비밀번호를 다시 재설정하세요.', false);
+    }
+    error.message += stepWarnings(error.body?.warnings);
+    throw error;
+  }
+  // An admin on the view deny list gets the new password here but cannot open it again later.
+  if (result.password) {
+    if (canViewPasswords) showRevealed(name, result.password, '새 비밀번호입니다. 고객에게 전달하세요. 고객 목록에서 다시 확인할 수 있습니다.');
+    else showRevealed(name, result.password, '새 비밀번호입니다. 이 계정은 나중에 다시 볼 수 없으니 지금 복사해 고객에게 전달하세요.', false);
+  }
   try {
     await refreshList();
   } catch {
     throw new Error('고객 저장 완료. 목록을 새로고침하세요.');
   }
   $('logoClient').value = name;
-  message('고객 경로와 비밀번호를 저장했습니다.');
+  message((known ? '비밀번호를 재설정했습니다.' : '고객 경로를 만들었습니다.') + stepWarnings(result.warnings));
 }, 'submit');
+$('generatePassword').onchange = syncPasswordMode;
+// A restored form state can uncheck the box without a change event.
+syncPasswordMode();
+on('copyPassword', async () => {
+  await navigator.clipboard.writeText($('revealedPassword').textContent);
+  message('비밀번호를 복사했습니다.');
+});
+on('hidePassword', hideRevealed);
 function clearMotion() {
   $('motionPreview').hidden = true;
   const video = $('previewVideo');
@@ -858,8 +968,8 @@ async function loadDashboard() {
   $('retryLoad').hidden = true;
   await refreshList();
   $('app').hidden = false;
-  show(openCustomers && me.isAdmin ? 'customers' : 'list');
-  if (openCustomers && !me.isAdmin) message('고객 관리는 관리자만 사용할 수 있습니다.', true);
+  show(openCustomers && canReadCustomers() ? 'customers' : 'list');
+  if (openCustomers && !canReadCustomers()) message('고객 목록을 볼 권한이 없습니다.', true);
   const recovery = JSON.parse(tabStorage.getItem('recovery'));
   tabStorage.removeItem('recovery');
   if (recovery?.sub === me.sub) {

@@ -20,6 +20,7 @@ async function run(action) {
     if (!me || !hasSession()) {
       if (dirty && me) sessionStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
       dirty = false;
+      hideRevealed();
       $('app').hidden = true;
       $('logout').hidden = true;
       $('name').textContent = '';
@@ -77,6 +78,8 @@ const passwordLabel = customer => !canViewPasswords ? '비밀번호 보기 권�
   ({ stored: '비밀번호 보기', reset_required: '확인 불가, 재설정 필요' })[customer.password] ?? '비밀번호 상태 확인 불가';
 
 async function revealPassword(name) {
+  // Another customer's password must not stay up while this one loads or if it fails.
+  hideRevealed();
   // Denied accounts get no request at all; the notice above the list says why.
   if (!canViewPasswords) return;
   let view;
@@ -691,6 +694,7 @@ on('login', () => {
 on('logout', async () => {
   if (!leaveEditor()) return;
   dirty = false;
+  hideRevealed();
   $('app').hidden = true;
   await logout();
 });

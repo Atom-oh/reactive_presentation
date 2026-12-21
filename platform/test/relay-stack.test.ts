@@ -27,7 +27,7 @@ export const LOOKUPS = {
       group('FsiDemoNetworkStack/FsiDemoVpc/PrivateSubnet1', 'Private', [['subnet-private1', 'ap-northeast-2a']]),
       group('FsiDemoNetworkStack/FsiDemoVpc/PrivateSubnet2', 'Private', [['subnet-private2', 'ap-northeast-2b']]),
       // Untagged, shares the NAT route table: must never be selected.
-      group('curious-batch-eks-2a', 'Private', [['subnet-eks2a', 'ap-northeast-2a']]),
+      group('other-workload-2a', 'Private', [['subnet-other2a', 'ap-northeast-2a']]),
       group('FsiDemoNetworkStack/FsiDemoVpc/IsolatedSubnet1', 'Isolated', [['subnet-isolated1', 'ap-northeast-2a']]),
     ],
   },
@@ -203,6 +203,10 @@ describe('relay on the internal ALB', () => {
     expect(behavior(alb, '/relay/').origin.Id).toBe(behavior(alb, '/relay/ws').origin.Id);
     expect(behavior(alb, '/relay/ws').b.Compress).toBe(false);
     expect(behavior(alb, '/relay/ws').b.OriginRequestPolicyId).toBeDefined();
+    // The per-viewer limit needs the viewer address. The gateway policy stays as it is in production.
+    const forwarded = (t: Template) => one(t, 'AWS::CloudFront::OriginRequestPolicy', 'RelaySocketRequestPolicy')[1]
+      .Properties.OriginRequestPolicyConfig.HeadersConfig.Headers;
+    expect(forwarded(alb)).toEqual([...forwarded(gateway), 'CloudFront-Viewer-Address']);
     // Nothing in CloudFront points at API Gateway or the Function URL any more.
     expect(JSON.stringify(distribution(alb))).not.toContain('execute-api');
     expect(of(alb, 'AWS::CloudFront::OriginAccessControl').filter(([id]) => id.includes('Relay') || id.includes('RemotePage'))).toHaveLength(0);

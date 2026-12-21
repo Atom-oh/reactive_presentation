@@ -10,7 +10,7 @@ import { createHandler } from '../api/src/handler.js';
 import { handler as page } from '../api/src/remote-page.js';
 import { resetEdgeCache } from '../api/src/remote-edge.js';
 import { deliver } from '../api/src/remote.js';
-import { createRelayServer, type RelayServerOptions } from '../api/src/relay-server.js';
+import { createRelayServer, viewerNetwork, type RelayServerOptions } from '../api/src/relay-server.js';
 
 const db = mockClient(DynamoDBDocumentClient);
 const secrets = mockClient(SecretsManagerClient);
@@ -349,12 +349,47 @@ describe('WebSocket', () => {
     await vi.waitFor(() => expect(a.frames.filter(f => f.reason === 'auth')).toHaveLength(3));
   });
 
+  it('limits sockets that have not logged in per viewer network, so one viewer cannot hold every slot', async () => {
+    await start({ maxUnboundPerViewer: 2 });
+    const from = (address: string) => client({ 'x-remarp-edge': SECRET, 'cloudfront-viewer-address': address });
+    const first = await from('198.51.100.10:1001');
+    await from('198.51.100.10:1002');
+    await expect(from('198.51.100.10:1003')).rejects.toThrow('503');
+    await from('198.51.100.11:1001');
+    // A logged-in socket no longer counts.
+    const { sid, hostToken } = JSON.parse((await session('owner')).body!);
+    first.send({ op: 'host', sid, token: hostToken });
+    await first.next('ready');
+    await from('198.51.100.10:1004');
+  });
+
+  it('drops a peer that stops reading instead of buffering for it, and reports it offline', async () => {
+    await start({ maxBufferedBytes: 1000 });
+    const { device, mac, phone } = await pair();
+    const stalled = [...relay!.connections.values()].find(c => c.role === 'phone')!;
+    Object.defineProperty(stalled.ws, 'bufferedAmount', { value: 1001 });
+    mac.send({ op: 'data', device, seq: 1, box: random(80) });
+    expect(await mac.next('error')).toMatchObject({ code: 'offline', seq: 1 });
+    expect(await phone.closed).toBe(1006);
+    expect(await mac.next('left')).toEqual({ op: 'left', device });
+  });
+
   it('closes a socket over the API Gateway frame limit', async () => {
     await start();
     const a = await client();
     a.ws.send('x'.repeat(33 * 1024));
     expect(await a.closed).toBe(1009);
   });
+});
+
+it('groups viewers by IPv4 address or IPv6 /64', () => {
+  expect(viewerNetwork('198.51.100.10:46532')).toBe('198.51.100.10');
+  const v6 = viewerNetwork('2001:db8:1:2:a:b:c:d:46532');
+  expect(v6).toBe('2001:db8:1:2');
+  expect(viewerNetwork('2001:0db8:0001:0002::9:443')).toBe(v6);
+  expect(viewerNetwork('[2001:db8:1:2::1]:443')).toBe(v6);
+  expect(viewerNetwork('2001:db8::1:443')).toBe('2001:db8:0:0');
+  for (const value of [undefined, '', 'nonsense', '198.51.100.10']) expect(viewerNetwork(value)).toBeUndefined();
 });
 
 it('reports container sockets as gone from the Lambda side, without a PostToConnection', async () => {

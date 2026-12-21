@@ -17,7 +17,7 @@ const file = (path: string) => fileURLToPath(new URL(path, import.meta.url));
  * The account's demo VPC (owner policy: no new VPC). Looked up by Name tag at synth time; a
  * lookup that finds nothing fails synthesis. Its subnets are grouped by their Name tag so the
  * selection below is exactly these two private subnets, never the untagged subnets that share
- * the NAT route table (curious-batch-eks-2a) or the isolated ones.
+ * the NAT route table or the isolated ones.
  */
 export const RELAY_VPC_NAME = 'fsi-demo-vpc';
 export const RELAY_SUBNET_NAMES = [

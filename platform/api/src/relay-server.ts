@@ -1,5 +1,6 @@
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { isIPv4, isIPv6 } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { BatchGetCommand } from '@aws-sdk/lib-dynamodb';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
@@ -23,6 +24,9 @@ export const MAX_FRAME_BYTES = 30000;
 /** API Gateway's WebSocket frame limit. Larger frames close the socket (1009). */
 export const MAX_PAYLOAD_BYTES = 32 * 1024;
 
+/** Added by CloudFront (never the viewer's own value): `address:port`. */
+export const VIEWER_HEADER = 'cloudfront-viewer-address';
+
 export type RelayServerOptions = {
   /** Open sockets per task. Further upgrades get 503. */
   maxConnections?: number;
@@ -41,6 +45,10 @@ export type RelayServerOptions = {
   maxPending?: number;
   /** Bytes of waiting frames across the task, so a slow table cannot exhaust its memory. */
   maxPendingBytes?: number;
+  /** Open sockets without a login per viewer network (IPv4 address or IPv6 /64). */
+  maxUnboundPerViewer?: number;
+  /** Unsent bytes a peer may leave behind before it is dropped as stalled. */
+  maxBufferedBytes?: number;
 };
 
 type Frame = Record<string, unknown>;
@@ -57,6 +65,8 @@ type Connection = {
   queue: Promise<unknown>;
   pending: number;
   closed: boolean;
+  role?: 'host' | 'phone';
+  viewer?: string;
   authTimer?: NodeJS.Timeout;
 };
 
@@ -71,6 +81,22 @@ function pathOf(req: IncomingMessage) {
   const url = req.url ?? '';
   const q = url.indexOf('?');
   return q === -1 ? url : url.slice(0, q);
+}
+
+/** The unit one viewer controls: an IPv4 address, or the /64 of an IPv6 address. */
+export function viewerNetwork(value: string | undefined): string | undefined {
+  const at = value?.lastIndexOf(':') ?? -1;
+  if (!value || at < 1) return;
+  const ip = value.slice(0, at).replace(/^\[|\]$/g, '');
+  if (isIPv4(ip)) return ip;
+  if (!isIPv6(ip)) return;
+  const [head, tail] = ip.split('::');
+  const groups = head ? head.split(':') : [];
+  if (tail !== undefined) {
+    const rest = tail ? tail.split(':') : [];
+    groups.push(...Array<string>(Math.max(0, 8 - groups.length - rest.length)).fill('0'), ...rest);
+  }
+  return groups.slice(0, 4).map(g => parseInt(g, 16).toString(16)).join(':');
 }
 
 function parseFrame(data: RawData, binary: boolean): Frame | undefined {
@@ -92,9 +118,10 @@ function reject(socket: Duplex, status: number) {
 
 export function createRelayServer(options: RelayServerOptions = {}) {
   const {
-    maxConnections = 1000, authDeadlineMs = 30_000, heartbeatMs = 30_000, sweepMs = 10_000,
+    maxConnections = 1000, authDeadlineMs = 10_000, heartbeatMs = 30_000, sweepMs = 10_000,
     frameRate = 40, frameBurst = 80, maxInFlight = 256,
     maxPending = 80, maxPendingBytes = 64 * 1024 * 1024,
+    maxUnboundPerViewer = 50, maxBufferedBytes = 4 * 1024 * 1024,
   } = options;
   const connections = new Map<string, Connection>();
   const disconnects = new Set<Promise<unknown>>();
@@ -108,6 +135,11 @@ export function createRelayServer(options: RelayServerOptions = {}) {
   function deliverLocal(to: string | undefined, message: Frame): boolean {
     const c = to ? connections.get(to) : undefined;
     if (!c || c.ws.readyState !== WebSocket.OPEN) return false;
+    if (c.ws.bufferedAmount > maxBufferedBytes) {
+      // The peer stopped reading. Its close handler runs the disconnect; it can reconnect.
+      c.ws.terminate();
+      return false;
+    }
     c.ws.send(JSON.stringify(message));
     return true;
   }
@@ -121,6 +153,7 @@ export function createRelayServer(options: RelayServerOptions = {}) {
       if (target) {
         if (target === from && message.op === 'ready' && (frame.op === 'host' || frame.op === 'phone') && typeof frame.sid === 'string') {
           target.bound = true;
+          target.role = frame.op;
           target.sid = frame.sid;
           clearTimeout(target.authTimer);
         }
@@ -162,11 +195,19 @@ export function createRelayServer(options: RelayServerOptions = {}) {
     }
   }
 
-  function onConnection(ws: WebSocket) {
+  // Without this one viewer could hold every slot by opening sockets and never logging in.
+  function viewerFull(viewer: string | undefined) {
+    if (!viewer) return false;
+    let open = 0;
+    for (const c of connections.values()) if (!c.bound && c.viewer === viewer) open++;
+    return open >= maxUnboundPerViewer;
+  }
+
+  function onConnection(ws: WebSocket, viewer: string | undefined) {
     const c: Connection = {
       id: CONTAINER_CONNECTION_PREFIX + randomBytes(16).toString('base64url'),
       ws, bound: false, alive: true, tokens: frameBurst, refilled: Date.now(),
-      queue: Promise.resolve(), pending: 0, closed: false,
+      queue: Promise.resolve(), pending: 0, closed: false, viewer,
     };
     connections.set(c.id, c);
     c.authTimer = setTimeout(() => { if (!c.bound) ws.close(1008, 'login'); }, authDeadlineMs);
@@ -217,8 +258,9 @@ export function createRelayServer(options: RelayServerOptions = {}) {
     }
     if (status !== 200) return reject(socket, status);
     // Checked again: other upgrades, or SIGTERM, may have passed while the secret was read.
-    if (closing || connections.size >= maxConnections) return reject(socket, 503);
-    wss.handleUpgrade(req, socket, head, onConnection);
+    const viewer = viewerNetwork(single(req.headers)[VIEWER_HEADER]);
+    if (closing || connections.size >= maxConnections || viewerFull(viewer)) return reject(socket, 503);
+    wss.handleUpgrade(req, socket, head, ws => onConnection(ws, viewer));
   }
 
   async function onRequest(req: IncomingMessage, res: ServerResponse) {

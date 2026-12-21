@@ -117,12 +117,12 @@ function exactPath(stack: Stack, id: string, path: string, target: string) {
 }
 
 // Only the upgrade handshake and Origin. No Host, cookies (rp_c_*) or query strings.
-function socketRequestPolicy(stack: Stack) {
+function socketRequestPolicy(stack: Stack, ...extra: string[]) {
   return new cloudfront.OriginRequestPolicy(stack, 'RelaySocketRequestPolicy', {
     comment: 'Remarp relay WebSocket: handshake headers and Origin only',
     headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(
       'Origin', 'Sec-WebSocket-Key', 'Sec-WebSocket-Version', 'Sec-WebSocket-Protocol',
-      'Sec-WebSocket-Extensions', 'Sec-WebSocket-Accept'),
+      'Sec-WebSocket-Extensions', 'Sec-WebSocket-Accept', ...extra),
     cookieBehavior: cloudfront.OriginRequestCookieBehavior.none(),
     queryStringBehavior: cloudfront.OriginRequestQueryStringBehavior.none(),
   });
@@ -145,7 +145,8 @@ export function addContainerBehaviors(stack: Stack, cdn: cloudfront.Distribution
     allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
     cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
     compress: false,
-    originRequestPolicy: socketRequestPolicy(stack),
+    // The container limits sockets without a login per viewer address.
+    originRequestPolicy: socketRequestPolicy(stack, 'CloudFront-Viewer-Address'),
     functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
       function: exactPath(stack, 'RelaySocketRoute', RELAY_SOCKET_PATH, RELAY_SOCKET_PATH) }],
   });

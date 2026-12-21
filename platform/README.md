@@ -503,8 +503,10 @@ viewer ─▶ CloudFront /relay/, /relay/ws ─▶ VPC origin ─▶ internal AL
   is `/healthz` (ALB only; CloudFront answers 404). It recreates the limits API
   Gateway applied: text frames only, 32 KiB frames, 30,000-byte messages, 40
   frames/s per socket (burst 80), 256 relay operations in flight, 1,000 sockets,
-  a 30-second login deadline and 30-second WebSocket pings. Frames waiting on a
-  slow table are capped at 80 per socket and 64 MiB per task. Socket IDs start with
+  a 10-second login deadline and 30-second WebSocket pings. Frames waiting on a
+  slow table are capped at 80 per socket and 64 MiB per task. One viewer address
+  (`CloudFront-Viewer-Address`, IPv6 by /64) may hold 50 sockets without a login,
+  and a peer with 4 MiB unread is dropped. Socket IDs start with
   `ct-`; each backend reports the other's sockets as gone (`offline`). The API
   Lambda cannot reach the task, so the task checks every 10 seconds whether a room
   with local sockets was deleted and then sends `ended` itself.

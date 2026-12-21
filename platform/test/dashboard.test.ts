@@ -123,6 +123,31 @@ describe('isolated dashboard sessions', () => {
     expect(parent.postMessage).not.toHaveBeenCalled();
   });
 
+  it('explains blocked storage instead of sending the user through a sign-in loop', async () => {
+    vi.resetModules();
+    vi.stubGlobal('localStorage', { getItem() { throw new DOMException('Denied', 'SecurityError'); } });
+    const status = { textContent: '' };
+    vi.stubGlobal('document', { getElementById: (id: string) => id === 'status' ? status : {} });
+    const session = await import(dashboard + 'session.js');
+    parent.postMessage.mockClear();
+    await session.initialize({ page: 'signin' });
+    expect(status.textContent).toContain('저장소 접근');
+    expect(parent.postMessage).not.toHaveBeenCalled();
+  });
+
+  it('reuses a browser storage grant for the returning public header', async () => {
+    const first = await tab('first');
+    const handle = { localStorage, sessionStorage };
+    expect(first.hasSession()).toBe(true);
+    vi.resetModules();
+    vi.stubGlobal('localStorage', { getItem() { throw new DOMException('Denied', 'SecurityError'); } });
+    vi.stubGlobal('navigator', { permissions: { query: async () => ({ state: 'granted' }) } });
+    vi.stubGlobal('document', { requestStorageAccess: async () => handle });
+    const header = await import(dashboard + 'session.js');
+    await header.initialize({ page: 'public' });
+    expect(header.hasSession()).toBe(true);
+  });
+
   it('requires a new confirmation after renewal and accepts only a 204 for deletion', async () => {
     const session = await tab('first');
     const remove = () => session.api('decks/demo?baseRev=2', 'DELETE');

@@ -1,8 +1,71 @@
 // Only the isolated dashboard origin shares sessions. OAuth flows and recovery drafts stay tab-local.
 const key = 'remarp.session.v1';
 const lifetime = 30 * 86400000;
+export let sharedStorage;
+export let tabStorage;
+
+function useStorage(storage) {
+  try {
+    const shared = storage.localStorage;
+    const tab = storage.sessionStorage;
+    shared.getItem(key);
+    tab.removeItem('session');
+    sharedStorage = shared;
+    tabStorage = tab;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Some browsers require a user gesture before an embedded account can use storage.
+// Keep the callback in the parent until the frame is ready to finish the PKCE flow.
+async function prepareStorage(page) {
+  if (useStorage(globalThis)) return true;
+  async function request() {
+    try {
+      const handle = await document.requestStorageAccess({ localStorage: true, sessionStorage: true });
+      return useStorage(handle || globalThis);
+    } catch {
+      return false;
+    }
+  }
+  // A previous grant can be reused after returning from Cognito without a second click.
+  const permission = await navigator.permissions?.query({ name: 'storage-access' }).catch(() => null);
+  if (permission?.state === 'granted' && await request()) return true;
+  if (page === 'public') {
+    notifyHub('storage-blocked');
+    return false;
+  }
+  const status = document.getElementById('status');
+  const allow = document.getElementById('allowStorage');
+  const back = document.getElementById('backToHub');
+  back.href = config.baseUrl + '/';
+  back.hidden = false;
+  const blocked = '브라우저에서 이 사이트의 서드 파티 쿠키와 저장소 접근을 허용한 뒤 다시 로그인하세요.';
+  if (!document.requestStorageAccess) {
+    status.textContent = blocked;
+    return false;
+  }
+  status.textContent = '로그인 상태를 유지하려면 계정 저장소 접근을 허용해 주세요.';
+  allow.hidden = false;
+  return new Promise(resolve => {
+    allow.onclick = async () => {
+      allow.disabled = true;
+      if (await request()) {
+        allow.hidden = back.hidden = true;
+        status.textContent = '';
+        resolve(true);
+      } else {
+        status.textContent = blocked;
+        allow.disabled = false;
+      }
+    };
+  });
+}
+
 function readSession() {
-  const raw = localStorage.getItem(key);
+  const raw = sharedStorage.getItem(key);
   if (!raw) return null;
   try {
     const saved = JSON.parse(raw);
@@ -10,7 +73,7 @@ function readSession() {
         Number.isFinite(saved.deadline) && saved.deadline > Date.now() && Number.isFinite(saved.expires) &&
         saved.id && saved.sub && saved.login) return saved;
   } catch { /* Discard an incomplete record. */ }
-  if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
+  if (sharedStorage.getItem(key) === raw) sharedStorage.removeItem(key);
   return null;
 }
 
@@ -32,7 +95,7 @@ function withLock(name, action) {
 function invalidate(previous) {
   return withLock(key, () => {
     const saved = readSession();
-    if (saved && saved.login === previous.login && saved.id === previous.id) localStorage.removeItem(key);
+    if (saved && saved.login === previous.login && saved.id === previous.id) sharedStorage.removeItem(key);
     throw expired();
   });
 }
@@ -56,7 +119,7 @@ const hash = async text => new Uint8Array(await crypto.subtle.digest('SHA-256', 
 
 async function login(destination) {
   const flow = { destination, state: random(), nonce: random(), verifier: random(), created: Date.now() };
-  sessionStorage.setItem('flow', JSON.stringify(flow));
+  tabStorage.setItem('flow', JSON.stringify(flow));
   const query = new URLSearchParams({
     client_id: config.clientId, response_type: 'code', redirect_uri: callback, scope: 'openid email profile',
     state: flow.state, nonce: flow.nonce, code_challenge_method: 'S256',
@@ -70,11 +133,11 @@ export async function logout() {
   const token = await withLock(key, () => {
     const saved = readSession();
     if (!saved || saved.login !== session?.login) return;
-    localStorage.removeItem(key);
+    sharedStorage.removeItem(key);
     return saved.refresh;
   });
-  sessionStorage.removeItem('flow');
-  sessionStorage.removeItem('recovery');
+  tabStorage.removeItem('flow');
+  tabStorage.removeItem('recovery');
   session = null;
   const client_id = config.clientId;
   const domain = 'https://' + config.authDomain;
@@ -130,7 +193,7 @@ async function exchange(params, nonce, previous) {
       sub: claims.sub, id: tokens.id_token, expires: claims.exp * 1000,
       refresh: tokens.refresh_token || previous?.refresh,
     };
-    localStorage.setItem(key, JSON.stringify(next));
+    sharedStorage.setItem(key, JSON.stringify(next));
     session = next;
   });
 }
@@ -157,7 +220,7 @@ export async function initialize(portal) {
   }
   callback = config.baseUrl + '/hub/auth/';
   const isCallback = portal.page === 'auth';
-  sessionStorage.removeItem('session');
+  if (!await prepareStorage(portal.page)) return;
   if (isCallback) {
     const query = await new Promise(resolve => {
       function receive(event) {
@@ -168,8 +231,8 @@ export async function initialize(portal) {
       window.addEventListener('message', receive);
       notifyHub('ready');
     });
-    const flow = JSON.parse(sessionStorage.getItem('flow'));
-    sessionStorage.removeItem('flow');
+    const flow = JSON.parse(tabStorage.getItem('flow'));
+    tabStorage.removeItem('flow');
     if (!flow?.nonce || !flow.verifier || !flow.state || !Number.isFinite(flow.created) ||
         Date.now() - flow.created > 600000 || query.has('error') ||
         query.getAll('code').length !== 1 || !query.get('code') ||

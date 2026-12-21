@@ -242,11 +242,15 @@ export class PlatformStack extends Stack {
     const publicHeaders = new cloudfront.ResponseHeadersPolicy(this, 'PublicHubSecurity', {
       customHeadersBehavior: { customHeaders: [
         { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
-        { header: 'Cross-Origin-Embedder-Policy', value: 'credentialless', override: true },
+        { header: 'Cross-Origin-Embedder-Policy', value: 'require-corp', override: true },
       ] },
       securityHeadersBehavior: {
         frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
         contentTypeOptions: { override: true },
+        contentSecurityPolicy: {
+          contentSecurityPolicy: `frame-src ${webOrigin}/index.html; frame-ancestors 'none'; object-src 'none'; base-uri 'self'`,
+          override: true,
+        },
       },
     });
     const portalHeaders = new cloudfront.ResponseHeadersPolicy(this, 'PortalSecurity', {

@@ -108,7 +108,10 @@ Set baseUrl to the staging content origin before testing. Invalidate the public 
 `/index.html`, `/login/`, `/login/index.html`, `/config.json` and `/hub/*` after rollout.
 
 The existing private web asset bucket and Web distribution serve an embedded account frame.
-The public root and /index.html use COOP same-origin and COEP credentialless.
+The public root and /index.html use COOP same-origin and COEP require-corp.
+The public CSP permits only the header entry point on Web. If the browser blocks embedded
+storage, use the access button on the sign-in page or allow site storage in browser settings.
+Browser privacy policies can expire stored sessions before the 30-day server limit.
 The four exact account routes receive COOP same-origin, COEP require-corp and
 frame-ancestors none. The viewer request function serves only the static hub or portal.
 The edge rejects service worker scripts, and the hub and portal unregister earlier workers

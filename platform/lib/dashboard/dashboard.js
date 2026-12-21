@@ -1,7 +1,7 @@
 import { deckSlug } from './deck-name.js';
 import { isSilentMp4, motionLimit } from './motion.js';
 import { showLibrary } from './customer-library.js';
-import { initialize, notifyHub, logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion } from './session.js';
+import { sharedStorage, tabStorage, initialize, notifyHub, logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion } from './session.js';
 import { importSlides } from './import.js';
 
 const $ = id => document.getElementById(id);
@@ -19,7 +19,7 @@ async function run(action) {
     await action();
   } catch (error) {
     if (!me || !hasSession()) {
-      if (dirty && me) sessionStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
+      if (dirty && me) tabStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
       dirty = false;
       $('app').hidden = true;
       $('customerLibrary').hidden = true;
@@ -267,8 +267,8 @@ const pendingCleanup = new Map();
 function saveCleanupRetries() {
   const key = 'cleanup:' + me.sub;
   try {
-    if (pendingCleanup.size) sessionStorage.setItem(key, JSON.stringify([...pendingCleanup]));
-    else sessionStorage.removeItem(key);
+    if (pendingCleanup.size) tabStorage.setItem(key, JSON.stringify([...pendingCleanup]));
+    else tabStorage.removeItem(key);
   } catch { /* Keep retries available in memory if tab storage is full. */ }
 }
 
@@ -815,20 +815,22 @@ on('logo', async () => {
 }, 'change');
 on('removeLogo', () => logoChange(null));
 window.addEventListener('storage', () => {
+  if (!sharedStorage) return;
   if (!me) {
-    if (page === 'public' && localStorage.getItem('remarp.session.v1')) notifyHub('reload', '/');
+    if (page === 'public' && sharedStorage.getItem('remarp.session.v1')) notifyHub('reload', '/');
     return;
   }
   if (hasSession()) return;
-  if (dirty) sessionStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
+  if (dirty) tabStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
   dirty = false;
-  notifyHub(page === 'public' || !localStorage.getItem('remarp.session.v1') ? 'reload' : 'retry');
+  notifyHub(page === 'public' || !sharedStorage.getItem('remarp.session.v1') ? 'reload' : 'retry');
 });
 window.onbeforeunload = event => { if (dirty) event.preventDefault(); };
 window.onpageshow = event => { if (event.persisted) location.reload(); };
 
 const params = new URLSearchParams(location.hash.slice(1));
-const page = params.get('page') || 'public';
+// PublicHubSecurity permits only /index.html. Its fragment cannot select a private view.
+const page = location.pathname === '/index.html' ? 'public' : params.get('page') || 'public';
 let openCustomers;
 run(async () => {
   if (window.top === window) {
@@ -866,7 +868,7 @@ run(async () => {
   if (page === 'customers') return showLibrary(baseUrl);
   if (params.has('logout') && await ask('로그아웃할까요?')) return logout();
   try {
-    for (const [slug, rev] of JSON.parse(sessionStorage.getItem('cleanup:' + me.sub) || '[]')) {
+    for (const [slug, rev] of JSON.parse(tabStorage.getItem('cleanup:' + me.sub) || '[]')) {
       if (typeof slug === 'string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug) &&
           Number.isSafeInteger(rev) && rev > 0) pendingCleanup.set(slug, rev);
     }
@@ -881,8 +883,8 @@ async function loadDashboard() {
   $('app').hidden = false;
   show(openCustomers && me.isAdmin ? 'customers' : 'list');
   if (openCustomers && !me.isAdmin) message('고객 관리는 관리자만 사용할 수 있습니다.', true);
-  const recovery = JSON.parse(sessionStorage.getItem('recovery'));
-  sessionStorage.removeItem('recovery');
+  const recovery = JSON.parse(tabStorage.getItem('recovery'));
+  tabStorage.removeItem('recovery');
   if (recovery?.sub === me.sub) {
     edit(recovery);
     dirty = true;

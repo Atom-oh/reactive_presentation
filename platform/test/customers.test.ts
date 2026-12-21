@@ -539,8 +539,9 @@ describe('PUT /api/v1/admin/customers/{customer} secret storage failures', () =>
     errors.mockRestore();
     expect(r.statusCode).toBe(503);
     expect(r.json.code).toBe('password_not_stored');
-    expect(r.json.password).toBeUndefined();
-    expect(kvs.get('acme')).toMatch(/^c:/);
+    expect(r.json).toMatchObject({ customer: 'acme', created: true, generated: true });
+    // Still the password the gate checks, so viewers are not locked out.
+    expect(kvs.get('acme')).toBe('c:' + customerHash('acme', r.json.password));
     expect(logged).not.toMatch(/[a-km-zA-HJ-NP-Z2-9]{4}-[a-km-zA-HJ-NP-Z2-9]{4}/);
     expect(s3Put('meta/customers/acme/catalog.json')).toHaveLength(1);
     ddb.on(PutCommand, { TableName: SECRETS }).callsFake(async (input) => {
@@ -568,6 +569,33 @@ describe('PUT /api/v1/admin/customers/{customer} secret storage failures', () =>
     ]);
     expect(lines.join()).not.toContain(made.json.password);
     expect(lines.join()).not.toContain(PASSWORD);
+  });
+
+  it('does not echo a typed password in the 503', async () => {
+    ddb.on(PutCommand, { TableName: SECRETS }).rejects(new Error('ddb down'));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    errors.mockRestore();
+    expect(r.statusCode).toBe(503);
+    expect(r.json).toMatchObject({ code: 'password_not_stored', customer: 'acme', created: true });
+    expect(r.body).not.toContain(PASSWORD);
+  });
+
+  it('deletes the secret before the KVS key, so a failed delete can be retried', async () => {
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    ddb.on(DeleteCommand, { TableName: SECRETS }).rejects(new Error('ddb down'));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect((await call('DELETE', '/api/v1/admin/customers/acme', 'admin')).statusCode).toBe(500);
+    errors.mockRestore();
+    expect(kvs.has('acme')).toBe(true);
+    expect(secrets.has('acme')).toBe(true);
+    ddb.on(DeleteCommand, { TableName: SECRETS }).callsFake(async (input) => {
+      secrets.delete(input.Key.customer);
+      return {};
+    });
+    expect((await call('DELETE', '/api/v1/admin/customers/acme', 'admin')).statusCode).toBe(204);
+    expect(kvs.has('acme')).toBe(false);
+    expect(secrets.has('acme')).toBe(false);
   });
 
   it('rejects a typed password longer than 128 characters', async () => {

@@ -98,8 +98,10 @@ export async function putCustomer({ caller, params, body, deps }: RouteContext):
   // The customer exists in the KVS either way, so its catalog must too.
   await publishListings(deps.edgeMap);
   if (!stored) {
+    // The gate already uses a generated password, so hand it over rather than lock every viewer out.
     throw new HttpError(503, 'password_not_stored',
-      `${name} now uses the new password, but it could not be stored for viewing; reset it again without create`);
+      `${name} now uses the new password, but it could not be stored for viewing; reset it again without create`,
+      generated ? { customer: name, created, password, generated: true } : { customer: name, created });
   }
   const result = { customer: name, created };
   return { status: 200, body: generated ? { ...result, password, generated: true } : result };
@@ -113,8 +115,9 @@ export async function deleteCustomer(ctx: RouteContext): Promise<RouteResult> {
     throw new HttpError(409, 'customer_has_decks', `${name} still has decks (taken-down ones included)`);
   }
   await writeLogo(name, null);
-  await ctx.deps.edgeMap.remove(name);
+  // Secret first: once the KVS key is gone a retry is 404 and could no longer reach the secret.
   await deleteSecret(name);
+  await ctx.deps.edgeMap.remove(name);
   return { status: 204 };
 }
 

@@ -53,10 +53,13 @@ function show(view) {
 // Same rule as the API: publishers (every signed-in account unless publisherGroup is set) and admins.
 const canReadCustomers = () => !!(workspace?.canPublish || me?.isAdmin);
 let revealTimer;
+// Bumped whenever the shown password is cleared, so a view request that was in flight then is dropped on arrival.
+let revealSeq = 0;
 // From GET /customers; an older API without the flag lets everyone try.
 let canViewPasswords = true;
 
 function hideRevealed() {
+  revealSeq++;
   clearTimeout(revealTimer);
   $('revealed').hidden = true;
   $('revealedPassword').textContent = '';
@@ -82,13 +85,17 @@ async function revealPassword(name) {
   hideRevealed();
   // Denied accounts get no request at all; the notice above the list says why.
   if (!canViewPasswords) return;
+  const seq = revealSeq;
   let view;
   try {
     view = await api('customers/' + encodeURIComponent(name) + '/password');
   } catch (error) {
     if (error.code === 'password_view_denied') await refreshList().catch(() => {});
+    if (seq !== revealSeq) return;
     throw error;
   }
+  // A reset, logout, view change or another card since the request: this answer may be stale.
+  if (seq !== revealSeq) return;
   if (view.status === 'available') {
     showRevealed(name, view.password, '마지막 변경 ' + new Date(view.updatedAt).toLocaleString('ko-KR') + ' / 60초 뒤 자동으로 숨깁니다.');
   } else {

@@ -208,7 +208,7 @@ export function createRelayServer(options: RelayServerOptions = {}) {
     }
     let status: number;
     try {
-      status = await admitConnect(single(req.headers));
+      status = await admitConnect(single(req.headers), { metric: false });
     } catch {
       status = 503;
     }

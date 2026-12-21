@@ -75,7 +75,7 @@ Review `tools/remarp-mac/scripts/install-personal.sh` in Atom-oh/oh-my-cloud-ski
 -c macInstallerCommit="${REVIEWED_COMMIT:?}" -c macInstallerSha256="${REVIEWED_SHA256:?}"
 ```
 
-The relay rollout step is not a command-line flag. It lives in `platform/cdk.json` as `remoteRelayStage` (`paths`, `urls` or `enforce`), so every synth, diff and deploy from a checkout uses the committed step. Change it only in a reviewed commit. Synthesis fails on a missing or unknown step, on the retired `remoteRelayEdgeUrls`/`remoteRelayEnforceEdge` flags, and on the production alias without an explicit `remoteRelay=true` (or `false` to remove the relay on purpose). A command-line `-c remoteRelayStage=…` overrides the file and is meant only for a rollback deploy, which the next commit must then record.
+The relay rollout step is not a command-line flag. It lives in `platform/cdk.json` as `remoteRelayStage` (`paths`, `urls` or `enforce`), so every synth, diff and deploy from a checkout uses the committed step. Change it only in a reviewed commit. The relay backend (`remoteRelayBackend`: `gateway`, `parallel`, `alb` or `alb-only`) is committed the same way; see *Moving the relay to an internal ALB*. Synthesis fails on a missing or unknown step, on the retired `remoteRelayEdgeUrls`/`remoteRelayEnforceEdge` flags, and on the production alias without an explicit `remoteRelay=true` (or `false` to remove the relay on purpose). A command-line `-c remoteRelayStage=…` overrides the file and is meant only for a rollback deploy, which the next commit must then record.
 
 Synthesis uses curl to fetch the fixed raw GitHub path at the full 40-character commit. Both pins use lowercase hex. A partial pair, failed download, empty file or SHA-256 mismatch stops synthesis before deployment. The verified bytes go to a private S3 bucket under a digest prefix before CloudFront switches origins. The exact HTTPS path serves plain text directly with caching disabled and `Cache-Control: no-store`. A missing object returns 404.
 
@@ -472,6 +472,87 @@ URLs it was created with for up to four hours, including reconnects.
    therefore not optional. The custom domain is still a regional endpoint that
    anyone can reach. The header enforcement from 2a is what limits it to
    CloudFront. 2b removes the second, unprotected name.
+
+#### Moving the relay to an internal ALB (container)
+
+Phase 2 above is superseded. A custom domain or the default execute-api name is
+always internet-reachable, which the platform's exposure policy forbids. The
+relay instead runs as one container behind an internal ALB, and CloudFront is
+its only entry point:
+
+```
+viewer ─▶ CloudFront /relay/, /relay/ws ─▶ VPC origin ─▶ internal ALB :80 ─▶ Fargate task :8080
+                                                  (fsi-demo-vpc, PrivateSubnet1/2, no public IP)
+```
+
+- **Network.** No new VPC: `fsi-demo-vpc` is looked up by Name tag at synth time
+  and its subnets are grouped by Name, so exactly `PrivateSubnet1` and
+  `PrivateSubnet2` are used. Synthesis fails if the VPC, either subnet or the
+  `CloudFront-VPCOrigins-Service-SG` group is missing, or the subnets are not in two
+  AZs. The ALB group admits only that service group on 80. The task group admits
+  only the ALB group on 8080 and sends HTTPS out (DynamoDB gateway endpoint,
+  ECR/Logs/Secrets Manager/STS interface endpoints). `assignPublicIp` is off, the
+  ALB scheme is `internal`, and the listener answers 404 except for the two paths.
+  The CloudFront→ALB hop is HTTP: the ALB's DNS name cannot carry an ACM
+  certificate, the hop stays inside AWS, and relay payloads are end-to-end
+  AES-GCM. `test/relay-stack.test.ts` fails on any public ingress, a non-internal
+  scheme, a public IP, or a VPC/subnet/EIP/NAT/IGW resource.
+- **Process.** `api/src/relay-server.ts` runs the same `relay()` and
+  `admitConnect()` as the Lambdas and serves the same page. The edge header is
+  always enforced (AWSCURRENT or AWSPREVIOUS, five-minute cache), the health check
+  is `/healthz` (ALB only; CloudFront answers 404). It recreates the limits API
+  Gateway applied: text frames only, 32 KiB frames, 30,000-byte messages, 40
+  frames/s per socket (burst 80), 256 relay operations in flight, 1,000 sockets,
+  a 30-second login deadline and 30-second WebSocket pings. Socket IDs start with
+  `ct-`; each backend reports the other's sockets as gone (`offline`). The API
+  Lambda cannot reach the task, so the task checks every 10 seconds whether a room
+  with local sockets was deleted and then sends `ended` itself.
+- **One task.** A socket lives in one process, and relaying between tasks would
+  need task-to-task ingress or a pub/sub hop. The service runs one ARM64 task
+  (0.25 vCPU, 0.5 GB) and stops it before starting the replacement
+  (`minHealthyPercent 0`, `maxHealthyPercent 100`, circuit breaker with rollback).
+  Room, pairing and replay state stays in `RemoteSessions`, so a restart only
+  closes sockets and both clients reopen them. On a stop the ALB drains the target
+  and closes its sockets when the 10-second deregistration delay ends (clients saw
+  1006); a task that still holds sockets at SIGTERM closes them with 1012. **Every
+  deploy that changes the task, and every task replacement, pauses the relay for
+  about one to two minutes** (the test stack measured 74 seconds from the close
+  until both peers were paired again). Deploy outside talks.
+- **Timeouts.** ALB idle timeout 300 s, CloudFront origin read and keep-alive 60 s
+  (within the default quotas), deregistration delay 10 s, SIGTERM grace 10 s of the
+  30-second stop timeout.
+- **Deploying.** Docker must be running (the image is a CDK asset built from
+  `relay/Dockerfile`), and synthesis needs credentials for the VPC and group
+  lookups. Keep `cdk.context.json` out of git (it is ignored).
+
+The step lives in `cdk.json` as `remoteRelayBackend` and needs
+`remoteRelayStage` `urls` or `enforce`. Each step is its own reviewed commit and
+deploy with the existing production context. A command-line override is only for
+a rollback deploy, which the next commit records.
+
+Before steps 2 and 3, and before a rollback of either, check that no talk is
+live. Sockets already open stay on the backend they connected to, and a room split
+across the two cannot deliver until both peers reconnect:
+
+```bash
+TABLE=$(aws cloudformation describe-stack-resources --stack-name RemarpPlatform \
+  --query "StackResources[?starts_with(LogicalResourceId,'RemoteSessions')].PhysicalResourceId" --output text)
+aws dynamodb scan --table-name "${TABLE:?}" --select COUNT \
+  --filter-expression "attribute_exists(hostHash) AND attribute_exists(#h) AND expiresAt > :now" \
+  --expression-attribute-names '{"#h":"host"}' \
+  --expression-attribute-values "{\":now\":{\"N\":\"$(date +%s)\"}}" --query Count
+# expect 0: no room has a connected Mac
+```
+
+| Step | `remoteRelayBackend` | Changes | Verify | Roll back |
+| --- | --- | --- | --- | --- |
+| 1 | `parallel` | Adds the security groups, internal ALB, ECS cluster/service, log group and the CloudFront VPC origin. Nothing existing changes (tested). | `aws ecs describe-services` shows 1 running task, the target is `healthy`, the VPC origin is `Deployed`. | Commit `gateway` and deploy: removes the new resources. |
+| 2 | `alb` | Only the `/relay/` and `/relay/ws` behaviors move to the VPC origin; the CloudFront page permission for RemotePage goes. API Gateway and both Lambdas stay. | `curl -sSI https://presentation.atomai.click/relay/` (200, same CSP), pair a real Mac through a new QR, send a command, check the `Connect` metric `Path=Edge` comes from the task's log group. | Deploy with `-c remoteRelayBackend=parallel` (behaviors return to API Gateway and the Function URL), then commit `parallel`. Rooms survive: same table. |
+| 3 | `alb-only` | Removes the WebSocket API, the phone HTTP API, RemoteRelay, RemotePage and its Function URL. The API Lambda loses `REMOTE_CALLBACK` and the ManageConnections grant. | No `AWS::ApiGatewayV2::Api` in the stack; pairing and commands still work. | Deploy `alb` (recreates the gateway with a new API ID, not used by CloudFront), then `parallel` if CloudFront must go back. |
+
+After step 3 the edge secret rotation below still applies unchanged: CloudFront
+sends the pinned version, and the task accepts AWSCURRENT and AWSPREVIOUS with
+the same five-minute cache. "Every warm relay" then means the running task.
 
 #### Rotating the CloudFront header secret
 

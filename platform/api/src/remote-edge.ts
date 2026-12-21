@@ -58,7 +58,11 @@ function count(path: 'Edge' | 'Direct') {
  * Without the header the socket reached execute-api directly: allowed until
  * REMOTE_EDGE_ENFORCE is true. Never logs headers or the secret.
  */
-export async function admitConnect(headers: Record<string, string | undefined> | undefined): Promise<200 | 403 | 503> {
+export async function admitConnect(
+  headers: Record<string, string | undefined> | undefined,
+  // The container also gates the page with this check; only sockets are counted.
+  { metric = true }: { metric?: boolean } = {},
+): Promise<200 | 403 | 503> {
   const origin = header(headers, 'origin');
   const allowed = (process.env.REMOTE_ORIGINS ?? '').split(/\s+/).filter(Boolean);
   if (origin !== undefined && !allowed.includes(origin)) return 403;
@@ -67,7 +71,7 @@ export async function admitConnect(headers: Record<string, string | undefined> |
   if (!arn) return 200;
   if (presented === undefined) {
     if (process.env.REMOTE_EDGE_ENFORCE === 'true') return 403;
-    count('Direct');
+    if (metric) count('Direct');
     return 200;
   }
   const given = Buffer.from(presented);
@@ -79,6 +83,6 @@ export async function admitConnect(headers: Record<string, string | undefined> |
   } catch {
     return 503;
   }
-  count('Edge');
+  if (metric) count('Edge');
   return 200;
 }

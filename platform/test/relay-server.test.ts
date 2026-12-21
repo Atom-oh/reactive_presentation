@@ -136,6 +136,7 @@ describe('HTTP', () => {
   });
 
   it('serves the phone page only with the current or previous edge header, byte-identical to the Lambda page', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     await start();
     expect((await fetch(`http://${base}/relay/`)).status).toBe(403);
     expect((await fetch(`http://${base}/relay/`, { headers: { 'x-remarp-edge': 'X'.repeat(64) } })).status).toBe(403);
@@ -148,6 +149,10 @@ describe('HTTP', () => {
     }
     const head = await fetch(`http://${base}/relay/`, { method: 'HEAD', headers: { 'x-remarp-edge': SECRET } });
     expect(head.status).toBe(200);
+    // Page loads are not socket connects: the Connect metric counts only upgrades.
+    expect(log.mock.calls.filter(([line]) => String(line).includes('"Connect"'))).toHaveLength(0);
+    (await client()).ws.close();
+    expect(log.mock.calls.filter(([line]) => String(line).includes('"Connect"'))).toHaveLength(1);
   });
 
   it('answers 503 when the secret cannot be read, and never admits without it', async () => {

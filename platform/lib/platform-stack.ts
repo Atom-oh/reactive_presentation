@@ -1,5 +1,6 @@
 import { addMacInstaller } from './mac-installer.js';
 import { addRemote } from './remote.js';
+import { DEFAULT_PASSWORD_VIEW_DENY, parseDenyList } from '../api/src/password-view.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Annotations, CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
@@ -9,6 +10,7 @@ import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as kms from 'aws-cdk-lib/aws-kms';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { LogLevel, NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
@@ -30,6 +32,13 @@ export class PlatformStack extends Stack {
     const authPrefix = this.requiredContext('authDomain', "the user pool's managed login domain prefix");
     const baseUrl = this.optionalContext('baseUrl') ?? DEFAULT_BASE_URL;
     const publisherGroup = this.optionalContext('publisherGroup');
+    // Accounts that must never read customer passwords: emails and/or Cognito subs, or `none`.
+    const passwordViewDeny = this.optionalContext('passwordViewDeny') ?? DEFAULT_PASSWORD_VIEW_DENY;
+    const deny = parseDenyList(passwordViewDeny);
+    if (deny.emails.size && !deny.subs.size) {
+      Annotations.of(this).addWarning(
+        'passwordViewDeny lists emails but no Cognito sub: a user who changes their own email attribute leaves the list');
+    }
     const certificateArn = this.optionalContext('productionCertificateArn');
     if (certificateArn && baseUrl !== DEFAULT_BASE_URL) {
       throw new Error(`productionCertificateArn requires baseUrl ${DEFAULT_BASE_URL}`);
@@ -159,6 +168,17 @@ export class PlatformStack extends Stack {
       sortKey: { name: 'slug', type: dynamodb.AttributeType.STRING },
     });
 
+    // Customer viewer passwords, readable by signed-in users; the KVS keeps only the gate hash.
+    const customerKey = new kms.Key(this, 'CustomerPasswordKey', {
+      description: 'Remarp customer viewer passwords (encryption context purpose=remarp-customer-password)',
+      enableKeyRotation: true,
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+    const customerSecrets = new dynamodb.Table(this, 'CustomerSecrets', {
+      ...tableProps,
+      partitionKey: { name: 'customer', type: dynamodb.AttributeType.STRING },
+    });
+
     // Seeds only at creation: CFN marks ImportSource "Updates are not supported", so editing kvs-seed.json later fails the update (no reseed, no replacement).
     const kvs = new cloudfront.KeyValueStore(this, 'Routes', {
       source: cloudfront.ImportSource.fromAsset(file('./edge/kvs-seed.json')),
@@ -182,6 +202,9 @@ export class PlatformStack extends Stack {
         TABLE_DRAFTS: drafts.tableName,
         TABLE_DECKS: decks.tableName,
         TABLE_VERSIONS: versions.tableName,
+        TABLE_CUSTOMER_SECRETS: customerSecrets.tableName,
+        CUSTOMER_KEY_ID: customerKey.keyArn,
+        PASSWORD_VIEW_DENY: passwordViewDeny,
         BUCKET: bucket.bucketName,
         KVS_ARN: kvs.keyValueStoreArn,
         // Not the distribution domain: that would be a dependency cycle.
@@ -195,6 +218,15 @@ export class PlatformStack extends Stack {
     drafts.grantReadWriteData(api);
     decks.grantReadWriteData(api);
     versions.grantReadWriteData(api);
+    // Only what customer-secrets.ts sends: no batch, update, query or stream access to the password copies.
+    customerSecrets.grant(api, 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:Scan');
+    api.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['kms:Encrypt', 'kms:Decrypt'],
+        resources: [customerKey.keyArn],
+        conditions: { StringEquals: { 'kms:EncryptionContext:purpose': 'remarp-customer-password' } },
+      }),
+    );
     api.addToRolePolicy(
       new iam.PolicyStatement({
         actions: [

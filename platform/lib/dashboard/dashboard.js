@@ -59,7 +59,7 @@ function hideRevealed() {
   $('revealedPassword').textContent = '';
 }
 
-function showRevealed(name, password, note) {
+function showRevealed(name, password, note, autoHide = true) {
   hideRevealed();
   $('revealedFor').textContent = '/' + name + '/ 비밀번호';
   $('revealed').classList.toggle('unavailable', !password);
@@ -67,7 +67,7 @@ function showRevealed(name, password, note) {
   $('revealedNote').textContent = note;
   $('copyPassword').hidden = !password;
   $('revealed').hidden = false;
-  if (password) revealTimer = setTimeout(hideRevealed, 60000);
+  if (password && autoHide) revealTimer = setTimeout(hideRevealed, 60000);
   $('revealed').scrollIntoView({ block: 'nearest' });
 }
 
@@ -740,7 +740,7 @@ on('passwordForm', async () => {
     if (!['customer_exists', 'route_taken', 'password_not_stored'].includes(error.code)) throw error;
     await refreshList().catch(() => {});
     if (error.body?.password) {
-      showRevealed(name, error.body.password, '고객 경로에는 이 비밀번호가 적용됐지만 확인용 사본을 저장하지 못했습니다. 지금 복사해 두고 비밀번호를 다시 재설정하세요.');
+      showRevealed(name, error.body.password, '고객 경로에는 이 비밀번호가 적용됐지만 확인용 사본을 저장하지 못했습니다. 지금 복사해 두고 비밀번호를 다시 재설정하세요.', false);
     }
     throw error;
   }

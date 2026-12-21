@@ -111,8 +111,9 @@ Web distribution retains the session and calls the API. The four static portal r
 require COOP and COEP and deny framing. The edge blocks service worker registration on
 published paths. The public hub and portal unregister old workers on entry. Previously registered workers can remain active until users visit one of these pages. Browsers blocking embedded storage
 may require a storage grant or an exception in site settings. Users may need to sign in
-once when moving from the previous top-level origin. Invalidate `/`, `/index.html`,
-`/login/*`, `/config.json` and `/hub/*` after rollout.
+once when moving from the previous top-level origin. After rollout, invalidate `/`,
+`/index.html`, `/login/*`, `/hub/*`, `/config.json` and `/meta/config.json`. The viewer
+request function rewrites `/config.json` to the CloudFront cache key `/meta/config.json`.
 
 Web and native clients receive one-hour ID and access tokens. Automatic renewal on demand lets users keep working through a 12-hour day without signing in again. Opening another dashboard window restores the shared session. The refresh window ends 30 days after the original sign-in, and renewals do not extend it.
 

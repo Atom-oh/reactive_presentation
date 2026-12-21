@@ -1,0 +1,7 @@
+# Only what relay/Dockerfile copies. Keeps the CDK asset hash and build context small.
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!api/src/**
+!relay/Dockerfile

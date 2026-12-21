@@ -1,0 +1,304 @@
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import type { Duplex } from 'node:stream';
+import { BatchGetCommand } from '@aws-sdk/lib-dynamodb';
+import { WebSocket, WebSocketServer, type RawData } from 'ws';
+import { dynamo } from './aws-clients.js';
+import { admitConnect } from './remote-edge.js';
+import { handler as page } from './remote-page.js';
+import { CONTAINER_CONNECTION_PREFIX, relay, relayError } from './remote.js';
+
+/**
+ * The relay as one long-running process behind an internal ALB (CloudFront VPC origin).
+ * It does what API Gateway and the RemoteRelay/RemotePage Lambdas did together:
+ * $connect (admitConnect), $default (relay), $disconnect and PostToConnection, the page,
+ * and the limits API Gateway applied implicitly. Room state stays in DynamoDB exactly as
+ * before, so a restarted task loses only its open sockets, which the clients reopen.
+ */
+export const PAGE_PATH = '/relay/';
+export const SOCKET_PATH = '/relay/ws';
+export const HEALTH_PATH = '/healthz';
+/** The application limit the Lambda relay enforced (remote-socket.ts). */
+export const MAX_FRAME_BYTES = 30000;
+/** API Gateway's WebSocket frame limit. Larger frames close the socket (1009). */
+export const MAX_PAYLOAD_BYTES = 32 * 1024;
+
+export type RelayServerOptions = {
+  /** Open sockets per task. Further upgrades get 503. */
+  maxConnections?: number;
+  /** A socket that has not logged in (host/phone ready) by then is closed. */
+  authDeadlineMs?: number;
+  /** WebSocket ping interval. A socket that misses one pong is terminated. */
+  heartbeatMs?: number;
+  /** How often rooms with local sockets are checked for deletion by the API (DELETE session). */
+  sweepMs?: number;
+  /** Per-socket token bucket: frames per second and burst. */
+  frameRate?: number;
+  frameBurst?: number;
+  /** Relay operations in flight across the task (the reserved concurrency of the Lambda relay). */
+  maxInFlight?: number;
+};
+
+type Frame = Record<string, unknown>;
+type Connection = {
+  id: string;
+  ws: WebSocket;
+  /** Set once a host/phone login committed. Only such sockets need a disconnect. */
+  bound: boolean;
+  /** The room to watch for deletion; cleared after `ended` or `replaced`. */
+  sid?: string;
+  alive: boolean;
+  tokens: number;
+  refilled: number;
+  queue: Promise<unknown>;
+  authTimer?: NodeJS.Timeout;
+};
+
+function single(headers: IncomingHttpHeaders): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(headers)) out[key] = Array.isArray(value) ? value[0] : value;
+  return out;
+}
+
+// The raw path only: CloudFront forwards the URI it matched, and nothing else is served.
+function pathOf(req: IncomingMessage) {
+  const url = req.url ?? '';
+  const q = url.indexOf('?');
+  return q === -1 ? url : url.slice(0, q);
+}
+
+function parseFrame(data: RawData, binary: boolean): Frame | undefined {
+  if (binary) return;
+  const raw = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
+  if (raw.length > MAX_FRAME_BYTES) return;
+  try {
+    const frame: unknown = JSON.parse(raw.toString('utf8'));
+    return frame && typeof frame === 'object' && !Array.isArray(frame) ? frame as Frame : undefined;
+  } catch {
+    return;
+  }
+}
+
+function reject(socket: Duplex, status: number) {
+  const text = { 403: 'Forbidden', 404: 'Not Found', 503: 'Service Unavailable' }[status] ?? 'Error';
+  socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+}
+
+export function createRelayServer(options: RelayServerOptions = {}) {
+  const {
+    maxConnections = 1000, authDeadlineMs = 30_000, heartbeatMs = 30_000, sweepMs = 10_000,
+    frameRate = 40, frameBurst = 80, maxInFlight = 256,
+  } = options;
+  const connections = new Map<string, Connection>();
+  const disconnects = new Set<Promise<unknown>>();
+  let inFlight = 0;
+  let closing = false;
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD_BYTES, perMessageDeflate: false });
+
+  // PostToConnection for this task: true when queued on an open local socket, false when gone.
+  // A socket on another backend (API Gateway ID) or a task that restarted is gone as well.
+  function deliverLocal(to: string | undefined, message: Frame): boolean {
+    const c = to ? connections.get(to) : undefined;
+    if (!c || c.ws.readyState !== WebSocket.OPEN) return false;
+    c.ws.send(JSON.stringify(message));
+    return true;
+  }
+
+  // Watches what relay() sends so the task knows which room each socket belongs to.
+  function sender(from: string, frame: Frame) {
+    return async (to: string | undefined, message: Frame) => {
+      const target = to ? connections.get(to) : undefined;
+      if (target) {
+        if (to === from && message.op === 'ready' && (frame.op === 'host' || frame.op === 'phone') && typeof frame.sid === 'string') {
+          target.bound = true;
+          target.sid = frame.sid;
+          clearTimeout(target.authTimer);
+        }
+        if (message.op === 'replaced' || message.op === 'ended') target.sid = undefined;
+      }
+      return deliverLocal(to, message);
+    };
+  }
+
+  function allow(c: Connection) {
+    const now = Date.now();
+    c.tokens = Math.min(frameBurst, c.tokens + (now - c.refilled) * frameRate / 1000);
+    c.refilled = now;
+    if (c.tokens < 1) return false;
+    c.tokens -= 1;
+    return true;
+  }
+
+  async function handle(c: Connection, data: RawData, binary: boolean) {
+    const frame = parseFrame(data, binary);
+    if (!frame || typeof frame.op !== 'string' || frame.op === 'disconnect') {
+      deliverLocal(c.id, { op: 'error', code: 'invalid' });
+      return;
+    }
+    if (inFlight >= maxInFlight) {
+      deliverLocal(c.id, relayError(frame, 'service'));
+      return;
+    }
+    inFlight++;
+    try {
+      await relay(c.id, frame, sender(c.id, frame));
+    } catch {
+      // Never log frames, credentials or SDK exception details.
+      deliverLocal(c.id, relayError(frame, 'service'));
+    } finally {
+      inFlight--;
+    }
+  }
+
+  function onConnection(ws: WebSocket) {
+    const c: Connection = {
+      id: CONTAINER_CONNECTION_PREFIX + randomBytes(16).toString('base64url'),
+      ws, bound: false, alive: true, tokens: frameBurst, refilled: Date.now(), queue: Promise.resolve(),
+    };
+    connections.set(c.id, c);
+    c.authTimer = setTimeout(() => { if (!c.bound) ws.close(1008, 'login'); }, authDeadlineMs);
+    ws.on('pong', () => { c.alive = true; });
+    ws.on('message', (data, binary) => {
+      c.alive = true;
+      if (!allow(c)) {
+        deliverLocal(c.id, relayError(parseFrame(data, binary) ?? {}, 'rate'));
+        return;
+      }
+      // One frame at a time per socket, like the ordered Lambda invocations for a phone.
+      c.queue = c.queue.then(() => handle(c, data, binary));
+    });
+    ws.on('error', () => ws.terminate());
+    ws.on('close', () => {
+      clearTimeout(c.authTimer);
+      connections.delete(c.id);
+      if (!c.bound) return;
+      // $disconnect: the same relay call the Lambda made, after this socket's pending frames.
+      const done = c.queue.then(() => relay(c.id, { op: 'disconnect' }, async (to, message) =>
+        to === c.id ? true : deliverLocal(to, message))).catch(() => undefined);
+      disconnects.add(done);
+      void done.finally(() => disconnects.delete(done));
+    });
+  }
+
+  async function onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
+    socket.on('error', () => socket.destroy());
+    if (pathOf(req) !== SOCKET_PATH) return reject(socket, 404);
+    if (closing || connections.size >= maxConnections) return reject(socket, 503);
+    let status: number;
+    try {
+      // Enforced: the ALB is reachable only from CloudFront, which always sends the header.
+      status = await admitConnect(single(req.headers));
+    } catch {
+      status = 503;
+    }
+    if (status !== 200) return reject(socket, status);
+    wss.handleUpgrade(req, socket, head, onConnection);
+  }
+
+  async function onRequest(req: IncomingMessage, res: ServerResponse) {
+    const path = pathOf(req);
+    const read = req.method === 'GET' || req.method === 'HEAD';
+    if (path === HEALTH_PATH && read) {
+      res.writeHead(closing ? 503 : 200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+      return res.end(req.method === 'HEAD' ? undefined : closing ? 'closing' : 'ok');
+    }
+    if (path !== PAGE_PATH || !read) {
+      res.writeHead(404, { 'Content-Length': '0' });
+      return res.end();
+    }
+    let status: number;
+    try {
+      status = await admitConnect(single(req.headers));
+    } catch {
+      status = 503;
+    }
+    if (status !== 200) {
+      res.writeHead(status, { 'Content-Length': '0', 'Cache-Control': 'no-store' });
+      return res.end();
+    }
+    // The same response the RemotePage Lambda returned: CSP-pinned script, no-store.
+    const response = await page();
+    res.writeHead(response.statusCode, response.headers);
+    res.end(req.method === 'HEAD' ? undefined : response.body);
+  }
+
+  // API DELETE /sessions/{sid} runs in Lambda and cannot reach this task. Send `ended` here
+  // once the room record is gone. An expired but present room gets nothing, as before.
+  async function sweep() {
+    const rooms = new Set<string>();
+    for (const c of connections.values()) if (c.sid) rooms.add(c.sid);
+    const ids = [...rooms];
+    for (let i = 0; i < ids.length; i += 100) {
+      const chunk = ids.slice(i, i + 100);
+      let found: Set<string>;
+      let unprocessed = new Set<string>();
+      try {
+        const table = process.env.REMOTE_TABLE!;
+        const result = await dynamo().send(new BatchGetCommand({ RequestItems: {
+          [table]: { Keys: chunk.map(id => ({ id })), ConsistentRead: true, ProjectionExpression: 'id' },
+        } }));
+        found = new Set((result.Responses?.[table] ?? []).map(item => String(item.id)));
+        unprocessed = new Set((result.UnprocessedKeys?.[table]?.Keys ?? []).map(key => String(key.id)));
+      } catch {
+        continue;
+      }
+      for (const sid of chunk) {
+        if (found.has(sid) || unprocessed.has(sid)) continue;
+        for (const c of connections.values()) {
+          if (c.sid !== sid) continue;
+          c.sid = undefined;
+          deliverLocal(c.id, { op: 'ended' });
+        }
+      }
+    }
+  }
+
+  const server: Server = createServer((req, res) => {
+    onRequest(req, res).catch(() => {
+      if (!res.headersSent) res.writeHead(503, { 'Content-Length': '0' });
+      res.end();
+    });
+  });
+  server.on('upgrade', (req, socket, head) => { void onUpgrade(req, socket, head); });
+  // Above the ALB idle timeout, so the ALB never reuses a connection the task already closed.
+  server.keepAliveTimeout = 310_000;
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 15_000;
+
+  const heartbeat = setInterval(() => {
+    for (const c of connections.values()) {
+      if (!c.alive) {
+        c.ws.terminate();
+        continue;
+      }
+      c.alive = false;
+      c.ws.ping();
+    }
+  }, heartbeatMs);
+  let sweeping = false;
+  const sweeper = setInterval(() => {
+    if (sweeping) return;
+    sweeping = true;
+    void sweep().finally(() => { sweeping = false; });
+  }, sweepMs);
+  heartbeat.unref();
+  sweeper.unref();
+
+  /** SIGTERM: refuse new sockets, close the open ones (clients reconnect) and run their disconnects. */
+  async function shutdown(graceMs = 10_000) {
+    closing = true;
+    clearInterval(heartbeat);
+    clearInterval(sweeper);
+    const deadline = Date.now() + graceMs;
+    for (const c of connections.values()) c.ws.close(1012, 'restart');
+    while (connections.size && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    for (const c of connections.values()) c.ws.terminate();
+    const timeout = new Promise(resolve => setTimeout(resolve, Math.max(0, deadline - Date.now())).unref());
+    await Promise.race([Promise.all([...disconnects]), timeout]);
+    const closed = new Promise<void>(resolve => server.close(() => resolve()));
+    server.closeAllConnections();
+    await closed;
+  }
+
+  return { server, connections, sweep, shutdown, deliver: deliverLocal };
+}

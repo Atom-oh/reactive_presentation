@@ -22,6 +22,7 @@
     "aws-cdk-lib": "^2.278.0",
     "aws-jwt-verify": "^5.2.1",
     "constructs": "^10.4.2",
+    "ws": "^8.23.4",
     "yaml": "^2.8.0"
   },
   "devDependencies": {
@@ -30,6 +31,7 @@
     "@astryxdesign/theme-butter": "0.7.28",
     "@types/aws-lambda": "^8.10.164",
     "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.2",
     "aws-cdk": "^2.1149.0",
     "aws-sdk-client-mock": "^4.1.0",
     "esbuild": "0.28.2",

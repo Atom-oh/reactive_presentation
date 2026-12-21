@@ -1,0 +1,310 @@
+import { ApiGatewayManagementApiClient, PostToConnectionCommand } from '@aws-sdk/client-apigatewaymanagementapi';
+import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
+import { BatchGetCommand, DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
+import { createHash, randomBytes } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
+import { mockClient } from 'aws-sdk-client-mock';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebSocket } from 'ws';
+import { createHandler } from '../api/src/handler.js';
+import { handler as page } from '../api/src/remote-page.js';
+import { resetEdgeCache } from '../api/src/remote-edge.js';
+import { deliver } from '../api/src/remote.js';
+import { createRelayServer, type RelayServerOptions } from '../api/src/relay-server.js';
+
+const db = mockClient(DynamoDBDocumentClient);
+const secrets = mockClient(SecretsManagerClient);
+const rows = new Map<string, Record<string, any>>();
+const SECRET = 'E'.repeat(64);
+const OLD = 'O'.repeat(64);
+const random = (size: number) => randomBytes(size).toString('base64url');
+const hash = (text: string) => createHash('sha256').update(text).digest('base64url');
+const api = createHandler({ verifier: { verify: async sub => ({ sub }) } });
+const session = (sub: string, sid?: string) => api({
+  rawPath: '/api/v1/remote/sessions' + (sid ? '/' + sid : ''),
+  headers: { 'x-remarp-token': sub },
+  requestContext: { http: { method: sid ? 'DELETE' : 'POST' } },
+});
+
+type Relay = ReturnType<typeof createRelayServer>;
+let relay: Relay | undefined;
+let base = '';
+
+async function start(options: RelayServerOptions = {}) {
+  relay = createRelayServer({ sweepMs: 60_000, ...options });
+  await new Promise<void>(resolve => relay!.server.listen(0, '127.0.0.1', resolve));
+  base = `127.0.0.1:${(relay.server.address() as AddressInfo).port}`;
+  return relay;
+}
+
+type Client = { ws: WebSocket; frames: Record<string, any>[]; next: (op: string) => Promise<Record<string, any>>; send: (f: object) => void; closed: Promise<number> };
+
+function client(headers: Record<string, string> = { 'x-remarp-edge': SECRET }, path = '/relay/ws'): Promise<Client> {
+  const ws = new WebSocket(`ws://${base}${path}`, { headers });
+  const frames: Record<string, any>[] = [];
+  const waiters: { op: string; resolve: (f: Record<string, any>) => void }[] = [];
+  let seen = 0;
+  ws.on('message', data => {
+    const frame = JSON.parse(String(data));
+    frames.push(frame);
+    const i = waiters.findIndex(w => w.op === (frame.op === 'error' ? 'error' : frame.op));
+    if (i >= 0) waiters.splice(i, 1)[0].resolve(frame);
+  });
+  const next = (op: string) => {
+    const hit = frames.slice(seen).find(f => f.op === op);
+    if (hit) {
+      seen = frames.indexOf(hit) + 1;
+      return Promise.resolve(hit);
+    }
+    return new Promise<Record<string, any>>(resolve => waiters.push({ op, resolve: f => { seen = frames.indexOf(f) + 1; resolve(f); } }));
+  };
+  const closed = new Promise<number>(resolve => ws.on('close', code => resolve(code)));
+  return new Promise((resolve, reject) => {
+    ws.on('open', () => resolve({ ws, frames, next, send: f => ws.send(JSON.stringify(f)), closed }));
+    ws.on('unexpected-response', (_req, res) => reject(new Error(String(res.statusCode))));
+    ws.on('error', reject);
+  });
+}
+
+async function pair() {
+  const { sid, hostToken } = JSON.parse((await session('owner')).body!);
+  const mac = await client();
+  mac.send({ op: 'host', sid, token: hostToken });
+  expect(await mac.next('ready')).toEqual({ op: 'ready', devices: [] });
+  const device = random(16), invite = random(32), token = random(32);
+  mac.send({ op: 'invite', device, hash: hash(invite) });
+  expect(await mac.next('invited')).toEqual({ op: 'invited', device });
+  const phone = await client({ 'x-remarp-edge': SECRET, origin: 'https://deck.example' });
+  phone.send({ op: 'phone', sid, device, token, invite });
+  expect((await phone.next('ready')).expiresAt).toBe(rows.get(sid)!.expiresAt);
+  expect(await mac.next('joined')).toEqual({ op: 'joined', device });
+  return { sid, hostToken, device, token, mac, phone };
+}
+
+beforeEach(() => {
+  vi.stubEnv('REMOTE_TABLE', 'relay');
+  vi.stubEnv('REMOTE_WS', 'wss://deck.example/relay/ws');
+  vi.stubEnv('REMOTE_PHONE', 'https://deck.example/relay/');
+  vi.stubEnv('REMOTE_CALLBACK', '');
+  vi.stubEnv('REMOTE_ORIGINS', 'https://deck.example');
+  vi.stubEnv('REMOTE_EDGE_SECRET', 'arn:aws:secretsmanager:ap-northeast-2:111111111111:secret:edge');
+  vi.stubEnv('REMOTE_EDGE_ENFORCE', 'true');
+  resetEdgeCache();
+  rows.clear();
+  db.reset();
+  secrets.reset();
+  secrets.on(GetSecretValueCommand, { VersionStage: 'AWSCURRENT' }).resolves({ SecretString: SECRET });
+  secrets.on(GetSecretValueCommand, { VersionStage: 'AWSPREVIOUS' }).resolves({ SecretString: OLD });
+  db.on(GetCommand).callsFake(({ Key }) => ({ Item: structuredClone(rows.get(Key.id)) }));
+  db.on(TransactWriteCommand).callsFake(({ TransactItems }) => {
+    for (const { Put, Update } of TransactItems) {
+      if (Put) rows.set(Put.Item.id, structuredClone(Put.Item));
+      if (Update) rows.set(Update.Key.id, { id: Update.Key.id, created: 1 });
+    }
+    return {};
+  });
+  db.on(PutCommand).callsFake(({ Item }) => {
+    rows.set(Item.id, structuredClone(Item));
+    return {};
+  });
+  db.on(DeleteCommand).callsFake(({ Key }) => {
+    const item = rows.get(Key.id);
+    rows.delete(Key.id);
+    return { Attributes: item };
+  });
+  db.on(BatchGetCommand).callsFake(({ RequestItems }) => ({
+    Responses: { relay: RequestItems.relay.Keys.filter((k: { id: string }) => rows.has(k.id)).map((k: { id: string }) => ({ id: k.id })) },
+  }));
+});
+
+afterEach(async () => {
+  await relay?.shutdown(500);
+  relay = undefined;
+  vi.unstubAllEnvs();
+});
+
+describe('HTTP', () => {
+  it('answers the ALB health check without the edge header and nothing outside the two relay paths', async () => {
+    await start();
+    const health = await fetch(`http://${base}/healthz`);
+    expect(health.status).toBe(200);
+    expect(await health.text()).toBe('ok');
+    for (const path of ['/', '/relay', '/relay/index.html', '/relay/ws', '/relay//', '/healthz/x']) {
+      expect((await fetch(`http://${base}${path}`, { headers: { 'x-remarp-edge': SECRET } })).status).toBe(404);
+    }
+    expect((await fetch(`http://${base}/relay/`, { method: 'POST', headers: { 'x-remarp-edge': SECRET } })).status).toBe(404);
+  });
+
+  it('serves the phone page only with the current or previous edge header, byte-identical to the Lambda page', async () => {
+    await start();
+    expect((await fetch(`http://${base}/relay/`)).status).toBe(403);
+    expect((await fetch(`http://${base}/relay/`, { headers: { 'x-remarp-edge': 'X'.repeat(64) } })).status).toBe(403);
+    const expected = await page();
+    for (const value of [SECRET, OLD]) {
+      const response = await fetch(`http://${base}/relay/?x=1`, { headers: { 'x-remarp-edge': value } });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(expected.body);
+      for (const [name, header] of Object.entries(expected.headers)) expect(response.headers.get(name)).toBe(header);
+    }
+    const head = await fetch(`http://${base}/relay/`, { method: 'HEAD', headers: { 'x-remarp-edge': SECRET } });
+    expect(head.status).toBe(200);
+  });
+
+  it('answers 503 when the secret cannot be read, and never admits without it', async () => {
+    await start();
+    secrets.on(GetSecretValueCommand).rejects(new Error('throttled'));
+    expect((await fetch(`http://${base}/relay/`, { headers: { 'x-remarp-edge': SECRET } })).status).toBe(503);
+  });
+});
+
+describe('WebSocket', () => {
+  it('refuses an upgrade without the header, with a wrong header, from a foreign page or on another path', async () => {
+    await start();
+    await expect(client({})).rejects.toThrow('403');
+    await expect(client({ 'x-remarp-edge': 'X'.repeat(64) })).rejects.toThrow('403');
+    await expect(client({ 'x-remarp-edge': SECRET, origin: 'https://evil.example' })).rejects.toThrow('403');
+    await expect(client({ 'x-remarp-edge': SECRET }, '/relay/ws/')).rejects.toThrow('404');
+    await expect(client({ 'x-remarp-edge': SECRET }, '/live')).rejects.toThrow('404');
+    // During a rotation CloudFront may still send the previous value.
+    (await client({ 'x-remarp-edge': OLD })).ws.close();
+  });
+
+  it('pairs, waits with zero commands, then relays encrypted commands with an ACK after delivery', async () => {
+    await start();
+    const { device, mac, phone } = await pair();
+    // Paired before Play: nothing but the handshake has crossed the relay.
+    expect(mac.frames.map(f => f.op)).toEqual(['ready', 'invited', 'joined']);
+    expect(phone.frames.map(f => f.op)).toEqual(['ready']);
+    const state = { op: 'data', device, seq: 1, box: random(80) };
+    mac.send(state);
+    expect(await phone.next('data')).toEqual(state);
+    const command = { op: 'data', device, seq: 1, box: random(60) };
+    phone.send(command);
+    expect(await mac.next('data')).toEqual(command);
+    expect(await phone.next('ack')).toEqual({ op: 'ack', seq: 1 });
+    phone.send({ op: 'ping' });
+    expect(await phone.next('pong')).toEqual({ op: 'pong' });
+    // Replay and oversized frames are refused as before.
+    phone.send(command);
+    expect(await phone.next('error')).toMatchObject({ code: 'invalid', request: 'data', seq: 1 });
+    mac.ws.close();
+    phone.ws.close();
+  });
+
+  it('runs $disconnect on close so the phone sees offline, and the Mac resumes on a new socket', async () => {
+    await start();
+    const { sid, hostToken, device, mac, phone } = await pair();
+    mac.ws.close();
+    expect(await phone.next('offline')).toEqual({ op: 'offline' });
+    await vi.waitFor(() => expect(rows.get(sid)!.host).toBeUndefined());
+    const again = await client();
+    again.send({ op: 'host', sid, token: hostToken });
+    expect(await again.next('ready')).toEqual({ op: 'ready', devices: [device] });
+    expect(await phone.next('online')).toEqual({ op: 'online' });
+    const command = { op: 'data', device, seq: 1, box: random(60) };
+    phone.send(command);
+    expect(await again.next('data')).toEqual(command);
+    expect(await phone.next('ack')).toEqual({ op: 'ack', seq: 1 });
+    again.ws.close();
+    phone.ws.close();
+  });
+
+  it('resumes the room on a new task: the state lives in the table, not in the process', async () => {
+    const first = await start();
+    const { sid, hostToken, device, token, phone, mac } = await pair();
+    const closes = [mac.closed, phone.closed];
+    await first.shutdown(2000);
+    expect(await Promise.all(closes)).toEqual([1012, 1012]);
+    expect(rows.get(sid)!.host).toBeUndefined();
+    relay = undefined;
+    await start();
+    const mac2 = await client();
+    mac2.send({ op: 'host', sid, token: hostToken });
+    expect(await mac2.next('ready')).toEqual({ op: 'ready', devices: [device] });
+    const phone2 = await client({ 'x-remarp-edge': SECRET, origin: 'https://deck.example' });
+    phone2.send({ op: 'phone', sid, device, token });
+    expect((await phone2.next('ready')).op).toBe('ready');
+    expect(await mac2.next('joined')).toEqual({ op: 'joined', device });
+    const command = { op: 'data', device, seq: 2, box: random(60) };
+    phone2.send(command);
+    expect(await mac2.next('data')).toEqual(command);
+    expect(await phone2.next('ack')).toEqual({ op: 'ack', seq: 2 });
+    mac2.ws.close();
+    phone2.ws.close();
+  });
+
+  it('sends ended once after the API deletes the room, without calling API Gateway', async () => {
+    const gateway = mockClient(ApiGatewayManagementApiClient);
+    try {
+      gateway.on(PostToConnectionCommand).resolves({});
+      await start();
+      const { sid, mac, phone } = await pair();
+      expect((await session('owner', sid)).statusCode).toBe(204);
+      expect(gateway.commandCalls(PostToConnectionCommand)).toHaveLength(0);
+      await relay!.sweep();
+      expect(await mac.next('ended')).toEqual({ op: 'ended' });
+      expect(await phone.next('ended')).toEqual({ op: 'ended' });
+      await relay!.sweep();
+      expect(mac.frames.filter(f => f.op === 'ended')).toHaveLength(1);
+      // The host's own `end` already broadcast ended: the sweep does not repeat it.
+      mac.ws.close();
+      phone.ws.close();
+    } finally {
+      gateway.restore();
+    }
+  });
+
+  it('does not repeat ended after the host ends the room itself', async () => {
+    await start();
+    const { mac, phone } = await pair();
+    mac.send({ op: 'end' });
+    expect(await mac.next('ended')).toEqual({ op: 'ended' });
+    expect(await phone.next('ended')).toEqual({ op: 'ended' });
+    await relay!.sweep();
+    expect(phone.frames.filter(f => f.op === 'ended')).toHaveLength(1);
+    mac.ws.close();
+    phone.ws.close();
+  });
+
+  it('applies the limits API Gateway and Lambda used to: text only, size, rate, login deadline, socket count', async () => {
+    await start({ authDeadlineMs: 300, frameRate: 1, frameBurst: 3, maxConnections: 2 });
+    const a = await client();
+    a.ws.send(Buffer.from('{"op":"ping"}'), { binary: true });
+    expect(await a.next('error')).toEqual({ op: 'error', code: 'invalid' });
+    a.send({ op: 'host', pad: 'x'.repeat(30001) });
+    await vi.waitFor(() => expect(a.frames.filter(f => f.code === 'invalid')).toHaveLength(2));
+    // The burst of three is spent: the unauthenticated ping is denied, the next one is over the rate.
+    a.send({ op: 'ping' });
+    a.send({ op: 'ping' });
+    await vi.waitFor(() => expect(a.frames).toContainEqual({ op: 'error', code: 'limit', reason: 'rate', request: 'ping' }));
+    await vi.waitFor(() => expect(a.frames).toContainEqual({ op: 'error', code: 'denied', reason: 'auth', request: 'ping' }));
+    const b = await client();
+    await expect(client()).rejects.toThrow('503');
+    expect(await a.closed).toBe(1008);
+    expect(await b.closed).toBe(1008);
+    expect(db.calls().filter(c => !(c.args[0] instanceof GetCommand))).toHaveLength(0);
+  });
+
+  it('closes a socket over the API Gateway frame limit', async () => {
+    await start();
+    const a = await client();
+    a.ws.send('x'.repeat(33 * 1024));
+    expect(await a.closed).toBe(1009);
+  });
+});
+
+it('reports container sockets as gone from the Lambda side, without a PostToConnection', async () => {
+  const gateway = mockClient(ApiGatewayManagementApiClient);
+  try {
+    gateway.on(PostToConnectionCommand).resolves({});
+    vi.stubEnv('REMOTE_CALLBACK', 'https://socket.example/live');
+    expect(await deliver('ct-' + random(16), { op: 'ended' })).toBe(false);
+    expect(gateway.commandCalls(PostToConnectionCommand)).toHaveLength(0);
+    expect(await deliver('AbCdEfGhIjKlMnO=', { op: 'ended' })).toBe(true);
+    vi.stubEnv('REMOTE_CALLBACK', '');
+    expect(await deliver('AbCdEfGhIjKlMnO=', { op: 'ended' })).toBe(false);
+    expect(gateway.commandCalls(PostToConnectionCommand)).toHaveLength(1);
+  } finally {
+    gateway.restore();
+  }
+});

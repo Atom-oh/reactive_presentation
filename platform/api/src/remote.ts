@@ -39,9 +39,17 @@ const table = () => process.env.REMOTE_TABLE!;
 const key = (id: string) => ({ TableName: table(), Key: { id } });
 const read = async (id: string) => (await dynamo().send(new GetCommand({ ...key(id), ConsistentRead: true }))).Item;
 
+/**
+ * Sockets held by the relay container carry this prefix. API Gateway IDs never contain '-'
+ * at this position, so the two backends can tell their own sockets apart during a switch.
+ */
+export const CONTAINER_CONNECTION_PREFIX = 'ct-';
+
 let gateway: ApiGatewayManagementApiClient;
 export async function deliver(to: string | undefined, message: Frame): Promise<boolean | 'service'> {
-  if (!to) return false;
+  // A container socket (or no gateway at all) is unreachable from here: report it gone, like
+  // a closed connection, so the sender sees `offline` rather than a service failure.
+  if (!to || !process.env.REMOTE_CALLBACK || to.startsWith(CONTAINER_CONNECTION_PREFIX)) return false;
   // The API's own callback endpoint, never the public CloudFront socket URL.
   gateway ??= new ApiGatewayManagementApiClient({ endpoint: process.env.REMOTE_CALLBACK! });
   try {

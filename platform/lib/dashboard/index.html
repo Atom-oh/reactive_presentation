@@ -9,18 +9,35 @@
   <script type="module" src="dashboard.js"></script>
 </head>
 <body>
-  <header><nav aria-label="계정">
-    <a id="home" target="_top">Reactive <strong>Presentations</strong></a>
-    <span id="name"></span><button id="logout" hidden>로그아웃</button>
-  </nav></header>
+  <header hidden>
+    <nav aria-label="계정">
+      <a id="home" target="_top">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 3h20M4 3v13h16V3M12 16v5m-4 0h8M8 12l3-4 3 2 2-3"/></svg>
+        Reactive Presentations
+      </a>
+      <a id="name" target="_top"></a><button id="logout" hidden>로그아웃</button>
+    </nav>
+    <nav id="sections" aria-label="발표자료">
+      <a target="_top" id="public">공개 발표자료</a>
+      <a target="_top" id="customersLink">고객 전용 자료</a>
+      <a target="_top" id="mine">내 발표자료</a>
+    </nav>
+  </header>
   <main>
     <div id="status" role="status" tabindex="-1">로그인 확인 중…</div>
     <button id="login" class="primary" hidden>다시 로그인</button>
     <button id="allowStorage" class="primary" hidden>저장소 접근 허용</button>
     <a id="backToHub" hidden target="_top">공개 발표자료로 돌아가기</a>
     <button id="retryLoad" hidden>목록 다시 불러오기</button>
+    <section id="customerLibrary" hidden>
+      <h1>고객 전용 자료 <output id="customerCount" aria-label="검색 결과 수"></output></h1>
+      <input type="search" id="customerSearch" aria-label="발표자료 검색" placeholder="제목, 설명, 주제로 검색">
+      <div id="customerFilters" class="tabs" role="group" aria-label="고객 경로"></div>
+      <div id="customerCards"></div>
+      <p id="customerEmpty" role="status" hidden>조건에 맞는 발표자료가 없습니다.</p>
+    </section>
     <div id="app" hidden>
-      <div class="tabs" role="group" aria-label="작업 영역">
+      <div id="tools" class="tabs" role="group" aria-label="작업 영역">
         <button id="library">내 발표자료</button>
         <button id="accounts" hidden>고객 관리</button>
       </div>

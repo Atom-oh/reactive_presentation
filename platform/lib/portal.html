@@ -23,7 +23,9 @@
       if (requested) params.set('returnTo', requested);
     }
     if (location.hash === '#customers') params.set('manage', '1');
+    if (location.hash === '#logout') params.set('logout', '1');
     history.replaceState(null, '', location.pathname);
+    if (page === 'customers') document.title = '고객 전용 자료 / Reactive Presentations';
     window.addEventListener('hashchange', () => location.reload());
     if (page === 'mine') document.title = '내 발표자료 / Reactive Presentations';
 

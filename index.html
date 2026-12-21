@@ -115,6 +115,19 @@
       align-items: center;
       gap: .5rem;
     }
+    .hub-hero { flex-wrap: wrap; }
+    .account { display: flex; align-items: center; gap: .75rem; color: var(--color-text-secondary); }
+    .account .hub-login {
+      background: var(--color-background-surface);
+      border: thin solid var(--color-border-emphasized);
+      color: var(--color-text-primary);
+    }
+    #sections { max-width: 79rem; margin: auto; padding: .75rem 1.5rem; border-bottom: thin solid var(--color-border); }
+    @media (max-width: 40rem) {
+      .account { width: 100%; justify-content: space-between; }
+      #sections { padding-inline: 1rem; gap: .25rem; }
+      #sections a { font-size: .875rem; padding-inline: .45rem; }
+    }
     .hub-hero { justify-content: space-between; border-bottom: thin solid var(--color-border); }
     .astryx-heading { font-size: var(--font-size-xl); letter-spacing: -.035em; line-height: 1.15; }
     h1 svg { background: var(--color-background-blue); color: var(--color-text-blue); padding: .45rem; width: 2.5rem; height: 2.5rem; border-radius: var(--radius-element); }
@@ -224,10 +237,26 @@
       Reactive Presentations
     </h1>
     <a class="hub-login" id="login" href="/hub/signin/" rel="noreferrer">로그인</a>
+    <div class="account" id="account" hidden>
+      <a href="/hub/mine/">발표자로 로그인됨</a>
+      <a class="hub-login" href="/hub/mine/#logout">로그아웃</a>
+    </div>
   </header>
+  <nav id="sections" class="hub-topics" aria-label="발표자료" hidden>
+    <a href="/" aria-current="page">공개 발표자료</a>
+    <a href="/hub/customers/">고객 전용 자료</a>
+    <a href="/hub/mine/">내 발표자료</a>
+  </nav>
 
   <script type="module">
+    if (location.hash === '#customers') location.replace('/hub/mine/#customers');
     const login = document.getElementById('login');
+    // Also retire pre-migration workers for visitors who only open the public hub.
+    if (location.hostname === 'presentation.atomai.click' && navigator.serviceWorker) {
+      navigator.serviceWorker.getRegistrations()
+        .then(registrations => Promise.all(registrations.map(registration => registration.unregister())))
+        .catch(() => { /* The isolated account page checks independently before sign-in. */ });
+    }
     // A display hint only. The isolated account page always verifies the actual session.
     function updateLogin() {
       let signedIn = false;
@@ -235,8 +264,10 @@
         signedIn = Number(localStorage.getItem('remarp.webUntil')) > Date.now();
       } catch { /* Browsers may disable site storage. */ }
       const returnTo = location.pathname + location.search + location.hash;
-      login.href = signedIn ? '/hub/mine/' : '/hub/signin/#' + new URLSearchParams({ returnTo });
-      login.textContent = signedIn ? '내 발표자료' : '로그인';
+      login.href = '/hub/signin/#' + new URLSearchParams({ returnTo });
+      login.hidden = signedIn;
+      document.getElementById('account').hidden = !signedIn;
+      document.getElementById('sections').hidden = !signedIn;
     }
     updateLogin();
     for (const event of ['pageshow', 'storage', 'hashchange']) window.addEventListener(event, updateLogin);
@@ -545,7 +576,7 @@
   <script>
   // Reuse curated links and exports only for decks in the live public catalog.
   const grid = document.querySelector('.hub-grid');
-  const topics = document.querySelector('.hub-topics');
+  const topics = document.querySelector('.filters .hub-topics');
   const topicStatus = document.getElementById('topicStatus');
   const selected = new URLSearchParams(location.search).get('folder');
   const known = new Map(Array.from(grid.querySelectorAll('.hub-card > a'), a => [a.pathname.split('/')[1], a.parentElement]));

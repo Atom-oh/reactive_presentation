@@ -677,7 +677,7 @@ describe('isolated web publisher', () => {
     ]));
     const isolated = cfg.CacheBehaviors.filter((b: any) => b.ResponseHeadersPolicyId?.Ref === id);
     expect(isolated.map((b: any) => b.PathPattern).sort()).toEqual([
-      '/hub/auth/', '/hub/mine/', '/hub/signin/',
+      '/hub/auth/', '/hub/customers/', '/hub/mine/', '/hub/signin/',
     ]);
     for (const behavior of isolated) {
       expect(behavior.FunctionAssociations).toEqual([

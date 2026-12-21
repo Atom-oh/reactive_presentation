@@ -91,13 +91,36 @@ function withLock(name, action) {
 function invalidate(previous) {
   return withLock(key, () => {
     const saved = readSession();
-    if (saved && saved.login === previous.login && saved.id === previous.id) sharedStorage.removeItem(key);
+    if (saved && saved.login === previous.login && saved.id === previous.id) {
+      sharedStorage.removeItem(key);
+      changes?.postMessage('changed');
+      notifyHub('session', null);
+    }
     throw expired();
   });
 }
 
 const encoder = new TextEncoder();
 let callback;
+let retryDestination;
+let changes;
+
+export function onAccountChange(check) {
+  window.addEventListener('storage', check);
+  try {
+    changes = new BroadcastChannel(key);
+    changes.addEventListener('message', check);
+  } catch { /* Storage and visibility events remain available in restricted contexts. */ }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) check();
+  });
+}
+
+export function retryLogin() {
+  if (!config) return location.reload();
+  const params = new URLSearchParams({ returnTo: retryDestination || '/' });
+  notifyHub('route', '/hub/signin/#' + params);
+}
 
 export function notifyHub(type, url) {
   window.parent.postMessage({ type, url }, config.baseUrl);
@@ -130,6 +153,7 @@ export async function logout() {
     const saved = readSession();
     if (!saved || saved.login !== session?.login) return;
     sharedStorage.removeItem(key);
+    changes?.postMessage('changed');
     return saved.refresh;
   });
   tabStorage.removeItem('flow');
@@ -192,6 +216,7 @@ async function exchange(params, nonce, previous) {
     };
     sharedStorage.setItem(key, JSON.stringify(next));
     session = next;
+    if (!previous) changes?.postMessage('changed');
   });
 }
 
@@ -215,6 +240,7 @@ export async function initialize(portal) {
   if (window.parent !== window.top || !window.crossOriginIsolated) {
     throw new Error('공개 발표자료에서 다시 열어 주세요.');
   }
+  retryDestination = returnPath(portal.returnTo, config.baseUrl);
   callback = config.baseUrl + '/hub/auth/';
   const isCallback = portal.page === 'auth';
   if (!await prepareStorage()) return;
@@ -229,6 +255,7 @@ export async function initialize(portal) {
       notifyHub('ready');
     });
     const flow = JSON.parse(tabStorage.getItem('flow'));
+    retryDestination = returnPath(flow?.destination, config.baseUrl);
     tabStorage.removeItem('flow');
     if (!flow?.nonce || !flow.verifier || !flow.state || !Number.isFinite(flow.created) ||
         Date.now() - flow.created > 600000 || query.has('error') ||
@@ -240,11 +267,12 @@ export async function initialize(portal) {
       grant_type: 'authorization_code', code: query.get('code'), redirect_uri: callback, code_verifier: flow.verifier,
     }, flow.nonce);
     notifyHub('session', session.deadline);
-    return notifyHub('route', returnPath(flow.destination, config.baseUrl));
+    return notifyHub('route', retryDestination);
   }
   session = readSession();
   notifyHub('session', session?.deadline ?? null);
-  const destination = portal.page === 'signin' ? returnPath(portal.returnTo, config.baseUrl) :
+  if (!session && portal.logout) return notifyHub('reload', '/');
+  const destination = portal.page === 'signin' ? retryDestination :
     portal.page === 'customers' ? '/hub/customers/' : '/hub/mine/' + (portal.manage ? '#customers' : '');
   if (!session) return login(destination);
   if (portal.page === 'signin') return notifyHub('route', destination);

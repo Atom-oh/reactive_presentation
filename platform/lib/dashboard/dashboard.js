@@ -1,7 +1,10 @@
 import { deckSlug } from './deck-name.js';
 import { isSilentMp4, motionLimit } from './motion.js';
 import { showLibrary } from './customer-library.js';
-import { sharedStorage, tabStorage, initialize, notifyHub, logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion } from './session.js';
+import {
+  sharedStorage, tabStorage, initialize, notifyHub, onAccountChange, retryLogin,
+  logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion,
+} from './session.js';
 import { importSlides } from './import.js';
 
 const $ = id => document.getElementById(id);
@@ -648,13 +651,14 @@ async function logoChange(logo) {
 }
 
 on('login', () => {
-  if (page === 'auth' || page === 'signin') notifyHub('route', '/hub/signin/');
+  if (page === 'auth' || page === 'signin') retryLogin();
   else notifyHub('retry');
 });
 on('logout', async () => {
   if (!await leaveEditor()) return;
   dirty = false;
   $('app').hidden = true;
+  me = null;
   await logout();
 });
 on('library', async () => {
@@ -814,12 +818,13 @@ on('logo', async () => {
   await logoChange(await readData(file));
 }, 'change');
 on('removeLogo', () => logoChange(null));
-window.addEventListener('storage', () => {
+onAccountChange(() => {
   if (!me || hasSession()) return;
   if (dirty) tabStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
   dirty = false;
-  if (!sharedStorage.getItem('remarp.session.v1')) notifyHub('session', null);
-  notifyHub(sharedStorage.getItem('remarp.session.v1') ? 'retry' : 'reload');
+  const switched = sharedStorage.getItem('remarp.session.v1');
+  if (!switched) notifyHub('session', null);
+  notifyHub(switched ? 'retry' : 'reload');
 });
 window.onbeforeunload = event => { if (dirty) event.preventDefault(); };
 window.onpageshow = event => { if (event.persisted) location.reload(); };
@@ -833,7 +838,9 @@ run(async () => {
     location.replace(baseUrl + '/hub/mine/' + (location.hash === '#customers' ? '#customers' : ''));
     return;
   }
-  const start = await initialize({ page, manage: params.has('manage'), returnTo: params.get('returnTo') });
+  const start = await initialize({
+    page, manage: params.has('manage'), logout: params.has('logout'), returnTo: params.get('returnTo'),
+  });
   if (!start) return;
   baseUrl = start.baseUrl;
   openCustomers = start.openCustomers;
@@ -847,7 +854,10 @@ run(async () => {
   $(page === 'customers' ? 'customersLink' : 'mine').setAttribute('aria-current', 'page');
   document.querySelector('header').hidden = false;
   if (page === 'customers') return showLibrary(baseUrl);
-  if (params.has('logout') && await ask('로그아웃할까요?')) return logout();
+  if (params.has('logout') && await ask('로그아웃할까요?')) {
+    me = null;
+    return logout();
+  }
   try {
     for (const [slug, rev] of JSON.parse(tabStorage.getItem('cleanup:' + me.sub) || '[]')) {
       if (typeof slug === 'string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug) &&

@@ -251,6 +251,12 @@
   <script type="module">
     if (location.hash === '#customers') location.replace('/hub/mine/#customers');
     const login = document.getElementById('login');
+    // Also retire pre-migration workers for visitors who only open the public hub.
+    if (navigator.serviceWorker) {
+      navigator.serviceWorker.getRegistrations()
+        .then(registrations => Promise.all(registrations.map(registration => registration.unregister())))
+        .catch(() => { /* The isolated account page checks independently before sign-in. */ });
+    }
     // A display hint only. The isolated account page always verifies the actual session.
     function updateLogin() {
       let signedIn = false;

@@ -106,7 +106,7 @@ existing customer password cookie when opening a deck.
 The public hub stores only a display deadline for the account link. The existing isolated
 Web distribution retains the session and calls the API. The four static portal routes
 require COOP and COEP and deny framing. The edge blocks service worker registration on
-published paths and the portal unregisters old workers. Browsers blocking embedded storage
+published paths. The public hub and portal unregister old workers on entry. Previously registered workers can remain active until users visit one of these pages. Browsers blocking embedded storage
 may require a storage grant or an exception in site settings. Users may need to sign in
 once when moving from the previous top-level origin. Invalidate `/`, `/index.html`,
 `/login/*`, `/config.json` and `/hub/*` after rollout.

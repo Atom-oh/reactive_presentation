@@ -87,9 +87,10 @@ window.sharePDF = async function sharePDF(entry) {
       try {
         bitmap.src = canvases[index].toDataURL();
       } catch {
-        // Cross-origin images can disallow pixel reads. Keep a display-only
-        // copy instead, without serializing its pixels into the document.
-        canvas.getContext('2d').drawImage(canvases[index], 0, 0);
+        // The browser forbids reading a canvas containing cross-origin pixels.
+        const label = print.createElement('span');
+        label.textContent = canvas.getAttribute('aria-label') || '외부 이미지가 포함된 그림은 원본에서 확인해 주세요.';
+        canvas.replaceWith(label);
         return;
       }
       canvas.replaceWith(bitmap);

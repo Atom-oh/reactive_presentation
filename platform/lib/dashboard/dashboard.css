@@ -175,6 +175,20 @@ button:disabled, .button:has(:disabled) {
 .grid .withdrawn small { color: var(--color-text-error); }
 form { display: grid; grid-template-columns: 1.6fr 1fr; gap: 1rem; margin: 1.25rem 0; }
 label { display: grid; gap: .5rem; min-width: 0; }
+label.choice { display: flex; align-items: center; gap: .5rem; }
+.hint { color: var(--color-text-secondary); }
+#revealed { display: grid; gap: .75rem; margin-top: 1rem; }
+#revealed h2 { margin: 0; }
+#revealedPassword {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--font-size-xl);
+  letter-spacing: .05em;
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+#revealed.unavailable #revealedPassword { display: none; }
+#revealedNote { margin: 0; color: var(--color-text-secondary); }
+#revealed.unavailable #revealedNote { color: var(--color-text-warning); }
 input, textarea, select { border-color: var(--color-border-control); }
 input:read-only:not([type]) { background: var(--color-background-muted); }
 ::placeholder { color: var(--color-text-secondary); opacity: 1; }

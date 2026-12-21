@@ -45,7 +45,50 @@ function show(view) {
   $('library').setAttribute('aria-current', view !== 'customers');
   $('accounts').setAttribute('aria-current', view === 'customers');
   $('password').value = '';
+  hideRevealed();
   window.scrollTo(0, 0);
+}
+
+// Same rule as the API: publishers (every signed-in account unless publisherGroup is set) and admins.
+const canReadCustomers = () => !!(workspace?.canPublish || me?.isAdmin);
+let revealTimer;
+
+function hideRevealed() {
+  clearTimeout(revealTimer);
+  $('revealed').hidden = true;
+  $('revealedPassword').textContent = '';
+}
+
+function showRevealed(name, password, note) {
+  hideRevealed();
+  $('revealedFor').textContent = '/' + name + '/ 비밀번호';
+  $('revealed').classList.toggle('unavailable', !password);
+  $('revealedPassword').textContent = password;
+  $('revealedNote').textContent = note;
+  $('copyPassword').hidden = !password;
+  $('revealed').hidden = false;
+  if (password) revealTimer = setTimeout(hideRevealed, 60000);
+  $('revealed').scrollIntoView({ block: 'nearest' });
+}
+
+const passwordLabel = customer => ({ stored: '비밀번호 보기', reset_required: '확인 불가, 재설정 필요' })[customer.password] ??
+  '비밀번호 상태 확인 불가';
+
+async function revealPassword(name) {
+  const view = await api('customers/' + encodeURIComponent(name) + '/password');
+  if (view.status === 'available') {
+    showRevealed(name, view.password, '마지막 변경 ' + new Date(view.updatedAt).toLocaleString('ko-KR') + ' / 60초 뒤 자동으로 숨깁니다.');
+  } else {
+    showRevealed(name, '', '확인 불가, 재설정 필요. ' +
+      (me.isAdmin ? '아래에서 비밀번호를 재설정하면 다시 확인할 수 있습니다.' : '관리자에게 비밀번호 재설정을 요청하세요.'));
+  }
+}
+
+function syncPasswordMode() {
+  const manual = !$('generatePassword').checked;
+  $('passwordField').hidden = !manual;
+  $('password').required = manual;
+  if (!manual) $('password').value = '';
 }
 
 function card(parent, label, title, detail, action, status = '') {
@@ -132,21 +175,23 @@ async function refreshList() {
   }
   renderDecks();
   if (!$('drafts').childElementCount) $('drafts').textContent = '저장한 초안이 없습니다.';
-  $('accounts').hidden = !me.isAdmin;
+  $('accounts').hidden = !canReadCustomers();
   $('publish').hidden = !workspace.canPublish;
-  if (me.isAdmin) {
-    for (const customer of customers) {
-      $('logoClient').add(new Option(customer.name, customer.name));
-      card('clients', '자료 ' + customer.decks + '개', '/' + customer.name + '/', '비밀번호 / 로고 관리', () => {
+  $('customerAdmin').hidden = !me.isAdmin;
+  for (const customer of customers) {
+    if (me.isAdmin) $('logoClient').add(new Option(customer.name, customer.name));
+    const state = { stored: 'published', reset_required: 'pending' }[customer.password] ?? '';
+    card('clients', passwordLabel(customer), '/' + customer.name + '/', '자료 ' + customer.decks + '개', async () => {
+      if (me.isAdmin) {
         clearMotion();
         $('customer').value = $('logoClient').value = customer.name;
         $('password').value = '';
-        $('password').focus();
-      });
-    }
-    if (!customers.length) $('clients').textContent = '첫 고객 경로와 비밀번호를 등록하세요.';
-    $('motion').disabled = $('logo').disabled = $('removeLogo').disabled = !customers.length;
+      }
+      await revealPassword(customer.name);
+    }, state);
   }
+  if (!customers.length) $('clients').textContent = me.isAdmin ? '첫 고객 경로를 등록하세요.' : '등록된 고객이 없습니다.';
+  $('motion').disabled = $('logo').disabled = $('removeLogo').disabled = !customers.length;
 }
 
 function leaveEditor() {
@@ -607,6 +652,7 @@ on('cancel', endPublish);
 on('reload', reloadBrowser);
 on('settings', () => {
   $('passwordForm').reset();
+  syncPasswordMode();
   $('returnToBrowser').hidden = false;
   show('customers');
   requestAnimationFrame(() => $('customer').focus());
@@ -677,19 +723,29 @@ on('passwordForm', async () => {
     await refreshList();
     throw new Error('고객 목록이 변경되었습니다. 경로를 다시 확인하세요.');
   }
-  const action = known ? '비밀번호를 변경' : '고객 경로를 생성';
-  if (!confirm('/' + name + '/ ' + action + '할까요?')) return;
-  const password = $('password').value;
+  const action = known ? '비밀번호를 재설정' : '고객 경로를 생성';
+  const warning = known ? ' 지금 비밀번호로는 더 이상 열람할 수 없습니다.' : '';
+  if (!confirm('/' + name + '/ ' + action + '할까요?' + warning)) return;
+  // create keeps a stale list from silently replacing a customer someone else just added.
+  const body = $('generatePassword').checked ? { generate: true } : { password: $('password').value };
+  if (!known) body.create = true;
   $('password').value = '';
-  await api('admin/customers/' + name, 'PUT', { password });
+  const result = await api('admin/customers/' + name, 'PUT', body);
+  if (result.password) showRevealed(name, result.password, '새 비밀번호입니다. 고객에게 전달하세요. 고객 목록에서 다시 확인할 수 있습니다.');
   try {
     await refreshList();
   } catch {
     throw new Error('고객 저장 완료. 목록을 새로고침하세요.');
   }
   $('logoClient').value = name;
-  message('고객 경로와 비밀번호를 저장했습니다.');
+  message(known ? '비밀번호를 재설정했습니다.' : '고객 경로를 만들었습니다.');
 }, 'submit');
+$('generatePassword').onchange = syncPasswordMode;
+on('copyPassword', async () => {
+  await navigator.clipboard.writeText($('revealedPassword').textContent);
+  message('비밀번호를 복사했습니다.');
+});
+on('hidePassword', hideRevealed);
 function clearMotion() {
   $('motionPreview').hidden = true;
   const video = $('previewVideo');
@@ -824,8 +880,8 @@ async function loadDashboard() {
   $('retryLoad').hidden = true;
   await refreshList();
   $('app').hidden = false;
-  show(openCustomers && me.isAdmin ? 'customers' : 'list');
-  if (openCustomers && !me.isAdmin) message('고객 관리는 관리자만 사용할 수 있습니다.', true);
+  show(openCustomers && canReadCustomers() ? 'customers' : 'list');
+  if (openCustomers && !canReadCustomers()) message('고객 목록을 볼 권한이 없습니다.', true);
   const recovery = JSON.parse(sessionStorage.getItem('recovery'));
   sessionStorage.removeItem('recovery');
   if (recovery?.sub === me.sub) {

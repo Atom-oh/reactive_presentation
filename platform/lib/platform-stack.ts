@@ -3,7 +3,7 @@ import { addRemote, type RelayStage } from './remote.js';
 import { DEFAULT_PASSWORD_VIEW_DENY, parseDenyList } from '../api/src/password-view.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Annotations, CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
+import { Annotations, CfnOutput, Duration, RemovalPolicy, Stack, type StackProps, Token } from 'aws-cdk-lib';
 import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
@@ -431,9 +431,10 @@ export class PlatformStack extends Stack {
   }
 
   /**
-   * The committed origin name; its certificate and zone come with the production context.
-   * Only the production alias uses it: another stack in the account would collide with the
-   * production domain name and record, so it stays on execute-api and at most `urls`.
+   * The relay origin domain, committed in cdk.json with its certificate ID and hosted zone ID, so
+   * the existing production commands need no extra flags. Only the production alias uses it:
+   * another stack in the account would collide with the production domain name and record, so it
+   * stays on execute-api and at most `urls`.
    */
   private relayOriginDomain(productionCertificateArn: string | undefined, stage: RelayStage) {
     const name = this.optionalContext('remoteRelayOriginDomain');
@@ -444,11 +445,19 @@ export class PlatformStack extends Stack {
       }
       return undefined;
     }
-    return {
-      name,
-      certificateArn: this.requiredContext('remoteRelayOriginCertificateArn', `an existing ACM certificate in ${this.region} covering ${name}`),
-      zoneId: this.requiredContext('remoteRelayOriginZoneId', `the public hosted zone that holds ${name}`),
+    const committed = (key: string, what: string) => {
+      const v = this.optionalContext(key);
+      if (!v) throw new Error(`remoteRelayOriginDomain ${name} needs "${key}" (${what}) next to it in cdk.json`);
+      return v;
     };
+    const certificateId = committed('remoteRelayOriginCertificateId', `the ID of the existing ACM certificate in ${this.region} covering ${name}`);
+    // A script that already passes the first draft's ARN keeps working only if it names the same certificate.
+    const legacyArn = this.optionalContext('remoteRelayOriginCertificateArn');
+    const m = legacyArn === undefined ? undefined : /^arn:aws[\w-]*:acm:([a-z0-9-]+):(\d{12}):certificate\/(.+)$/.exec(legacyArn);
+    if (legacyArn !== undefined && !(m && m[1] === this.region && m[3] === certificateId && (Token.isUnresolved(this.account) || m[2] === this.account))) {
+      throw new Error(`CDK context "remoteRelayOriginCertificateArn" conflicts with remoteRelayOriginCertificateId in cdk.json; drop the flag`);
+    }
+    return { name, certificateId, zoneId: committed('remoteRelayOriginZoneId', `the public hosted zone that holds ${name}`) };
   }
 
   private optionalContext(key: string): string | undefined {

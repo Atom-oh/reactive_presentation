@@ -273,7 +273,7 @@ describe('PlatformStack', () => {
 
     it('takes the rollout step only from a known remoteRelayStage, committed in cdk.json', () => {
       const committed = JSON.parse(readFileSync(new URL('../cdk.json', import.meta.url), 'utf8')).context;
-      expect(committed.remoteRelayStage).toBe('enforce');
+      expect(committed.remoteRelayStage).toBe('closed');
       expect(committed.remoteRelayOriginDomain).toBe(DOMAIN.remoteRelayOriginDomain);
       const { remoteRelayStage: _, ...missing } = PROD;
       expect(() => synth(missing)).toThrow(/remoteRelayStage/);

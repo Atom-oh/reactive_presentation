@@ -72,11 +72,10 @@ Review `tools/remarp-mac/scripts/install-personal.sh` in Atom-oh/oh-my-cloud-ski
 
 ```bash
 -c productionCertificateArn="${CERT_ARN:?}" -c remoteRelay=true \
--c macInstallerCommit="${REVIEWED_COMMIT:?}" -c macInstallerSha256="${REVIEWED_SHA256:?}" \
--c remoteRelayOriginCertificateArn="${RELAY_CERT_ARN:?}" -c remoteRelayOriginZoneId="${ZONE_ID:?}"
+-c macInstallerCommit="${REVIEWED_COMMIT:?}" -c macInstallerSha256="${REVIEWED_SHA256:?}"
 ```
 
-The last two belong to the relay origin domain committed as `remoteRelayOriginDomain` (phase 2a-1 below). Without that key they are ignored.
+The relay origin domain (phase 2a-1 below) needs no extra arguments. Its name, certificate ID and hosted zone ID are committed in `platform/cdk.json`.
 
 The relay rollout step is not a command-line flag. It lives in `platform/cdk.json` as `remoteRelayStage` (`paths`, `urls`, `enforce` or `closed`), so every synth, diff and deploy from a checkout uses the committed step. Change it only in a reviewed commit. Synthesis fails on a missing or unknown step, on the retired `remoteRelayEdgeUrls`/`remoteRelayEnforceEdge` flags, and on the production alias without an explicit `remoteRelay=true` (or `false` to remove the relay on purpose). A command-line `-c remoteRelayStage=…` overrides the file and is meant only for a rollback deploy, which the next commit must then record.
 
@@ -464,13 +463,16 @@ URLs it was created with for up to four hours, including reconnects.
    new behaviors, because the Lambda environment cannot depend on the
    distribution without a cycle.
 3. **2a-1: move the origin to the custom domain** (still soft). A reviewed commit
-   adds `remoteRelayOriginDomain` (`remarp-relay-origin.atomai.click`) to `cdk.json`.
-   Every production synth, diff and deploy then also needs
-   `-c remoteRelayOriginCertificateArn="${RELAY_CERT_ARN:?}"` (the existing ACM
-   certificate for `*.atomai.click` in ap-northeast-2; no new certificate) and
-   `-c remoteRelayOriginZoneId="${ZONE_ID:?}"` (the public `atomai.click` zone).
-   Synthesis fails when either is missing. Only the production alias
-   (`productionCertificateArn`) uses the committed name. Any other stack in the account would collide with
+   adds `remoteRelayOriginDomain` (`remarp-relay-origin.atomai.click`) to `cdk.json`,
+   next to `remoteRelayOriginCertificateId` and `remoteRelayOriginZoneId`. The first is the ID (the
+   UUID after `certificate/`) of the existing ACM certificate for `*.atomai.click` in ap-northeast-2;
+   no new certificate is created. The stack builds the ARN from its own account and region, so no
+   account ID is committed. The second is the public `atomai.click` hosted zone. None of these is a
+   secret, and the existing production commands stay as they are.
+   Synthesis fails when either ID is missing or malformed. A script that still passes the first
+   draft's `-c remoteRelayOriginCertificateArn` works only if it names the same certificate. Synthesis does not query AWS, so a well-formed but wrong ID
+   only fails the deploy when CloudFormation creates the domain, which then rolls back.
+   Only the production alias (`productionCertificateArn`) uses the committed name. Any other stack in the account would collide with
    its domain and record, so it stays on execute-api and refuses `enforce`/`closed` (deploy it
    with `-c remoteRelayStage=urls`). The deploy creates the regional custom
    domain (TLS 1.2), the API mapping with key `live`, and an alias A record. It also

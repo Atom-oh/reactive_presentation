@@ -9,6 +9,7 @@ import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as kms from 'aws-cdk-lib/aws-kms';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { LogLevel, NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
@@ -159,6 +160,17 @@ export class PlatformStack extends Stack {
       sortKey: { name: 'slug', type: dynamodb.AttributeType.STRING },
     });
 
+    // Customer viewer passwords, readable by signed-in users; the KVS keeps only the gate hash.
+    const customerKey = new kms.Key(this, 'CustomerPasswordKey', {
+      description: 'Remarp customer viewer passwords (encryption context purpose=remarp-customer-password)',
+      enableKeyRotation: true,
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+    const customerSecrets = new dynamodb.Table(this, 'CustomerSecrets', {
+      ...tableProps,
+      partitionKey: { name: 'customer', type: dynamodb.AttributeType.STRING },
+    });
+
     // Seeds only at creation: CFN marks ImportSource "Updates are not supported", so editing kvs-seed.json later fails the update (no reseed, no replacement).
     const kvs = new cloudfront.KeyValueStore(this, 'Routes', {
       source: cloudfront.ImportSource.fromAsset(file('./edge/kvs-seed.json')),
@@ -182,6 +194,8 @@ export class PlatformStack extends Stack {
         TABLE_DRAFTS: drafts.tableName,
         TABLE_DECKS: decks.tableName,
         TABLE_VERSIONS: versions.tableName,
+        TABLE_CUSTOMER_SECRETS: customerSecrets.tableName,
+        CUSTOMER_KEY_ID: customerKey.keyArn,
         BUCKET: bucket.bucketName,
         KVS_ARN: kvs.keyValueStoreArn,
         // Not the distribution domain: that would be a dependency cycle.
@@ -195,6 +209,14 @@ export class PlatformStack extends Stack {
     drafts.grantReadWriteData(api);
     decks.grantReadWriteData(api);
     versions.grantReadWriteData(api);
+    customerSecrets.grantReadWriteData(api);
+    api.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['kms:Encrypt', 'kms:Decrypt'],
+        resources: [customerKey.keyArn],
+        conditions: { StringEquals: { 'kms:EncryptionContext:purpose': 'remarp-customer-password' } },
+      }),
+    );
     api.addToRolePolicy(
       new iam.PolicyStatement({
         actions: [

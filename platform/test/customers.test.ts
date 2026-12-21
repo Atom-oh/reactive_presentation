@@ -1,15 +1,30 @@
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import { DynamoDBDocumentClient, GetCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { DecryptCommand, EncryptCommand, InvalidCiphertextException, KMSClient } from '@aws-sdk/client-kms';
+import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IdTokenVerifier } from '../api/src/auth.js';
-import type { EdgeMap } from '../api/src/edge-map.js';
+import { KeyExistsError, type EdgeMap } from '../api/src/edge-map.js';
+import { customerHash } from '../api/src/customer.js';
 import { createHandler, type FunctionUrlRequest } from '../api/src/handler.js';
 import type { DeckItem } from '../api/src/store.js';
 import { conditionHolds } from './fake-condition.js';
 
 const ddb = mockClient(DynamoDBDocumentClient);
 const s3 = mockClient(S3Client);
+const kms = mockClient(KMSClient);
+const SECRETS = 'CustomerSecrets';
+const KEY_ID = 'arn:aws:kms:ap-northeast-2:123456789012:key/test';
+
+// Not encryption: the bytes are reversed so a plaintext never appears verbatim, and the
+// context is checked as KMS would, so a ciphertext only opens for the customer it was sealed for.
+const sealFake = (ctx: Record<string, string> | undefined, text: Uint8Array) =>
+  Uint8Array.from(Buffer.from(JSON.stringify({ ctx, p: Buffer.from(text).toString('base64') })).reverse());
+function openFake(ctx: Record<string, string> | undefined, blob: Uint8Array): Uint8Array {
+  const parsed = JSON.parse(Buffer.from(blob).reverse().toString());
+  if (JSON.stringify(parsed.ctx) !== JSON.stringify(ctx)) throw new InvalidCiphertextException({ message: 'context', $metadata: {} });
+  return Uint8Array.from(Buffer.from(parsed.p, 'base64'));
+}
 
 const PASSWORD = 'correct-horse-9';
 const ACME = 'c:32bfded024c81120d4569ec5f00b530a8b958e303680832d0309607c3d820b25';
@@ -27,6 +42,7 @@ const verifier: IdTokenVerifier = {
 };
 
 let decks: Map<string, DeckItem>;
+let secrets: Map<string, Record<string, unknown>>;
 let kvs: Map<string, string>;
 let edgeMap: {
   get: ReturnType<typeof vi.fn>;
@@ -81,31 +97,57 @@ beforeAll(() => {
   vi.stubEnv('TABLE_DECKS', 'Decks');
   vi.stubEnv('TABLE_VERSIONS', 'Versions');
   vi.stubEnv('BUCKET', 'remarp-bucket');
+  vi.stubEnv('TABLE_CUSTOMER_SECRETS', SECRETS);
+  vi.stubEnv('CUSTOMER_KEY_ID', KEY_ID);
   vi.stubEnv('BASE_URL', 'https://example.test');
 });
 afterAll(() => {
   vi.unstubAllEnvs();
   ddb.restore();
   s3.restore();
+  kms.restore();
 });
 beforeEach(() => {
   vi.stubEnv('PUBLISHER_GROUP', '');
   ddb.reset();
   s3.reset();
+  kms.reset();
   decks = new Map();
+  secrets = new Map();
   kvs = new Map();
   edgeMap = {
     get: vi.fn(async (k: string) => kvs.get(k)),
     list: vi.fn(async () => [...kvs].map(([key, value]) => ({ key, value }))),
-    put: vi.fn(async (k: string, v: string) => {
+    put: vi.fn(async (k: string, v: string, opts?: { ifAbsent?: boolean }) => {
+      const current = kvs.get(k);
+      if (opts?.ifAbsent && current !== undefined) throw new KeyExistsError(k, current);
       kvs.set(k, v);
     }),
     remove: vi.fn(async (k: string) => {
       kvs.delete(k);
     }),
   };
-  ddb.on(GetCommand).callsFake(async (input) => ({ Item: structuredClone(decks.get(input.Key.slug)) }));
-  ddb.on(ScanCommand).callsFake(async (input) => ({
+  ddb.on(GetCommand).callsFake(async (input) => ({
+    Item: structuredClone(input.TableName === SECRETS ? secrets.get(input.Key.customer) : decks.get(input.Key.slug)),
+  }));
+  ddb.on(PutCommand, { TableName: SECRETS }).callsFake(async (input) => {
+    secrets.set(input.Item.customer, structuredClone(input.Item));
+    return {};
+  });
+  ddb.on(DeleteCommand, { TableName: SECRETS }).callsFake(async (input) => {
+    secrets.delete(input.Key.customer);
+    return {};
+  });
+  ddb.on(ScanCommand, { TableName: SECRETS }).callsFake(async (input) => {
+    expect(input.ProjectionExpression).toBe('customer, routeDigest');
+    return { Items: [...secrets.values()].map(({ customer, routeDigest }) => ({ customer, routeDigest })) };
+  });
+  kms.on(EncryptCommand).callsFake(async (input) => {
+    expect(input.KeyId).toBe(KEY_ID);
+    return { CiphertextBlob: sealFake(input.EncryptionContext, input.Plaintext) };
+  });
+  kms.on(DecryptCommand).callsFake(async (input) => ({ Plaintext: openFake(input.EncryptionContext, input.CiphertextBlob) }));
+  ddb.on(ScanCommand, { TableName: 'Decks' }).callsFake(async (input) => ({
     Items: structuredClone(
       [...decks.values()].filter((d) => conditionHolds(d, { ...input, ConditionExpression: input.FilterExpression })),
     ),
@@ -207,6 +249,110 @@ describe('PUT /api/v1/admin/customers/{customer}', () => {
   });
 });
 
+describe('PUT /api/v1/admin/customers/{customer} create and generate', () => {
+  const quietCall = async (body: unknown, name = 'acme') => {
+    const spies = (['log', 'warn', 'error', 'info', 'debug'] as const).map((m) => vi.spyOn(console, m));
+    const r = await call('PUT', `/api/v1/admin/customers/${name}`, 'admin', body);
+    const logged = JSON.stringify(spies.map((s) => s.mock.calls));
+    spies.forEach((s) => s.mockRestore());
+    return { r, logged };
+  };
+
+  it('generates a password, stores only its hash and returns it once with no-store', async () => {
+    const { r, logged } = await quietCall({ generate: true, create: true });
+    expect(r.statusCode).toBe(200);
+    expect(r.headers['Cache-Control']).toBe('private, no-store');
+    const { password } = r.json;
+    expect(r.json).toEqual({ customer: 'acme', created: true, password, generated: true });
+    expect(password).toMatch(/^[a-km-zA-HJ-NP-Z2-9]{4}(-[a-km-zA-HJ-NP-Z2-9]{4}){3}$/);
+    expect(kvs.get('acme')).toBe('c:' + customerHash('acme', password));
+    expect(edgeMap.put).toHaveBeenCalledExactlyOnceWith('acme', 'c:' + customerHash('acme', password), { ifAbsent: true });
+    expect(logged).not.toContain(password);
+    expect(JSON.stringify(s3.calls().map((c) => c.args[0].input))).not.toContain(password);
+  });
+
+  it('generates a different password each time', async () => {
+    const seen = new Set<string>();
+    for (let i = 0; i < 20; i++) seen.add((await quietCall({ generate: true })).r.json.password);
+    expect(seen.size).toBe(20);
+  });
+
+  it('resets an existing customer with a generated password when create is not set', async () => {
+    kvs.set('acme', ACME);
+    const { r } = await quietCall({ generate: true });
+    expect(r.statusCode).toBe(200);
+    expect(r.json.created).toBe(false);
+    expect(kvs.get('acme')).toBe('c:' + customerHash('acme', r.json.password));
+  });
+
+  it('is 409 customer_exists with create and keeps the old password and logo', async () => {
+    kvs.set('acme', ACME);
+    for (const body of [{ generate: true, create: true }, { password: PASSWORD, create: true }]) {
+      const { r } = await quietCall(body);
+      expect(r.statusCode).toBe(409);
+      expect(r.json.code).toBe('customer_exists');
+      expect(r.json.password).toBeUndefined();
+    }
+    expect(kvs.get('acme')).toBe(ACME);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+    expect(s3Put('meta/customers/acme/logo.json')).toHaveLength(0);
+  });
+
+  it('maps a key that appears between the check and the write to customer_exists or route_taken', async () => {
+    for (const [value, code] of [[ACME, 'customer_exists'], ['d:v1-aa', 'route_taken']]) {
+      kvs.clear();
+      edgeMap.get.mockResolvedValueOnce(undefined); // the pre-check misses the concurrent write
+      kvs.set('acme', value);
+      const { r } = await quietCall({ generate: true, create: true });
+      expect(r.statusCode).toBe(409);
+      expect(r.json.code).toBe(code);
+      expect(r.json.password).toBeUndefined();
+      expect(kvs.get('acme')).toBe(value);
+    }
+  });
+
+  it('creates with a typed password under create and returns no password', async () => {
+    const { r } = await quietCall({ password: PASSWORD, create: true });
+    expect(r.statusCode).toBe(200);
+    expect(r.json).toEqual({ customer: 'acme', created: true });
+    expect(kvs.get('acme')).toBe(ACME);
+  });
+
+  it.each([
+    [{ generate: true, password: PASSWORD }],
+    [{ generate: false }],
+    [{ generate: 'yes' }],
+    [{ password: PASSWORD, create: 'true' }],
+  ])('rejects %o with 400 bad_request', async (body) => {
+    const { r } = await quietCall(body);
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe('bad_request');
+    expect(edgeMap.put).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Acme', 'invalid_slug'],
+    [encodeURIComponent('고객사'), 'invalid_slug'],
+    ['acme_corp', 'invalid_slug'],
+    ['-acme', 'invalid_slug'],
+    ['a', 'invalid_slug'],
+    ['admin', 'reserved'],
+    ['common', 'reserved'],
+  ])('rejects the generated-password path %s with 400 %s', async (name, code) => {
+    const { r } = await quietCall({ generate: true, create: true }, name);
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe(code);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+  });
+
+  it('is 403 for a non-admin and generates nothing', async () => {
+    const r = await call('PUT', '/api/v1/admin/customers/acme', 'user', { generate: true, create: true });
+    expect(r.statusCode).toBe(403);
+    expect(r.json.password).toBeUndefined();
+    expect(edgeMap.put).not.toHaveBeenCalled();
+  });
+});
+
 describe('DELETE /api/v1/admin/customers/{customer}', () => {
   beforeEach(() => kvs.set('acme', ACME));
 
@@ -258,12 +404,156 @@ describe('GET /api/v1/customers', () => {
     expect(r.statusCode).toBe(200);
     expect(r.json).toEqual({
       customers: [
-        { name: 'acme', decks: 2 },
-        { name: 'beta', decks: 0 },
+        { name: 'acme', decks: 2, password: 'reset_required' },
+        { name: 'beta', decks: 0, password: 'reset_required' },
       ],
     });
     expect(r.body).not.toContain('c:');
     expect(r.body).not.toContain('32bfded0');
+  });
+
+  it('marks a customer stored only while its secret matches the live KVS value', async () => {
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    await call('PUT', '/api/v1/admin/customers/beta', 'admin', { password: PASSWORD });
+    kvs.set('beta', ACME); // changed behind the API's back
+    kvs.set('gamma', ACME); // created before passwords were stored
+    const r = await call('GET', '/api/v1/customers', 'user');
+    expect(r.json.customers.map((c: { name: string; password: string }) => [c.name, c.password])).toEqual([
+      ['acme', 'stored'], ['beta', 'reset_required'], ['gamma', 'reset_required'],
+    ]);
+    expect(kms.commandCalls(DecryptCommand)).toHaveLength(0);
+    expect(r.body).not.toContain(PASSWORD);
+  });
+  it('still lists customers, without the password field, when the secrets table fails', async () => {
+    kvs.set('acme', ACME);
+    ddb.on(ScanCommand, { TableName: SECRETS }).rejects(new Error('ddb down'));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const r = await call('GET', '/api/v1/customers', 'user');
+    errors.mockRestore();
+    expect(r.statusCode).toBe(200);
+    expect(r.json).toEqual({ customers: [{ name: 'acme', decks: 0 }] });
+  });
+});
+
+describe('GET /api/v1/customers/{customer}/password', () => {
+  const view = async (token: string | undefined, name = 'acme') => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const spies = (['log', 'warn', 'error', 'debug'] as const).map((m) => vi.spyOn(console, m));
+    const r = await call('GET', `/api/v1/customers/${name}/password`, token);
+    const audit = info.mock.calls.map((c) => JSON.parse(String(c[0])));
+    const logged = JSON.stringify([info.mock.calls, ...spies.map((x) => x.mock.calls)]);
+    info.mockRestore();
+    spies.forEach((x) => x.mockRestore());
+    return { r, audit, logged };
+  };
+
+  it('shows the stored password to any signed-in user and audits who saw which customer without the password', async () => {
+    const created = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { generate: true, create: true });
+    const { password } = created.json;
+    const { r, audit, logged } = await view('user');
+    expect(r.statusCode).toBe(200);
+    expect(r.headers['Cache-Control']).toBe('private, no-store');
+    expect(r.json).toEqual({ customer: 'acme', status: 'available', password, updatedAt: expect.any(String) });
+    expect(audit).toEqual([{
+      event: 'customer_password_view', customer: 'acme', sub: 'sub-user', email: 'user@x.io', outcome: 'shown', at: expect.any(String),
+    }]);
+    expect(logged).not.toContain(password);
+    const sealed = kms.commandCalls(EncryptCommand)[0].args[0].input;
+    expect(sealed.EncryptionContext).toEqual({ purpose: 'remarp-customer-password', customer: 'acme' });
+    expect(kms.commandCalls(DecryptCommand)[0].args[0].input.EncryptionContext).toEqual(sealed.EncryptionContext);
+  });
+
+  it('stores a typed password too, with who changed it, and never the plaintext in DynamoDB', async () => {
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    const item = secrets.get('acme')!;
+    expect(item).toEqual({
+      customer: 'acme', ciphertext: expect.any(Uint8Array), routeDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+      updatedAt: expect.any(String), updatedBy: 'sub-admin',
+    });
+    expect(JSON.stringify(ddb.calls().map((c) => c.args[0].input))).not.toContain(PASSWORD);
+    expect(JSON.stringify(ddb.calls().map((c) => c.args[0].input))).not.toContain(ACME.slice(2));
+    expect((await view('user')).r.json.password).toBe(PASSWORD);
+  });
+
+  it('is reset_required not_stored for a customer created before passwords were kept', async () => {
+    kvs.set('acme', ACME);
+    const { r, audit } = await view('user');
+    expect(r.json).toEqual({ customer: 'acme', status: 'reset_required', reason: 'not_stored' });
+    expect(audit[0].outcome).toBe('not_stored');
+  });
+
+  it('is reset_required out_of_sync once the KVS hash no longer matches the stored password', async () => {
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    kvs.set('acme', 'c:' + customerHash('acme', 'another-password'));
+    const { r, logged } = await view('user');
+    expect(r.json).toEqual({ customer: 'acme', status: 'reset_required', reason: 'out_of_sync' });
+    expect(logged).not.toContain(PASSWORD);
+  });
+
+  it('will not open a secret copied to another customer, and audits the failure', async () => {
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    await call('PUT', '/api/v1/admin/customers/beta', 'admin', { password: PASSWORD });
+    secrets.set('beta', { ...secrets.get('acme')!, customer: 'beta' });
+    const { r, audit, logged } = await view('user', 'beta');
+    expect(r.statusCode).toBe(500);
+    expect(r.body).not.toContain(PASSWORD);
+    expect(audit.map((a) => [a.customer, a.outcome])).toEqual([['beta', 'error']]);
+    expect(logged).not.toContain(PASSWORD);
+  });
+
+  it('is 401 without a token, 404 for a non-customer, and 403 outside the publisher group', async () => {
+    kvs.set('deck-p', 'd:v1-aa');
+    expect((await view(undefined)).r.statusCode).toBe(401);
+    expect((await view('user', 'deck-p')).r.statusCode).toBe(404);
+    vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+    kvs.set('acme', ACME);
+    const { r, audit } = await view('user');
+    expect(r.statusCode).toBe(403);
+    expect(audit).toEqual([]);
+    expect(kms.commandCalls(DecryptCommand)).toHaveLength(0);
+  });
+
+  it('keeps the secret after a reset and removes it with the customer', async () => {
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    const reset = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { generate: true });
+    expect((await view('user')).r.json.password).toBe(reset.json.password);
+    expect((await call('DELETE', '/api/v1/admin/customers/acme', 'admin')).statusCode).toBe(204);
+    expect(secrets.has('acme')).toBe(false);
+  });
+});
+
+describe('PUT /api/v1/admin/customers/{customer} secret storage failures', () => {
+  it('touches nothing when KMS cannot encrypt', async () => {
+    kms.on(EncryptCommand).rejects(new Error('kms down'));
+    const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { generate: true, create: true });
+    expect(r.statusCode).toBe(500);
+    expect(edgeMap.put).not.toHaveBeenCalled();
+    expect(s3.commandCalls(PutObjectCommand)).toHaveLength(0);
+  });
+
+  it('is 503 password_not_stored when the secret write fails after the KVS write, and the list shows reset_required', async () => {
+    ddb.on(PutCommand, { TableName: SECRETS }).rejects(new Error('ddb down'));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { generate: true, create: true });
+    const logged = JSON.stringify(errors.mock.calls);
+    errors.mockRestore();
+    expect(r.statusCode).toBe(503);
+    expect(r.json.code).toBe('password_not_stored');
+    expect(r.json.password).toBeUndefined();
+    expect(kvs.get('acme')).toMatch(/^c:/);
+    expect(logged).not.toMatch(/[a-km-zA-HJ-NP-Z2-9]{4}-[a-km-zA-HJ-NP-Z2-9]{4}/);
+    ddb.on(PutCommand, { TableName: SECRETS }).callsFake(async (input) => {
+      secrets.set(input.Item.customer, input.Item);
+      return {};
+    });
+    expect((await call('GET', '/api/v1/customers', 'admin')).json.customers[0].password).toBe('reset_required');
+  });
+
+  it('rejects a typed password longer than 128 characters', async () => {
+    const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: 'x'.repeat(129) });
+    expect(r.statusCode).toBe(400);
+    expect(r.json.code).toBe('password_too_long');
+    expect(kms.commandCalls(EncryptCommand)).toHaveLength(0);
   });
 });
 

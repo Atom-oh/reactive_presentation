@@ -19,7 +19,8 @@ import {
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EncryptCommand, KMSClient } from '@aws-sdk/client-kms';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { IdTokenVerifier } from '../api/src/auth.js';
 import { createEdgeMap, type EdgeMap } from '../api/src/edge-map.js';
 import { createHandler, type FunctionUrlRequest } from '../api/src/handler.js';
@@ -975,8 +976,13 @@ describe('POST /api/v1/admin/static', () => {
 
 it('publishes, replaces and removes decks through the CLI, API and viewer router', async () => {
   vi.stubEnv('PUBLISHER_GROUP', 'publishers');
-  ddb.on(PutCommand).callsFake(async ({ Item }) => {
-    decks.set(Item.slug, structuredClone(Item));
+  vi.stubEnv('TABLE_CUSTOMER_SECRETS', 'CustomerSecrets');
+  vi.stubEnv('CUSTOMER_KEY_ID', 'key');
+  const kms = mockClient(KMSClient);
+  onTestFinished(() => kms.restore());
+  kms.on(EncryptCommand).resolves({ CiphertextBlob: new Uint8Array([1]) });
+  ddb.on(PutCommand).callsFake(async ({ TableName, Item }) => {
+    if (TableName !== 'CustomerSecrets') decks.set(Item.slug, structuredClone(Item));
     return {};
   });
   vi.mocked(edgeMap.get).mockImplementation(async (key) => kvs.get(key));

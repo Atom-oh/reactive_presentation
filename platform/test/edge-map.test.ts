@@ -11,7 +11,7 @@ import {
 } from '@aws-sdk/client-cloudfront-keyvaluestore';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { createEdgeMap } from '../api/src/edge-map.js';
+import { createEdgeMap, KeyExistsError } from '../api/src/edge-map.js';
 
 const ARN = 'arn:aws:cloudfront::123456789012:key-value-store/0000-test';
 const kvs = mockClient(CloudFrontKeyValueStoreClient);
@@ -57,6 +57,35 @@ describe('edgeMap.put', () => {
     kvs.on(PutKeyCommand).rejects(new ValidationException({ message: 'bad', $metadata: {} }));
     await expect(edge().put('deck-a', 'd:v1-x')).rejects.toBeInstanceOf(ValidationException);
     expect(kvs.commandCalls(PutKeyCommand)).toHaveLength(1);
+  });
+});
+
+describe('edgeMap.put with ifAbsent', () => {
+  const missing = () => new ResourceNotFoundException({ message: 'no key', $metadata: {} });
+
+  it('reads the key after taking the ETag and writes under that ETag when it is absent', async () => {
+    kvs.on(GetKeyCommand).rejects(missing());
+    kvs.on(PutKeyCommand).resolves({ ETag: 'next' });
+    await edge().put('acme', 'c:abc', { ifAbsent: true });
+    const order = kvs.calls().map((c) => c.args[0].constructor.name);
+    expect(order).toEqual(['DescribeKeyValueStoreCommand', 'GetKeyCommand', 'PutKeyCommand']);
+    expect(kvs.commandCalls(PutKeyCommand)[0].args[0].input).toEqual({ KvsARN: ARN, Key: 'acme', Value: 'c:abc', IfMatch: 'e1' });
+  });
+
+  it('throws KeyExistsError with the current value and never writes when the key exists', async () => {
+    kvs.on(GetKeyCommand).resolves({ Key: 'acme', Value: 's' });
+    const error = await edge().put('acme', 'c:abc', { ifAbsent: true }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(KeyExistsError);
+    expect((error as KeyExistsError).value).toBe('s');
+    expect(kvs.commandCalls(PutKeyCommand)).toHaveLength(0);
+  });
+
+  it('re-checks after a conflict, so a concurrent writer of the same key wins', async () => {
+    kvs.on(GetKeyCommand).rejectsOnce(missing()).resolves({ Key: 'acme', Value: 'c:other' });
+    kvs.on(PutKeyCommand).rejectsOnce(conflict()).resolves({ ETag: 'next' });
+    await expect(edge().put('acme', 'c:abc', { ifAbsent: true })).rejects.toBeInstanceOf(KeyExistsError);
+    expect(kvs.commandCalls(PutKeyCommand)).toHaveLength(1);
+    expect(kvs.commandCalls(DescribeKeyValueStoreCommand)).toHaveLength(2);
   });
 });
 

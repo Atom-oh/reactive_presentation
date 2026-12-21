@@ -1,18 +1,23 @@
+import { randomInt } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import { isSilentMp4, motionLimit } from '../../lib/dashboard/motion.js';
 import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { s3 } from './aws-clients.js';
 import { requiredEnv } from './env.js';
 import { catalogEntries } from './catalog.js';
+import { deleteSecret, getSecret, openPassword, putSecret, routeDigest, sealPassword, secretDigests } from './customer-secrets.js';
+import { KeyExistsError } from './edge-map.js';
 import { customerHash, customerValue, isCustomerValue, listCustomers } from './customer.js';
 import { forbidden, notFound, requireCustomerReader } from './deck-access.js';
 import { HttpError } from './http-error.js';
 import { publishListings } from './listings.js';
-import { objectBody, type RouteContext, type RouteResult } from './route.js';
+import { badRequest, objectBody, type RouteContext, type RouteResult } from './route.js';
 import { validateSlug } from './slug.js';
 import { getDeck, listDecks, listUndeletedDecks } from './store.js';
 
 const MIN_PASSWORD_LENGTH = 8;
+// Far below the 4 KB KMS plaintext limit; nobody retypes more.
+const MAX_PASSWORD_LENGTH = 128;
 
 /** A name that is a customer in the KVS, else 404. */
 async function requireCustomer({ params, deps }: RouteContext): Promise<string> {
@@ -21,24 +26,72 @@ async function requireCustomer({ params, deps }: RouteContext): Promise<string> 
   return name;
 }
 
-/** Creates a customer or changes its password; only the hash reaches the KVS. */
+// No 0/O/1/l/I: the password is read aloud or retyped by the customer.
+const ALPHABET = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/** Four groups of four from 56 symbols, about 93 bits. */
+export function generatePassword(): string {
+  const groups = Array.from({ length: 4 }, () =>
+    Array.from({ length: 4 }, () => ALPHABET[randomInt(ALPHABET.length)]).join(''));
+  return groups.join('-');
+}
+
+const customerExists = (name: string) => new HttpError(409, 'customer_exists', `${name} is already a customer`);
+const routeTaken = (name: string) => new HttpError(409, 'route_taken', `${name} is already a site path`);
+
+/**
+ * Creates a customer or changes its password; only the hash reaches the KVS.
+ * Body: `{ password }` or `{ generate: true }`, plus optional `create: true`, which refuses
+ * (409 customer_exists) to touch a customer that already exists. The password is also kept
+ * KMS-encrypted for getCustomerPassword; a generated one is returned in this response too.
+ */
 export async function putCustomer({ caller, params, body, deps }: RouteContext): Promise<RouteResult> {
   if (!caller.isAdmin) throw forbidden();
   const name = params.customer;
   const check = validateSlug(name);
   if (!check.ok) throw new HttpError(400, check.reason === 'reserved' ? 'reserved' : 'invalid_slug');
-  const { password } = objectBody(body);
+  const fields = objectBody(body);
+  const create = fields.create ?? false;
+  if (typeof create !== 'boolean') throw badRequest('create must be a boolean');
+  let password: unknown = fields.password;
+  const generated = 'generate' in fields;
+  if (generated) {
+    if (fields.generate !== true) throw badRequest('generate must be true');
+    if (password !== undefined) throw badRequest('send either password or generate');
+    password = generatePassword();
+  }
   if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) {
     throw new HttpError(400, 'weak_password', `password must be at least ${MIN_PASSWORD_LENGTH} characters`);
+  }
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    throw new HttpError(400, 'password_too_long', `password must be at most ${MAX_PASSWORD_LENGTH} characters`);
   }
   // A deleted deck item still owns its name (customers share the slug namespace).
   if (await getDeck(name)) throw new HttpError(409, 'deck_route', `a deck is named ${name}`);
   const current = await deps.edgeMap.get(name);
-  if (current !== undefined && !isCustomerValue(current)) throw new HttpError(409, 'route_taken', `${name} is already a site path`);
+  if (current !== undefined && !isCustomerValue(current)) throw routeTaken(name);
+  if (current !== undefined && create) throw customerExists(name);
+  // Encrypt before any write, so a KMS failure leaves the customer untouched.
+  const ciphertext = await sealPassword(name, password);
   if (current === undefined) await writeLogo(name, null);
-  await deps.edgeMap.put(name, customerValue(customerHash(name, password)));
+  const value = customerValue(customerHash(name, password));
+  try {
+    if (create) await deps.edgeMap.put(name, value, { ifAbsent: true });
+    else await deps.edgeMap.put(name, value);
+  } catch (error) {
+    if (!(error instanceof KeyExistsError)) throw error;
+    throw isCustomerValue(error.value) ? customerExists(name) : routeTaken(name);
+  }
+  // After the KVS write: a failure here only leaves a secret that no longer matches, shown as reset_required.
+  try {
+    await putSecret({ customer: name, ciphertext, routeDigest: routeDigest(value), updatedAt: new Date().toISOString(), updatedBy: caller.sub });
+  } catch (error) {
+    console.error('customer secret not stored', { customer: name, error: error instanceof Error ? error.name : 'unknown' });
+    throw new HttpError(503, 'password_not_stored', `${name} now uses the new password, but it could not be stored for viewing; reset it again`);
+  }
   await publishListings(deps.edgeMap);
-  return { status: 200, body: { customer: name, created: current === undefined } };
+  const result = { customer: name, created: current === undefined };
+  return { status: 200, body: generated ? { ...result, password, generated: true } : result };
 }
 
 export async function deleteCustomer(ctx: RouteContext): Promise<RouteResult> {
@@ -50,15 +103,61 @@ export async function deleteCustomer(ctx: RouteContext): Promise<RouteResult> {
   }
   await writeLogo(name, null);
   await ctx.deps.edgeMap.remove(name);
+  await deleteSecret(name);
   return { status: 204 };
 }
 
 export async function getCustomers({ caller, deps }: RouteContext): Promise<RouteResult> {
   requireCustomerReader(caller);
-  const decks = await listDecks();
-  const names = await listCustomers(deps.edgeMap);
-  const customers = names.map((name) => ({ name, decks: catalogEntries(decks, name).length }));
+  // Publishing reads this list, so a secrets outage only drops the password field.
+  const [decks, routes, digests] = await Promise.all([
+    listDecks(),
+    deps.edgeMap.list(),
+    secretDigests().catch((error: unknown) => {
+      console.error('customer secrets unavailable', { error: error instanceof Error ? error.name : 'unknown' });
+      return undefined;
+    }),
+  ]);
+  const values = new Map(routes.map((r) => [r.key, r.value]));
+  const customers = (await listCustomers(deps.edgeMap, routes)).map((name) => ({
+    name,
+    decks: catalogEntries(decks, name).length,
+    ...(digests && { password: digests.get(name) === routeDigest(values.get(name)!) ? 'stored' : 'reset_required' }),
+  }));
   return { status: 200, body: { customers } };
+}
+
+type PasswordView =
+  | { customer: string; status: 'available'; password: string; updatedAt: string }
+  | { customer: string; status: 'reset_required'; reason: 'not_stored' | 'out_of_sync' };
+
+/** Any customer reader may see the password; every attempt is logged without it. */
+export async function getCustomerPassword(ctx: RouteContext): Promise<RouteResult> {
+  const { caller } = ctx;
+  requireCustomerReader(caller);
+  const name = await requireCustomer(ctx);
+  const audit = (outcome: string) => console.info(JSON.stringify({
+    event: 'customer_password_view', customer: name, sub: caller.sub, email: caller.email, outcome, at: new Date().toISOString(),
+  }));
+  let view: PasswordView;
+  const secret = await getSecret(name);
+  if (!secret) {
+    view = { customer: name, status: 'reset_required', reason: 'not_stored' };
+  } else {
+    let password: string;
+    try {
+      password = await openPassword(name, secret.ciphertext);
+    } catch (error) {
+      audit('error');
+      throw error;
+    }
+    // The KVS decides who gets in, so the stored copy is only shown while it still opens the gate.
+    view = (await ctx.deps.edgeMap.get(name)) === customerValue(customerHash(name, password))
+      ? { customer: name, status: 'available', password, updatedAt: secret.updatedAt }
+      : { customer: name, status: 'reset_required', reason: 'out_of_sync' };
+  }
+  audit(view.status === 'available' ? 'shown' : view.reason);
+  return { status: 200, body: view };
 }
 
 export async function getCustomerCatalog(ctx: RouteContext): Promise<RouteResult> {

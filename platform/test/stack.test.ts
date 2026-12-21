@@ -28,7 +28,7 @@ function synth(context: Record<string, string>) {
   }
 }
 
-type Statement = { Effect: string; Principal?: unknown; Action: string | string[]; Resource?: unknown };
+type Statement = { Effect: string; Principal?: unknown; Action: string | string[]; Resource?: unknown; Condition?: unknown };
 type Resource = { Type: string; Properties: Record<string, any> };
 
 const actionsOf = (s: Statement) => (Array.isArray(s.Action) ? s.Action : [s.Action]);
@@ -261,7 +261,7 @@ describe('PlatformStack', () => {
 
   it('creates encrypted, PITR-enabled, retained tables with the keys the API uses', () => {
     const tables = ofType('AWS::DynamoDB::Table');
-    expect(tables).toHaveLength(3);
+    expect(tables).toHaveLength(4);
     for (const [, t] of tables) {
       expect((t as Resource & { DeletionPolicy?: string }).DeletionPolicy).toBe('Retain');
       expect(t.Properties.TableName).toBeUndefined();
@@ -272,6 +272,7 @@ describe('PlatformStack', () => {
     expect(schemas).toEqual(
       [
         [{ AttributeName: 'slug', KeyType: 'HASH' }],
+        [{ AttributeName: 'customer', KeyType: 'HASH' }],
         [{ AttributeName: 'ownerSub', KeyType: 'HASH' }, { AttributeName: 'slug', KeyType: 'RANGE' }],
         [
           { AttributeName: 'slug', KeyType: 'HASH' },
@@ -294,7 +295,8 @@ describe('PlatformStack', () => {
     expect(p.VpcConfig).toBeUndefined();
     const env = p.Environment.Variables;
     expect(Object.keys(env).sort()).toEqual(
-      ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'WEB_CLIENT_ID', 'TABLE_DRAFTS', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID'].sort(),
+      ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'WEB_CLIENT_ID', 'TABLE_DRAFTS', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID',
+        'TABLE_CUSTOMER_SECRETS', 'CUSTOMER_KEY_ID'].sort(),
     );
     expect(env.USER_POOL_ID).toBe('ap-northeast-2_TEST');
     expect(env.BASE_URL).toBe('https://presentation.atomai.click');
@@ -309,7 +311,9 @@ describe('PlatformStack', () => {
     });
   }, 180_000);
 
-  it('grants the API role the S3, DynamoDB, KVS and ListUsers access it needs', () => {
+  const env = (fnId: string) => resources[fnId].Properties.Environment.Variables;
+
+  it('grants the API role the S3, DynamoDB, KVS, KMS and ListUsers access it needs', () => {
     const [, url] = onlyOne('AWS::Lambda::Url');
     const fnId = url.Properties.TargetFunctionArn['Fn::GetAtt'][0];
     const roleId = resources[fnId].Properties.Role['Fn::GetAtt'][0];
@@ -336,6 +340,17 @@ describe('PlatformStack', () => {
     ]);
     const [kvsId] = onlyOne('AWS::CloudFront::KeyValueStore');
     expect(kvs!.Resource).toEqual({ 'Fn::GetAtt': [kvsId, 'Arn'] });
+    const [keyId, key] = onlyOne('AWS::KMS::Key');
+    expect(key.Properties.EnableKeyRotation).toBe(true);
+    expect((key as Resource & { DeletionPolicy?: string }).DeletionPolicy).toBe('Retain');
+    expect(env(fnId).CUSTOMER_KEY_ID).toEqual({ 'Fn::GetAtt': [keyId, 'Arn'] });
+    const crypt = statements.filter((s) => actionsOf(s).some((a) => a.startsWith('kms:')));
+    expect(crypt).toHaveLength(1);
+    expect(actionsOf(crypt[0]).sort()).toEqual(['kms:Decrypt', 'kms:Encrypt']);
+    expect(crypt[0].Resource).toEqual({ 'Fn::GetAtt': [keyId, 'Arn'] });
+    expect(crypt[0].Condition).toEqual({ StringEquals: { 'kms:EncryptionContext:purpose': 'remarp-customer-password' } });
+    const [secretsId] = resource('AWS::DynamoDB::Table', 'CustomerSecrets');
+    expect(env(fnId).TABLE_CUSTOMER_SECRETS).toEqual({ Ref: secretsId });
     const listUsers = statements.find((s) => actionsOf(s).includes('cognito-idp:ListUsers'));
     expect(JSON.stringify(listUsers!.Resource)).toContain('userpool/ap-northeast-2_TEST');
     expect(statements.filter((s) => s.Resource === '*')).toEqual([]);

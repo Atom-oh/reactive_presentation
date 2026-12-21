@@ -114,17 +114,18 @@ export class PlatformStack extends Stack {
         responseHeadersPolicy: new cloudfront.ResponseHeadersPolicy(this, 'WebSecurity', {
           securityHeadersBehavior: {
             contentTypeOptions: { override: true },
-            frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
             referrerPolicy: { referrerPolicy: cloudfront.HeadersReferrerPolicy.NO_REFERRER, override: true },
             contentSecurityPolicy: {
               contentSecurityPolicy: "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; media-src data:; " +
-                "frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; " +
+                `frame-src 'self'; frame-ancestors ${baseUrl}; base-uri 'none'; form-action 'none'; ` +
                 `connect-src 'self' ${baseUrl} https://${authDomain}`,
               override: true,
             },
           },
           customHeadersBehavior: { customHeaders: [
             { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
+            { header: 'Cross-Origin-Embedder-Policy', value: 'require-corp', override: true },
+            { header: 'Cross-Origin-Resource-Policy', value: 'cross-origin', override: true },
             { header: 'Cache-Control', value: 'no-store', override: true },
           ] },
         }),
@@ -137,8 +138,9 @@ export class PlatformStack extends Stack {
       oAuth: {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
-        callbackUrls: [`${webOrigin}/index.html`],
-        logoutUrls: [`${webOrigin}/signed-out.html`],
+        // Keep the previous web client URLs during the transition for already-open tabs.
+        callbackUrls: [`${baseUrl}/hub/auth/`, `${webOrigin}/index.html`],
+        logoutUrls: [`${baseUrl}/`, `${webOrigin}/signed-out.html`],
       },
       supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.COGNITO],
       enableTokenRevocation: true,
@@ -161,7 +163,7 @@ export class PlatformStack extends Stack {
         }),
       ],
     });
-    new CfnOutput(this, 'DashboardUrl', { value: webOrigin });
+    new CfnOutput(this, 'DashboardUrl', { value: `${baseUrl}/hub/mine/` });
     const drafts = new dynamodb.Table(this, 'Drafts', {
       ...tableProps,
       partitionKey: { name: 'ownerSub', type: dynamodb.AttributeType.STRING },
@@ -266,6 +268,46 @@ export class PlatformStack extends Stack {
       cookieBehavior: cloudfront.OriginRequestCookieBehavior.none(),
     });
 
+    // Only these exact HTML paths get a separate browsing context group. Decks
+    // never receive these headers. The account frame requires crossOriginIsolated.
+    const portalPages = ['mine', 'auth', 'signin'];
+    const portalHeaders = new cloudfront.ResponseHeadersPolicy(this, 'PortalSecurity', {
+      customHeadersBehavior: { customHeaders: [
+        { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
+        { header: 'Cross-Origin-Embedder-Policy', value: 'require-corp', override: true },
+        { header: 'Cache-Control', value: 'no-store', override: true },
+      ] },
+      securityHeadersBehavior: {
+        frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
+        contentTypeOptions: { override: true },
+        referrerPolicy: { referrerPolicy: cloudfront.HeadersReferrerPolicy.NO_REFERRER, override: true },
+        contentSecurityPolicy: {
+          contentSecurityPolicy: "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+            `frame-src ${webOrigin}; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+          override: true,
+        },
+      },
+    });
+    // Never apply the isolation headers to a deck, even when CloudFront normalizes the path.
+    const portalRoute = new cloudfront.Function(this, 'PortalRoute', {
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+      code: cloudfront.FunctionCode.fromInline(`
+        function handler(event) {
+          const request = event.request;
+          if (request.headers && request.headers['service-worker']) return { statusCode: 403 };
+          request.uri = '/hub/portal.html';
+          return event.request;
+        }
+      `),
+    });
+    const portalBehavior: cloudfront.BehaviorOptions = {
+      origin: contentOrigin,
+      cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+      responseHeadersPolicy: portalHeaders,
+      functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: portalRoute }],
+    };
+
     const distribution = new cloudfront.Distribution(this, 'Cdn', {
       domainNames: certificateArn ? [new URL(DEFAULT_BASE_URL).hostname] : undefined,
       certificate: certificateArn ? acm.Certificate.fromCertificateArn(this, 'ProductionCertificate', certificateArn) : undefined,
@@ -280,6 +322,7 @@ export class PlatformStack extends Stack {
         functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: router }],
       },
       additionalBehaviors: {
+        ...Object.fromEntries(portalPages.map(page => [`/hub/${page}/`, portalBehavior])),
         '/api/*': {
           origin: apiOrigin,
           viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
@@ -327,8 +370,9 @@ export class PlatformStack extends Stack {
           userPoolId,
           clientId: client.userPoolClientId,
           authDomain,
-          // Mac opens /#customers on the isolated dashboard origin for this environment.
+          // Legacy clients append /#customers to the existing Web origin.
           dashboardUrl: webOrigin,
+          accountOrigin: webOrigin,
           apiVersion: 1,
         }),
       ],
@@ -344,7 +388,8 @@ export class PlatformStack extends Stack {
       sources: [
         s3deploy.Source.asset(file('./customer-pages')),
         s3deploy.Source.data('index.html', readFileSync(file('../../index.html'), 'utf8')),
-        s3deploy.Source.data('login/index.html', `<meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0; url=${webOrigin}/">`),
+        s3deploy.Source.data('portal.html', readFileSync(file('./portal.html'), 'utf8')),
+        s3deploy.Source.data('login/index.html', '<meta http-equiv="refresh" content="0; url=/hub/mine/"><script>location.replace("/hub/mine/" + location.hash)</script>'),
       ],
       cacheControl: [s3deploy.CacheControl.fromString('no-store')],
       contentType: 'text/html; charset=utf-8',

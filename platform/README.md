@@ -1,6 +1,6 @@
 # Remarp platform
 
-Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. The public hub links to the web dashboard through /login/.
+Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. The public hub and account menus share the same address bar origin.
 
 How it fits together:
 
@@ -94,18 +94,23 @@ Redeploy with the previous reviewed pair to roll back. Omit **both** installer a
 
 Run the content-review-agent gate (minimum 85) before deployment. Use the existing RemarpPlatform
 stack and production context above including productionCertificateArn and the current publisherGroup.
-Review the diff for a separate private web asset bucket, its CloudFront distribution, the web client
-and branding in the existing pool, and the retained Drafts table. The web distribution's default
-HTTPS domain is the DashboardUrl output. It needs no DNS change. The repository root index.html is the source of truth for hub/index.html. A redeploy can replace
-manual hub index uploads made through publishStatic. The stack deploys the hub index,
-/login/ redirect and customer pages with prune disabled. Invalidate /, /index.html, /hub/index.html,
-/login/ and /hub/login/index.html on the content distribution if older copies are cached.
-A staging stack must set baseUrl to its own reachable HTTPS content origin before testing sign-in.
+The public catalog at `/` and the account pages at `/hub/customers/` and `/hub/mine/`
+share the same header. The old `/login/` bookmark opens `/hub/mine/`. The Mac link
+`/#customers` and the old Web distribution root with `#customers` open customer management.
+The public login link starts Cognito at `/hub/signin/` and returns through `/hub/auth/`.
+Set baseUrl to the staging content origin before testing. Invalidate the public root,
+`/index.html`, `/login/`, `/login/index.html`, `/config.json` and `/hub/*` after rollout.
 
-Check the public list, login, draft save and reload, sandbox preview, target confirmation, version
-restore, customer gate and logout using test accounts in staging. Dashboard requests carry the
-ID token and a SHA-256 digest for JSON bodies. CloudFront allows CORS only from DashboardUrl.
-The separate dashboard origin shares login across windows via localStorage. OAuth state and recovery drafts stay in sessionStorage. Web and native clients receive one-hour ID and access tokens. Automatic renewal on demand lets users keep working through a 12-hour day without signing in again. Opening another dashboard window restores the shared session. The refresh window ends 30 days after the original sign-in, and renewals do not extend it.
+The existing private web asset bucket and Web distribution serve an embedded account frame.
+Only that frame calls the API with an ID token. The public page receives header height and
+navigation messages. Browser storage is partitioned by the top-level site, so users may need
+one new sign-in after migration. Test with embedded storage enabled. OAuth state and recovery
+drafts stay in sessionStorage. The customer library uses the same reader policy as the
+customer catalog API (admins and authorized publishers). Opening a viewer link still requires
+the customer's password cookie. Test login, draft save and reload, sandbox preview, target
+confirmation, version restore, customer gate and logout using staging accounts.
+
+Web and native clients receive one-hour ID and access tokens. Automatic renewal on demand lets users keep working through a 12-hour day without signing in again. Opening another dashboard window restores the shared session. The refresh window ends 30 days after the original sign-in, and renewals do not extend it.
 
 The API checks roles and ownership on each request. Group membership comes from the ID token. After logout or a group change, an already issued ID token can remain valid until it expires, for up to one hour.
 A saved private draft belongs to one Cognito sub and slug. The browser imports plain slide text

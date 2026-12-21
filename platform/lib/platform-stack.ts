@@ -105,11 +105,10 @@ export class PlatformStack extends Stack {
         responseHeadersPolicy: new cloudfront.ResponseHeadersPolicy(this, 'WebSecurity', {
           securityHeadersBehavior: {
             contentTypeOptions: { override: true },
-            frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
             referrerPolicy: { referrerPolicy: cloudfront.HeadersReferrerPolicy.NO_REFERRER, override: true },
             contentSecurityPolicy: {
               contentSecurityPolicy: "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; media-src data:; " +
-                "frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; " +
+                `frame-src 'self'; frame-ancestors ${baseUrl}; base-uri 'none'; form-action 'none'; ` +
                 `connect-src 'self' ${baseUrl} https://${authDomain}`,
               override: true,
             },
@@ -128,8 +127,8 @@ export class PlatformStack extends Stack {
       oAuth: {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
-        callbackUrls: [`${webOrigin}/index.html`],
-        logoutUrls: [`${webOrigin}/signed-out.html`],
+        callbackUrls: [`${baseUrl}/hub/auth/`],
+        logoutUrls: [`${baseUrl}/`],
       },
       supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.COGNITO],
       enableTokenRevocation: true,
@@ -152,7 +151,7 @@ export class PlatformStack extends Stack {
         }),
       ],
     });
-    new CfnOutput(this, 'DashboardUrl', { value: webOrigin });
+    new CfnOutput(this, 'DashboardUrl', { value: `${baseUrl}/hub/mine/` });
     const drafts = new dynamodb.Table(this, 'Drafts', {
       ...tableProps,
       partitionKey: { name: 'ownerSub', type: dynamodb.AttributeType.STRING },
@@ -295,8 +294,9 @@ export class PlatformStack extends Stack {
           userPoolId,
           clientId: client.userPoolClientId,
           authDomain,
-          // Mac opens /#customers on the isolated dashboard origin for this environment.
-          dashboardUrl: webOrigin,
+          // The Mac app appends /#customers to this URL.
+          dashboardUrl: baseUrl,
+          accountOrigin: webOrigin,
           apiVersion: 1,
         }),
       ],
@@ -312,7 +312,9 @@ export class PlatformStack extends Stack {
       sources: [
         s3deploy.Source.asset(file('./customer-pages')),
         s3deploy.Source.data('index.html', readFileSync(file('../../index.html'), 'utf8')),
-        s3deploy.Source.data('login/index.html', `<meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0; url=${webOrigin}/">`),
+        ...['mine', 'customers', 'auth', 'signin'].map(page =>
+          s3deploy.Source.data(`hub/${page}/index.html`, readFileSync(file('./portal.html'), 'utf8'))),
+        s3deploy.Source.data('login/index.html', '<meta http-equiv="refresh" content="0; url=/hub/mine/"><script>location.replace("/hub/mine/" + location.hash)</script>'),
       ],
       cacheControl: [s3deploy.CacheControl.fromString('no-store')],
       contentType: 'text/html; charset=utf-8',

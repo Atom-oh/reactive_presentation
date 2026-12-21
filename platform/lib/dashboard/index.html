@@ -9,16 +9,33 @@
   <script type="module" src="dashboard.js"></script>
 </head>
 <body>
-  <header><nav aria-label="계정">
-    <a id="home">Reactive <strong>Presentations</strong></a>
-    <span id="name"></span><button id="logout" hidden>로그아웃</button>
-  </nav></header>
+  <header hidden>
+    <nav aria-label="계정">
+      <a id="home" target="_top">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 3h20M4 3v13h16V3M12 16v5m-4 0h8M8 12l3-4 3 2 2-3"/></svg>
+        Reactive Presentations
+      </a>
+      <a id="name" target="_top"></a><button id="logout" hidden>로그아웃</button>
+    </nav>
+    <nav id="sections" aria-label="발표자료">
+      <a target="_top" id="public">공개 발표자료</a>
+      <a target="_top" id="customersLink">고객 전용 자료</a>
+      <a target="_top" id="mine">내 발표자료</a>
+    </nav>
+  </header>
   <main>
     <div id="status" role="status" tabindex="-1">로그인 확인 중…</div>
     <button id="login" class="primary" hidden>다시 로그인</button>
     <button id="retryLoad" hidden>목록 다시 불러오기</button>
+    <section id="customerLibrary" hidden>
+      <h1>고객 전용 자료 <output id="customerCount" aria-label="검색 결과 수"></output></h1>
+      <input type="search" id="customerSearch" aria-label="발표자료 검색" placeholder="제목, 설명, 주제로 검색">
+      <div id="customerFilters" class="tabs" role="group" aria-label="고객 경로"></div>
+      <div id="customerCards"></div>
+      <p id="customerEmpty" role="status" hidden>조건에 맞는 발표자료가 없습니다.</p>
+    </section>
     <div id="app" hidden>
-      <div class="tabs" role="group" aria-label="작업 영역">
+      <div id="tools" class="tabs" role="group" aria-label="작업 영역">
         <button id="library">내 발표자료</button>
         <button id="accounts" hidden>고객 관리</button>
       </div>
@@ -133,6 +150,11 @@
       <button id="cancelDelete" autofocus>취소</button>
       <button id="confirmDelete" class="danger">영구 삭제</button>
     </div>
+  </dialog>
+  <dialog id="question" aria-labelledby="questionText">
+    <p id="questionText"></p>
+    <input id="answer" aria-label="폴더 이름" maxlength="60">
+    <div class="row"><button id="no">취소</button><button id="yes" class="primary">확인</button></div>
   </dialog>
   <dialog id="viewer">
     <div class="row"><h2>미리보기</h2><button id="close">닫기</button></div>

@@ -1,4 +1,4 @@
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { DynamoDBDocumentClient, GetCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -242,6 +242,30 @@ describe('DELETE /api/v1/admin/customers/{customer}', () => {
     expect(s3Put('meta/customers/acme/logo.json')[0].Body).toBe('null');
     expect(kvs.has('acme')).toBe(false);
   });
+});
+
+it('authorizes the customer library before reading metadata and shows only live groups', async () => {
+  vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+  for (const name of ['acme', 'beta', 'empty']) kvs.set(name, ACME);
+  seedDeck({ slug: 'one', customer: 'acme' });
+  seedDeck({ slug: 'two', customer: 'beta' });
+  seedDeck({ slug: 'hidden', customer: 'empty', takenDown: true });
+  seedDeck({ slug: 'public' });
+  s3.on(GetObjectCommand).callsFake(async input => {
+    if (input.Key === 'meta/customers/acme/logo.json') {
+      return { Body: { transformToString: async () => JSON.stringify({ displayName: '고객 A', poster: 'art' }) } };
+    }
+    throw Object.assign(new Error(), { name: 'NoSuchKey' });
+  });
+  const path = '/api/v1/customer-library';
+  expect((await call('GET', path, 'user')).statusCode).toBe(403);
+  expect(edgeMap.list).not.toHaveBeenCalled();
+  const result = await call('GET', path, 'admin');
+  expect(result.json.groups).toEqual([
+    { name: 'acme', displayName: '고객 A', entries: [expect.objectContaining({ slug: 'one' })] },
+    { name: 'beta', displayName: 'beta', entries: [expect.objectContaining({ slug: 'two' })] },
+  ]);
+  expect(result.body).not.toContain('ownerSub');
 });
 
 describe('GET /api/v1/customers', () => {

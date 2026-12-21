@@ -38,7 +38,13 @@ function invalidate(previous) {
 }
 
 const encoder = new TextEncoder();
-const callback = location.origin + '/index.html';
+let callback;
+let embedded = false;
+
+export function notifyHub(type, url) {
+  if (embedded) window.parent.postMessage({ type, url }, config.baseUrl);
+  else location.replace(url);
+}
 let config;
 let session;
 let refreshing;
@@ -50,15 +56,15 @@ function base64url(bytes) {
 const random = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 const hash = async text => new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text)));
 
-async function login(openCustomers) {
-  const flow = { openCustomers, state: random(), nonce: random(), verifier: random(), created: Date.now() };
+async function login(openCustomers, destination) {
+  const flow = { openCustomers, destination, state: random(), nonce: random(), verifier: random(), created: Date.now() };
   sessionStorage.setItem('flow', JSON.stringify(flow));
   const query = new URLSearchParams({
     client_id: config.clientId, response_type: 'code', redirect_uri: callback, scope: 'openid email profile',
     state: flow.state, nonce: flow.nonce, code_challenge_method: 'S256',
     code_challenge: base64url(await hash(flow.verifier)),
   });
-  location.replace('https://' + config.authDomain + '/oauth2/authorize?' + query);
+  notifyHub('authorize', 'https://' + config.authDomain + '/oauth2/authorize?' + query);
 }
 
 export async function logout() {
@@ -81,11 +87,11 @@ export async function logout() {
   }
   // Another tab may have signed in while revocation was in flight.
   if (readSession()) {
-    location.replace('/');
+    notifyHub('reload', '/');
     return;
   }
-  const params = new URLSearchParams({ client_id, logout_uri: location.origin + '/signed-out.html' });
-  location.replace(domain + '/logout?' + params);
+  const params = new URLSearchParams({ client_id, logout_uri: config.baseUrl + '/' });
+  notifyHub('logout', domain + '/logout?' + params);
 }
 
 function expired() {
@@ -131,12 +137,21 @@ async function exchange(params, nonce, previous) {
   });
 }
 
-export async function initialize() {
-  const query = new URLSearchParams(location.search);
-  let openCustomers = location.hash === '#customers';
-  const isCallback = location.pathname === '/index.html' && (query.has('code') || query.has('error'));
-  history.replaceState(null, '', '/');
+export async function initialize(portal) {
   config = await (await fetch('/web.json', { cache: 'no-store' })).json();
+  embedded = !!portal;
+  if (embedded) {
+    const referrer = new URL(document.referrer);
+    const expected = portal.page === 'public' ? ['/', '/index.html'] : ['/hub/' + portal.page + '/'];
+    if (referrer.origin !== config.baseUrl || !expected.includes(referrer.pathname) || window.parent !== window.top) {
+      throw new Error('공개 발표자료에서 다시 열어 주세요.');
+    }
+  }
+  callback = config.baseUrl + '/hub/auth/';
+  const query = new URLSearchParams(portal ? portal.callback : location.search);
+  let openCustomers = portal ? portal.manage : location.hash === '#customers';
+  const isCallback = portal ? portal.page === 'auth' :
+    location.pathname === '/index.html' && (query.has('code') || query.has('error'));
   sessionStorage.removeItem('session');
   if (isCallback || query.has('code') || query.has('error')) {
     const flow = JSON.parse(sessionStorage.getItem('flow'));
@@ -151,9 +166,14 @@ export async function initialize() {
       grant_type: 'authorization_code', code: query.get('code'), redirect_uri: callback, code_verifier: flow.verifier,
     }, flow.nonce);
     openCustomers = flow.openCustomers === true;
+    if (embedded) return notifyHub('route', flow.destination);
   } else {
     session = readSession();
-    if (!session) return login(openCustomers);
+    if (portal?.page === 'public' && !session) return;
+    const destination = portal?.page === 'signin' ? '/' :
+      portal?.page === 'customers' ? '/hub/customers/' : '/hub/mine/' + (openCustomers ? '#customers' : '');
+    if (!session) return login(openCustomers, destination);
+    if (portal?.page === 'signin') return notifyHub('route', destination);
   }
   return { baseUrl: config.baseUrl, openCustomers };
 }

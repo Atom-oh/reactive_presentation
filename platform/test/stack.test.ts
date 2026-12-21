@@ -398,7 +398,7 @@ describe('PlatformStack', () => {
 });
 
 describe('isolated web publisher', () => {
-  it('binds OAuth callbacks, API CORS and the app shell to the dedicated distribution', () => {
+  it('keeps the private UI and API CORS isolated behind the public OAuth return path', () => {
     const [web, distribution] = resource('AWS::CloudFront::Distribution', 'Web');
     const [assets] = resource('AWS::S3::Bucket', 'WebAssets');
     const [api] = resource('AWS::CloudFront::Distribution', 'Cdn');
@@ -414,11 +414,10 @@ describe('isolated web publisher', () => {
     }
     expect(client.Properties.AllowedOAuthFlows).toEqual(['code']);
     expect(client.Properties.GenerateSecret).toBe(false);
-    for (const urls of [client.Properties.CallbackURLs, client.Properties.LogoutURLs]) {
-      expect(urls).toHaveLength(1);
-      expect(JSON.stringify(urls)).toContain(web);
-      expect(JSON.stringify(urls)).not.toContain(api);
-    }
+    expect(client.Properties.CallbackURLs).toEqual(['https://presentation.atomai.click/hub/auth/']);
+    expect(client.Properties.LogoutURLs).toEqual(['https://presentation.atomai.click/']);
+    const [, security] = resource('AWS::CloudFront::ResponseHeadersPolicy', 'WebSecurity');
+    expect(JSON.stringify(security)).toContain('frame-ancestors https://presentation.atomai.click;');
     const [, cors] = resource('AWS::CloudFront::ResponseHeadersPolicy', 'WebApiCors');
     const config = cors.Properties.ResponseHeadersPolicyConfig.CorsConfig;
     expect(config.AccessControlAllowOrigins.Items).toHaveLength(1);

@@ -1,6 +1,7 @@
 import { deckSlug } from './deck-name.js';
 import { isSilentMp4, motionLimit } from './motion.js';
-import { initialize, logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion } from './session.js';
+import { showLibrary } from './customer-library.js';
+import { initialize, notifyHub, logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion } from './session.js';
 import { importSlides } from './import.js';
 
 const $ = id => document.getElementById(id);
@@ -21,11 +22,12 @@ async function run(action) {
       if (dirty && me) sessionStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
       dirty = false;
       $('app').hidden = true;
+      $('customerLibrary').hidden = true;
       $('logout').hidden = true;
       $('name').textContent = '';
       $('login').hidden = false;
     }
-    if (me && $('app').hidden && $('login').hidden) $('retryLoad').hidden = false;
+    if (page === 'mine' && me && $('app').hidden && $('login').hidden) $('retryLoad').hidden = false;
     message(error instanceof TypeError ? '연결을 확인하고 다시 시도하세요.' : error.message, true);
   } finally {
     $('app').inert = false;
@@ -41,7 +43,7 @@ function on(id, action, event = 'click') {
 
 function show(view) {
   for (const id of ['list', 'editor', 'history', 'customers', 'destination']) $(id).hidden = view !== id;
-  document.querySelector('.tabs').hidden = !!publishing;
+  $('tools').hidden = !!publishing || (!me.isAdmin && view === 'list');
   $('library').setAttribute('aria-current', view !== 'customers');
   $('accounts').setAttribute('aria-current', view === 'customers');
   $('password').value = '';
@@ -73,7 +75,7 @@ function topicOptions(select, value, filter = false) {
 }
 
 async function newTopic() {
-  const name = prompt('공개 폴더 이름 (최대 60자)\n폴더는 즉시 생성되며 자료를 게시하면 이름이 공개됩니다.');
+  const name = await ask('공개 폴더 이름 (최대 60자)\n폴더는 즉시 생성되며 자료를 게시하면 이름이 공개됩니다.', true);
   if (name === null) return;
   const topic = await api('folders', 'POST', { name });
   if (!workspace.folders.some(item => item.id === topic.id)) workspace.folders.push(topic);
@@ -149,8 +151,29 @@ async function refreshList() {
   }
 }
 
+// Browser prompts are suppressed in cross-origin frames.
+function ask(text, withInput = false) {
+  const dialog = $('question');
+  const field = $('answer');
+  $('questionText').textContent = text;
+  field.hidden = !withInput;
+  field.value = '';
+  dialog.returnValue = '';
+  $('yes').onclick = () => dialog.close('ok');
+  $('no').onclick = () => dialog.close();
+  field.onkeydown = event => { if (event.key === 'Enter') dialog.close('ok'); };
+  return new Promise(resolve => {
+    dialog.onclose = () => {
+      const accepted = dialog.returnValue === 'ok';
+      resolve(withInput ? (accepted ? field.value : null) : accepted);
+    };
+    dialog.showModal();
+    (withInput ? field : $('no')).focus();
+  });
+}
+
 function leaveEditor() {
-  return !dirty || confirm('저장하지 않은 변경 사항을 버릴까요?');
+  return !dirty || ask('저장하지 않은 변경 사항을 버릴까요?');
 }
 
 function edit(draft = {}) {
@@ -362,7 +385,7 @@ async function historyView(slug) {
     move.disabled = true;
     select.onchange = () => { move.disabled = select.value === (deck.folderId ?? ''); };
     move.onclick = () => run(async () => {
-      if (!confirm(deck.title + ' → ' + select.selectedOptions[0].text + ' 변경할까요?')) {
+      if (!await ask(deck.title + ' → ' + select.selectedOptions[0].text + ' 변경할까요?')) {
         select.value = deck.folderId ?? '';
         move.disabled = true;
         return;
@@ -381,7 +404,7 @@ async function historyView(slug) {
     const toggle = document.createElement('button');
     toggle.textContent = deck.takenDown ? '게시 재개' : '게시 중단';
     toggle.onclick = () => run(async () => {
-      if (!confirm(audience(deck.customer) + ' / ' + slug + ' ' + toggle.textContent + '할까요?')) return;
+      if (!await ask(audience(deck.customer) + ' / ' + slug + ' ' + toggle.textContent + '할까요?')) return;
       await api('decks/' + slug + '/takedown', 'POST', { hidden: !deck.takenDown });
       await refreshList();
       await historyView(slug);
@@ -618,29 +641,29 @@ on('returnToBrowser', async () => {
 
 async function logoChange(logo) {
   const customer = $('logoClient').value;
-  if (!customer || !confirm('/' + customer + '/ 로고를 ' + (logo ? '변경' : '삭제') + '할까요?')) return;
+  if (!customer || !await ask('/' + customer + '/ 로고를 ' + (logo ? '변경' : '삭제') + '할까요?')) return;
   await api('admin/customers/' + customer + '/logo', 'PUT', { logo });
   clearMotion();
   message(logo ? '고객 로고를 저장했습니다.' : '고객 로고를 삭제했습니다.');
 }
 
 on('login', () => {
-  location.replace('/');
+  notifyHub('reload', '/');
 });
 on('logout', async () => {
-  if (!leaveEditor()) return;
+  if (!await leaveEditor()) return;
   dirty = false;
   $('app').hidden = true;
   await logout();
 });
 on('library', async () => {
-  if (!leaveEditor()) return;
+  if (!await leaveEditor()) return;
   await refreshList();
   dirty = false;
   show('list');
 });
-on('accounts', () => {
-  if (!leaveEditor()) return;
+on('accounts', async () => {
+  if (!await leaveEditor()) return;
   dirty = false;
   show('customers');
 });
@@ -678,7 +701,7 @@ on('passwordForm', async () => {
     throw new Error('고객 목록이 변경되었습니다. 경로를 다시 확인하세요.');
   }
   const action = known ? '비밀번호를 변경' : '고객 경로를 생성';
-  if (!confirm('/' + name + '/ ' + action + '할까요?')) return;
+  if (!await ask('/' + name + '/ ' + action + '할까요?')) return;
   const password = $('password').value;
   $('password').value = '';
   await api('admin/customers/' + name, 'PUT', { password });
@@ -791,31 +814,57 @@ on('logo', async () => {
 }, 'change');
 on('removeLogo', () => logoChange(null));
 window.addEventListener('storage', () => {
-  if (!me || hasSession()) return;
+  if (!me) {
+    if (page === 'public' && localStorage.getItem('remarp.session.v1')) notifyHub('reload', '/');
+    return;
+  }
+  if (hasSession()) return;
   if (dirty) sessionStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
   dirty = false;
-  if (localStorage.getItem('remarp.session.v1')) location.replace('/');
-  else location.replace('/signed-out.html');
+  notifyHub('reload', '/');
 });
 window.onbeforeunload = event => { if (dirty) event.preventDefault(); };
 window.onpageshow = event => { if (event.persisted) location.reload(); };
 
+const params = new URLSearchParams(location.hash.slice(1));
+const page = params.get('page') || 'public';
 let openCustomers;
 run(async () => {
-  const start = await initialize();
+  if (window.top === window) {
+    const { baseUrl } = await (await fetch('/web.json', { cache: 'no-store' })).json();
+    location.replace(baseUrl + '/hub/mine/' + (location.hash === '#customers' ? '#customers' : ''));
+    return;
+  }
+  if (page === 'public') document.querySelector('main').hidden = true;
+  const callback = params.get('callback');
+  if (callback) history.replaceState(null, '', '/#page=auth');
+  const start = await initialize({ page, callback, manage: params.has('manage') });
   if (!start) return;
   baseUrl = start.baseUrl;
   openCustomers = start.openCustomers;
   me = await api('me');
+  $('home').href = $('public').href = baseUrl + '/';
+  $('customersLink').href = baseUrl + '/hub/customers/';
+  $('mine').href = $('name').href = baseUrl + '/hub/mine/';
+  $('name').textContent = (me.name || '발표자') + ' · 로그인됨';
+  $('name').title = '내 발표자료';
+  $('logout').hidden = false;
+  $(page === 'customers' ? 'customersLink' : page).setAttribute('aria-current', 'page');
+  const header = document.querySelector('header');
+  header.hidden = false;
+  if (page === 'public') {
+    new ResizeObserver(() => {
+      window.parent.postMessage({ type: 'header', height: header.offsetHeight }, baseUrl);
+    }).observe(header);
+    return;
+  }
+  if (page === 'customers') return showLibrary(baseUrl);
   try {
     for (const [slug, rev] of JSON.parse(sessionStorage.getItem('cleanup:' + me.sub) || '[]')) {
       if (typeof slug === 'string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug) &&
           Number.isSafeInteger(rev) && rev > 0) pendingCleanup.set(slug, rev);
     }
   } catch { /* Ignore an unreadable tab-local retry list. */ }
-  $('name').textContent = me.name;
-  $('home').href = baseUrl;
-  $('logout').hidden = false;
   await loadDashboard();
 });
 

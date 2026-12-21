@@ -3,6 +3,7 @@ import type { LambdaFunctionURLEvent, LambdaFunctionURLResult } from 'aws-lambda
 import { createSession, deleteSession } from './remote.js';
 import { requireCaller } from './auth.js';
 import { getDraft, preview, previewPath, publishDraft, publishPath, restoreVersion, saveDraft, savePathDraft, workspace } from './workspace.js';
+import { customerLibrary } from './customer-library.js';
 import { putLogo, deleteCustomer, getCustomerCatalog, getCustomers, putCustomer } from './customers.js';
 import {
   createDeck,
@@ -48,6 +49,7 @@ export const routes: Route[] = [
   { method: 'POST', path: '/api/v1/drafts/{slug}/publish', run: publishDraft },
   { method: 'POST', path: '/api/v1/decks/{slug}/restore', run: restoreVersion },
   { method: 'PUT', path: '/api/v1/admin/customers/{customer}/logo', run: putLogo },
+  { method: 'GET', path: '/api/v1/customer-library', run: customerLibrary },
   { method: 'GET', path: '/api/v1/me', run: getMe },
   { method: 'POST', path: '/api/v1/decks', run: createDeck },
   { method: 'GET', path: '/api/v1/decks/{slug}', run: getDeckDetail },

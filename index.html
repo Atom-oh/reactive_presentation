@@ -252,7 +252,7 @@
     if (location.hash === '#customers') location.replace('/hub/mine/#customers');
     const login = document.getElementById('login');
     // Also retire pre-migration workers for visitors who only open the public hub.
-    if (navigator.serviceWorker) {
+    if (location.hostname === 'presentation.atomai.click' && navigator.serviceWorker) {
       navigator.serviceWorker.getRegistrations()
         .then(registrations => Promise.all(registrations.map(registration => registration.unregister())))
         .catch(() => { /* The isolated account page checks independently before sign-in. */ });

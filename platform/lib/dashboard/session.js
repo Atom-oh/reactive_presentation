@@ -123,6 +123,7 @@ export function retryLogin() {
 }
 
 export function notifyHub(type, url) {
+  if (!config) return location.reload();
   window.parent.postMessage({ type, url }, config.baseUrl);
 }
 let config;

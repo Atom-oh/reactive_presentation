@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { App } from 'aws-cdk-lib';
-import { Match, Template } from 'aws-cdk-lib/assertions';
+import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { fetchMacInstaller } from '../lib/mac-installer.js';
 import { PlatformStack } from '../lib/platform-stack.js';
@@ -22,7 +22,7 @@ function synth(context: Record<string, string>) {
   const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   try {
     const stack = new PlatformStack(app, 'Test', { env: { region: 'ap-northeast-2' } });
-    return { app, template: Template.fromStack(stack) };
+    return { app, stack, template: Template.fromStack(stack) };
   } finally {
     stderr.mockRestore();
   }
@@ -300,7 +300,7 @@ describe('PlatformStack', () => {
     );
     expect(env.USER_POOL_ID).toBe('ap-northeast-2_TEST');
     expect(env.BASE_URL).toBe('https://presentation.atomai.click');
-    expect(env.PASSWORD_VIEW_DENY).toBe('demo@atomai.click');
+    expect(env.PASSWORD_VIEW_DENY).toBe('demo@atomai.click,d4a80dfc-5071-7081-26ba-fa037d655bdd');
     // A distribution reference here would be a dependency cycle (R6).
     expect(JSON.stringify(env)).not.toContain('Distribution');
   });
@@ -312,6 +312,9 @@ describe('PlatformStack', () => {
       Environment: { Variables: Match.objectLike({ PASSWORD_VIEW_DENY: 'demo@atomai.click,' + sub }) },
     });
     expect(() => synth({ ...CONTEXT, passwordViewDeny: 'demo' })).toThrow(/neither an email nor a Cognito sub/);
+    const emailOnly = synth({ ...CONTEXT, passwordViewDeny: 'guest@x.io' });
+    Annotations.fromStack(emailOnly.stack).hasWarning('*', Match.stringLikeRegexp('no Cognito sub'));
+    Annotations.fromStack(synth(CONTEXT).stack).hasNoWarning('*', Match.stringLikeRegexp('no Cognito sub'));
   }, 180_000);
 
   it('passes PUBLISHER_GROUP and baseUrl from context', () => {

@@ -24,8 +24,9 @@ describe('parseDenyList', () => {
 });
 
 describe('canViewPasswords', () => {
-  it('denies the shared demo account by default, in any case and with stray spaces', () => {
+  it('denies the shared demo account by default, in any case and with stray spaces, and by sub', () => {
     expect(canViewPasswords(caller('demo@atomai.click'))).toBe(false);
+    expect(canViewPasswords(caller('changed@else.where', 'd4a80dfc-5071-7081-26ba-fa037d655bdd'))).toBe(false);
     expect(canViewPasswords(caller(' DEMO@AtomAI.click '))).toBe(false);
     expect(canViewPasswords(caller('someone@atomai.click'))).toBe(true);
     expect(canViewPasswords(caller(''))).toBe(true);

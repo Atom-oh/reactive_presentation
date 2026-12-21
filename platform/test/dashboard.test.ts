@@ -99,6 +99,17 @@ describe('isolated dashboard sessions', () => {
     vi.unstubAllGlobals();
   });
 
+  it('restores only same-origin hub, shared slide and customer URLs', async () => {
+    const { returnPath } = await import(dashboard + 'session.js');
+    for (const path of ['/?folder=cloud#list', '/index.html?folder=', '/demo/?present=1#slide-5', '/acme/demo/']) {
+      expect(returnPath(path, origin)).toBe(path);
+    }
+    for (const path of [null, 'https://outside.example/', '//outside.example', '/\\outside.example',
+      '/x/..//outside.example', '/hub/signin/', '/hub/auth/', '/login/']) {
+      expect(returnPath(path, origin)).toBe('/');
+    }
+  });
+
   it('keeps anonymous public visits passive and rejects private frames without browser isolation', async () => {
     vi.resetModules();
     vi.stubGlobal('window', { parent, top: parent, crossOriginIsolated: false });

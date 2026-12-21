@@ -648,7 +648,8 @@ async function logoChange(logo) {
 }
 
 on('login', () => {
-  notifyHub('reload', '/');
+  if (page === 'auth' || page === 'signin') notifyHub('route', '/hub/signin/');
+  else notifyHub('retry');
 });
 on('logout', async () => {
   if (!await leaveEditor()) return;
@@ -821,7 +822,7 @@ window.addEventListener('storage', () => {
   if (hasSession()) return;
   if (dirty) sessionStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
   dirty = false;
-  notifyHub('reload', '/');
+  notifyHub(page === 'public' || !localStorage.getItem('remarp.session.v1') ? 'reload' : 'retry');
 });
 window.onbeforeunload = event => { if (dirty) event.preventDefault(); };
 window.onpageshow = event => { if (event.persisted) location.reload(); };
@@ -836,7 +837,7 @@ run(async () => {
     return;
   }
   if (page === 'public') document.querySelector('main').hidden = true;
-  const start = await initialize({ page, manage: params.has('manage') });
+  const start = await initialize({ page, manage: params.has('manage'), returnTo: params.get('returnTo') });
   if (!start) return;
   baseUrl = start.baseUrl;
   openCustomers = start.openCustomers;
@@ -844,19 +845,26 @@ run(async () => {
   $('home').href = $('public').href = baseUrl + '/';
   $('customersLink').href = baseUrl + '/hub/customers/';
   $('mine').href = $('name').href = baseUrl + '/hub/mine/';
-  $('name').textContent = (me.name || '발표자') + ' · 로그인됨';
+  $('name').textContent = (me.name || '발표자') + ' (로그인됨)';
   $('name').title = '내 발표자료';
-  $('logout').hidden = false;
+  $('logout').hidden = page === 'public';
   $(page === 'customers' ? 'customersLink' : page).setAttribute('aria-current', 'page');
   const header = document.querySelector('header');
   header.hidden = false;
   if (page === 'public') {
+    const signOut = document.createElement('a');
+    signOut.href = baseUrl + '/hub/mine/#logout';
+    signOut.target = '_top';
+    signOut.className = 'button';
+    signOut.textContent = '로그아웃';
+    $('logout').after(signOut);
     new ResizeObserver(() => {
       window.parent.postMessage({ type: 'header', height: header.offsetHeight }, baseUrl);
     }).observe(header);
     return;
   }
   if (page === 'customers') return showLibrary(baseUrl);
+  if (params.has('logout') && await ask('로그아웃할까요?')) return logout();
   try {
     for (const [slug, rev] of JSON.parse(sessionStorage.getItem('cleanup:' + me.sub) || '[]')) {
       if (typeof slug === 'string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug) &&

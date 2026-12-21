@@ -438,8 +438,16 @@ describe('isolated web publisher', () => {
     }
     expect(client.Properties.AllowedOAuthFlows).toEqual(['code']);
     expect(client.Properties.GenerateSecret).toBe(false);
-    expect(client.Properties.CallbackURLs).toEqual(['https://presentation.atomai.click/hub/auth/']);
-    expect(client.Properties.LogoutURLs).toEqual(['https://presentation.atomai.click/']);
+    expect(client.Properties.CallbackURLs[0]).toBe('https://presentation.atomai.click/hub/auth/');
+    expect(client.Properties.LogoutURLs[0]).toBe('https://presentation.atomai.click/');
+    for (const [urls, path] of [
+      [client.Properties.CallbackURLs, '/index.html'],
+      [client.Properties.LogoutURLs, '/signed-out.html'],
+    ]) {
+      expect(urls).toHaveLength(2);
+      expect(JSON.stringify(urls[1])).toContain(web);
+      expect(JSON.stringify(urls[1])).toContain(path);
+    }
     const [, security] = resource('AWS::CloudFront::ResponseHeadersPolicy', 'WebSecurity');
     expect(JSON.stringify(security)).toContain('frame-ancestors https://presentation.atomai.click;');
     const [, cors] = resource('AWS::CloudFront::ResponseHeadersPolicy', 'WebApiCors');

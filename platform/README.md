@@ -98,6 +98,12 @@ The public catalog at `/` and the account pages at `/hub/customers/` and `/hub/m
 share the same header. The old `/login/` bookmark opens `/hub/mine/`. The Mac link
 `/#customers` and the old Web distribution root with `#customers` open customer management.
 The public login link starts Cognito at `/hub/signin/` and returns through `/hub/auth/`.
+The initiating tab stores the same-origin path, query and fragment with its PKCE flow.
+The web client keeps its legacy CloudFront callback and logout URLs for open tabs.
+New sessions return to the initiating URL and sign out to `/`. Use a browser supporting
+COOP and COEP. The callback relies on the browser enforcing these policies to separate
+its browsing context from published pages. The Mac client uses `remarp://auth/callback`
+and `remarp://auth/signout`.
 Set baseUrl to the staging content origin before testing. Invalidate the public root,
 `/index.html`, `/login/`, `/login/index.html`, `/config.json` and `/hub/*` after rollout.
 

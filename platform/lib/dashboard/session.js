@@ -135,6 +135,19 @@ async function exchange(params, nonce, previous) {
   });
 }
 
+// Keep the original URL tab-local alongside OAuth state, including folder queries and slide fragments.
+export function returnPath(value, origin) {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return '/';
+  try {
+    const target = new URL(value, origin);
+    if (target.origin !== origin || target.pathname.startsWith('//') ||
+        /^\/(login|hub\/(auth|signin))(\/|$)/.test(target.pathname)) return '/';
+    return target.pathname + target.search + target.hash;
+  } catch {
+    return '/';
+  }
+}
+
 export async function initialize(portal) {
   config = await (await fetch('/web.json', { cache: 'no-store' })).json();
   // Only an isolated, top-level hub shell can delegate this browser capability.
@@ -166,11 +179,11 @@ export async function initialize(portal) {
     await exchange({
       grant_type: 'authorization_code', code: query.get('code'), redirect_uri: callback, code_verifier: flow.verifier,
     }, flow.nonce);
-    return notifyHub('route', flow.destination);
+    return notifyHub('route', returnPath(flow.destination, config.baseUrl));
   }
   session = readSession();
   if (portal.page === 'public' && !session) return;
-  const destination = portal.page === 'signin' ? '/' :
+  const destination = portal.page === 'signin' ? returnPath(portal.returnTo, config.baseUrl) :
     portal.page === 'customers' ? '/hub/customers/' : '/hub/mine/' + (portal.manage ? '#customers' : '');
   if (!session) return login(destination);
   if (portal.page === 'signin') return notifyHub('route', destination);

@@ -129,8 +129,9 @@ export class PlatformStack extends Stack {
       oAuth: {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
-        callbackUrls: [`${baseUrl}/hub/auth/`],
-        logoutUrls: [`${baseUrl}/`],
+        // Keep the previous web client URLs during the transition for already-open tabs.
+        callbackUrls: [`${baseUrl}/hub/auth/`, `${webOrigin}/index.html`],
+        logoutUrls: [`${baseUrl}/`, `${webOrigin}/signed-out.html`],
       },
       supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.COGNITO],
       enableTokenRevocation: true,

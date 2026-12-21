@@ -228,6 +228,13 @@
 
   <script type="module">
     if (location.hash === '#customers') location.replace('/hub/mine/#customers');
+    const login = document.getElementById('login');
+    function updateLogin() {
+      const here = location.pathname + location.search + location.hash;
+      login.href = '/hub/signin/#' + new URLSearchParams({ returnTo: here });
+    }
+    updateLogin();
+    window.addEventListener('hashchange', updateLogin);
     // Only the account frame can read the session. Keep the static header usable offline.
     const config = await fetch('/config.json').then(r => r.ok ? r.json() : null).catch(() => null);
     if (config?.accountOrigin) {
@@ -244,10 +251,6 @@
           frame.style.height = event.data.height + 'px';
         }
         if (event.data?.type === 'reload') location.reload();
-        if (event.data?.type === 'logout') {
-          const url = new URL(event.data.url);
-          if (url.origin === 'https://' + config.authDomain && url.pathname === '/logout') location.replace(url);
-        }
       });
       header.after(frame);
     }

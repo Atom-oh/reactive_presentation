@@ -18,8 +18,13 @@
     const page = location.pathname.split('/')[2];
     const params = new URLSearchParams({ page });
     let callback = page === 'auth' ? location.search : '';
+    if (page === 'signin') {
+      const requested = new URLSearchParams(location.hash.slice(1)).get('returnTo');
+      if (requested) params.set('returnTo', requested);
+    }
     if (location.hash === '#customers') params.set('manage', '1');
-    history.replaceState(null, '', '/hub/' + page + '/');
+    if (location.hash === '#logout') params.set('logout', '1');
+    if (page === 'signin' || page === 'auth') history.replaceState(null, '', location.pathname);
     if (page === 'mine') document.title = '내 발표자료 / Reactive Presentations';
     if (page === 'customers') document.title = '고객 전용 자료 / Reactive Presentations';
 
@@ -40,8 +45,11 @@
           return;
         }
         if (type === 'reload') return location.replace('/');
-        if (type === 'route' && ['/', '/hub/mine/', '/hub/mine/#customers', '/hub/customers/'].includes(url)) {
-          return location.replace(url);
+        if (type === 'retry') return location.reload();
+        if (type === 'route' && typeof url === 'string' && url.startsWith('/')) {
+          const destination = new URL(url, location.origin);
+          if (destination.origin === location.origin) location.replace(destination.href);
+          return;
         }
         if (type === 'authorize' || type === 'logout') {
           const target = new URL(url);

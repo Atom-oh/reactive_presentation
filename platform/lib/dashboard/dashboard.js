@@ -104,8 +104,9 @@ function syncPasswordMode() {
   if (!manual) $('password').value = '';
 }
 
+// Without an action the card is plain text, so keyboards and screen readers get no dead button.
 function card(parent, label, title, detail, action, status = '') {
-  const button = document.createElement('button');
+  const button = document.createElement(action ? 'button' : 'div');
   button.className = 'card';
   if (status) button.classList.add(status);
   for (const [tag, text] of [['small', label], ['h3', title], ['p', detail]]) {
@@ -113,7 +114,7 @@ function card(parent, label, title, detail, action, status = '') {
     el.textContent = text;
     button.append(el);
   }
-  button.onclick = () => run(action);
+  if (action) button.onclick = () => run(action);
   $(parent).append(button);
 }
 
@@ -199,7 +200,7 @@ async function refreshList() {
     // A denied non-admin has nothing to open, so the row is not presented as a button target.
     const state = canViewPasswords ? { stored: 'published', reset_required: 'pending' }[customer.password] ?? ''
       : me.isAdmin ? '' : 'locked';
-    card('clients', passwordLabel(customer), '/' + customer.name + '/', '자료 ' + customer.decks + '개', async () => {
+    card('clients', passwordLabel(customer), '/' + customer.name + '/', '자료 ' + customer.decks + '개', state === 'locked' ? null : async () => {
       if (me.isAdmin) {
         clearMotion();
         $('customer').value = $('logoClient').value = customer.name;
@@ -771,7 +772,11 @@ on('passwordForm', async () => {
     error.message += stepWarnings(error.body?.warnings);
     throw error;
   }
-  if (result.password) showRevealed(name, result.password, '새 비밀번호입니다. 고객에게 전달하세요. 고객 목록에서 다시 확인할 수 있습니다.');
+  // An admin on the view deny list gets the new password here but cannot open it again later.
+  if (result.password) {
+    if (canViewPasswords) showRevealed(name, result.password, '새 비밀번호입니다. 고객에게 전달하세요. 고객 목록에서 다시 확인할 수 있습니다.');
+    else showRevealed(name, result.password, '새 비밀번호입니다. 이 계정은 나중에 다시 볼 수 없으니 지금 복사해 고객에게 전달하세요.', false);
+  }
   try {
     await refreshList();
   } catch {

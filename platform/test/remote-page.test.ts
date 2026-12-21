@@ -46,6 +46,8 @@ async function phone() {
   const buttons = ['go', 'prev', 'first', 'black', 'timer'].map(element);
   element('go').setAttribute('data-c', 'next');
   element('prev').setAttribute('data-c', 'prev');
+  element('first').setAttribute('data-c', 'first');
+  element('black').setAttribute('data-c', 'blackout');
   element('noteText').parentElement = element('notes');
   const document = {
     getElementById: element, addEventListener: vi.fn(),
@@ -53,9 +55,10 @@ async function phone() {
     createTextNode: vi.fn(), createElement: () => new Element(),
     scrollingElement: element('page'),
   };
+  const vibrate = vi.fn();
   runInNewContext(script, {
     location: { hash: '#' + hash }, history: { replaceState: vi.fn() }, document,
-    navigator: { userAgent: 'Android' }, URLSearchParams, TextEncoder, TextDecoder,
+    navigator: { userAgent: 'Android', vibrate }, URLSearchParams, TextEncoder, TextDecoder,
     atob, btoa, crypto: webcrypto, setInterval: vi.fn(), setTimeout: vi.fn(), clearTimeout: vi.fn(),
     WebSocket: class { constructor() { return socket; } },
     getComputedStyle: (node: Element) => ({ overflowY: node === element('notes') ? 'auto' : 'visible' }),
@@ -94,8 +97,46 @@ async function phone() {
     page.scrollTop += scroll;
     card.dispatchEvent(Object.assign(new Event('touchend'), { changedTouches: [{ clientX: 200 + dx, clientY: 300 + dy }] }));
   };
-  return { device, element, buttons, receive, sent, state, tap, commands, swipe };
+  return { device, element, buttons, receive, sent, state, tap, commands, swipe, vibrate };
 }
+
+it.each(['touch', 'mouse'])('rejects %s presses across waiting and reconnect without swallowing the next activation', async pointerType => {
+  const { buttons, state, receive, sent, commands, vibrate } = await phone();
+  const down = (button: EventTarget) => button.dispatchEvent(Object.assign(new Event('pointerdown'), {
+    pointerType, isPrimary: true, button: 0,
+  }));
+  const click = (button: EventTarget, detail = 1) => button.dispatchEvent(Object.assign(new Event('click'), { detail }));
+  let seq = 1;
+  const expected: string[] = [];
+  for (const button of buttons) {
+    state(++seq, { total: 0 });
+    await vi.waitFor(() => expect(button.disabled).toBe(true));
+    down(button);
+    state(++seq, { total: 2, index: 0 });
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    click(button);
+
+    down(button);
+    receive({ op: 'offline' });
+    await vi.waitFor(() => expect(button.disabled).toBe(true));
+    state(++seq, { total: 2, index: 0 });
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    click(button);
+    down(button);
+    button.dispatchEvent(new Event('pointercancel'));
+    click(button);
+    expect(vibrate).toHaveBeenCalledTimes(expected.length);
+
+    for (const detail of [1, 0]) {
+      if (detail) down(button);
+      click(button, detail);
+      expected.push(button.getAttribute('data-c') ?? 'pause');
+      await vi.waitFor(() => expect(commands()).toEqual(expected));
+      receive({ op: 'ack', seq: sent.at(-1) });
+    }
+  }
+  expect(vibrate).toHaveBeenCalledTimes(expected.length);
+});
 
 it('clears presenter content and queued commands while paired before Play, then resumes on the same socket', async () => {
   const { buttons, element, state, receive, commands, swipe, tap, sent } = await phone();

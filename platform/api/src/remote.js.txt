@@ -19,13 +19,17 @@
   let lastMessage = 0, lastPing = 0, lastHello = 0, nextSeq = 0, stateSeq = 0, highest = 0;
   let expiresAt = Date.now() + 14400000, connected = false, enabled = false;
   let state = null, baseElapsed = 0, receivedAt = 0;
+  let pressedButton = null;
   const seen = new Set(), images = new Map();
 
   function status(text, terminal = false) {
     connected = !text;
     const waiting = connected && !state;
     enabled = connected && !waiting;
-    if (!enabled) sx = null;
+    if (!enabled) {
+      sx = null;
+      pressedButton = null;
+    }
     $('request').textContent = '';
     const banner = waiting ? 'Mac에 연결되었습니다. 발표 시작을 기다리는 중입니다. Mac에서 ▶를 누르세요.' : text;
     if ($('banner').textContent !== banner) $('banner').textContent = banner;
@@ -296,10 +300,23 @@
     tickTimer();
   }
 
-  document.querySelectorAll('button[data-c]').forEach(function (b) {
-    b.addEventListener('click', function () { send(b.getAttribute('data-c')); requestWake(); });
+  document.querySelectorAll('button').forEach(function (button) {
+    button.addEventListener('pointerdown', event => {
+      pressedButton = enabled && event.isPrimary && event.button === 0 ? button : null;
+    });
+    button.addEventListener('pointercancel', () => { pressedButton = null; });
+    button.addEventListener('click', event => {
+      // A disabled button can become enabled between press and release.
+      // Keyboard and assistive activations have no pointer press (detail 0).
+      if (event.detail > 0) {
+        const startedHere = pressedButton === button;
+        pressedButton = null;
+        if (!startedHere) return;
+      }
+      send(button === $('timer') ? 'pause' : button.getAttribute('data-c'));
+      requestWake();
+    });
   });
-  $('timer').addEventListener('click', function () { send('pause'); });
 
   // Down advances a step, up reverses it. Keep the horizontal gestures too.
   // Long notes and keywords own vertical drags even at either scroll boundary.

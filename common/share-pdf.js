@@ -43,7 +43,7 @@ window.sharePDF = async function sharePDF(entry) {
     });
     if (preview.closed) throw Error();
     const doc = source.contentDocument;
-    if (!doc || doc.querySelector('#gate-form, input[type=password]')) throw Error();
+    if (!doc || doc.querySelector('#gate-form')) throw Error();
     return doc;
   }
 
@@ -71,9 +71,14 @@ window.sharePDF = async function sharePDF(entry) {
     base.href = doc.baseURI;
     print.head.append(base);
     const styles = Array.from(doc.head.querySelectorAll('style,link[rel=stylesheet]'), node => {
+      if (node.media.trim().toLowerCase() === 'print') return;
       const copy = print.importNode(node, true);
-      const ready = copy.tagName === 'LINK' && new Promise(resolve => {
-        copy.onload = copy.onerror = resolve;
+      const ready = copy.tagName === 'LINK' && new Promise((resolve, reject) => {
+        const timeout = setTimeout(reject, 45000);
+        copy.onload = copy.onerror = () => {
+          clearTimeout(timeout);
+          resolve();
+        };
       });
       print.head.append(copy);
       return ready;
@@ -96,7 +101,6 @@ window.sharePDF = async function sharePDF(entry) {
       canvas.replaceWith(bitmap);
     });
     copy.querySelectorAll(excluded).forEach(node => node.remove());
-    copy.querySelectorAll('a').forEach(link => link.removeAttribute('href'));
     copy.querySelectorAll('img').forEach(image => image.loading = 'eager');
     if (isSlide) {
       let root = copy;
@@ -112,6 +116,11 @@ window.sharePDF = async function sharePDF(entry) {
     } else {
       print.body.append(copy);
     }
+    // SVG anchors can carry both the current and legacy link attributes.
+    print.body.querySelectorAll('a, area').forEach(link => {
+      link.removeAttribute('href');
+      link.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+    });
     style(print, `
       * { print-color-adjust: exact !important; animation: none !important; transition: none !important }
       html, body { margin: 0 !important; padding: 0 !important; display: block !important }
@@ -185,6 +194,7 @@ window.sharePDF = async function sharePDF(entry) {
     if (url.origin !== location.origin) throw Error();
     url.hash = url.search = '';
     const doc = await load(url);
+    output.title = doc.title.trim() || output.title;
     const directory = new URL('.', url).href;
     const blocks = new Set();
     if (!doc.querySelector('.slide')) {

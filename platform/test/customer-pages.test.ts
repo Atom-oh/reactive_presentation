@@ -234,6 +234,7 @@ describe('customer.html', () => {
   });
 
   it('fetches catalog.json without the cache and renders cards as text', async () => {
+    vi.stubGlobal('sharePDF', vi.fn());
     const storage = new Map([
       ['rp_list_reload_acme', '1'],
       ['rp_gate_tried_acme', '1'],
@@ -296,6 +297,7 @@ describe('customer.html', () => {
   );
 
   it('brands the page from logo metadata and links the raw slug and entry, not the cleaned title', async () => {
+    vi.stubGlobal('sharePDF', vi.fn());
     vi.stubGlobal('fetch', async (url: string) => Response.json(url === 'logo.json'
       ? { displayName: '예시기업', poster: 'data:image/png;base64,AA==' }
       : [

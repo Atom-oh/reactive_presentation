@@ -539,6 +539,7 @@
   const resultCount = document.getElementById('resultCount');
 
   function addPDF(card) {
+    if (typeof window.sharePDF !== 'function') return;
     const actions = card.querySelector('.card-export') || document.createElement('div');
     actions.className = 'card-export';
     const pdf = document.createElement('button');

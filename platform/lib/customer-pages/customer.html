@@ -280,10 +280,12 @@
     meta.appendChild(date);
     if (typeof entry.duration === 'number') meta.appendChild(textElement('span', 'duration', entry.duration + '분'));
     a.appendChild(meta);
-    var pdf = textElement('button', 'pdf', 'PDF로 저장');
-    pdf.onclick = function () { sharePDF(a.href); };
     card.appendChild(a);
-    card.appendChild(pdf);
+    if (typeof sharePDF === 'function') {
+      var pdf = textElement('button', 'pdf', 'PDF로 저장');
+      pdf.onclick = function () { sharePDF(a.href); };
+      card.appendChild(pdf);
+    }
     decks.appendChild(card);
     return function formatFileName() {
       var shown = deckTitle(entry);

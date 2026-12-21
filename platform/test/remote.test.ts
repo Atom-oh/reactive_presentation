@@ -157,25 +157,66 @@ describe('CloudFront origin header', () => {
   const SECRET = 'S'.repeat(64);
   const connect = (headers: Record<string, string>) => socket({ isBase64Encoded: false, requestContext: { routeKey: '$connect', connectionId: 'test' }, headers });
   const log = vi.spyOn(console, 'log');
+  const notFound = () => Object.assign(new Error('no version'), { name: 'ResourceNotFoundException' });
+  // Secrets Manager staging labels: AWSPREVIOUS exists only after a rotation.
+  function versions(current: string, previous?: string) {
+    secrets.reset();
+    secrets.on(GetSecretValueCommand, { VersionStage: 'AWSCURRENT' }).resolves({ SecretString: current });
+    if (previous) secrets.on(GetSecretValueCommand, { VersionStage: 'AWSPREVIOUS' }).resolves({ SecretString: previous });
+    else secrets.on(GetSecretValueCommand, { VersionStage: 'AWSPREVIOUS' }).rejects(notFound());
+  }
+  const reads = (stage: string) => secrets.commandCalls(GetSecretValueCommand).filter(c => c.args[0].input.VersionStage === stage).length;
   beforeEach(() => {
     resetEdgeCache();
-    secrets.reset();
-    secrets.on(GetSecretValueCommand).resolves({ SecretString: SECRET });
+    versions(SECRET);
     vi.stubEnv('REMOTE_EDGE_SECRET', 'arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:edge');
     log.mockClear();
   });
+  afterEach(() => { vi.useRealTimers(); });
   afterAll(() => { secrets.restore(); log.mockRestore(); });
 
   it('admits the right header, refuses a wrong one and never logs either', async () => {
     expect((await connect({ 'x-remarp-edge': SECRET, origin: 'https://deck.example' })).statusCode).toBe(200);
     expect((await connect({ 'X-Remarp-Edge': SECRET })).statusCode).toBe(200);
+    // A match never reads the previous value.
+    expect(reads('AWSPREVIOUS')).toBe(0);
     expect((await connect({ 'x-remarp-edge': SECRET.slice(1) + 'T' })).statusCode).toBe(403);
     expect((await connect({ 'x-remarp-edge': SECRET + 'S' })).statusCode).toBe(403);
     expect((await connect({ 'x-remarp-edge': '' })).statusCode).toBe(403);
     // A valid header does not excuse a foreign page.
     expect((await connect({ 'x-remarp-edge': SECRET, origin: 'https://evil.example' })).statusCode).toBe(403);
-    expect(secrets.commandCalls(GetSecretValueCommand)).toHaveLength(1);
+    // Both labels are cached, including a missing AWSPREVIOUS.
+    expect([reads('AWSCURRENT'), reads('AWSPREVIOUS')]).toEqual([1, 1]);
     expect(JSON.stringify(log.mock.calls)).not.toContain(SECRET.slice(0, 16));
+  });
+
+  it('keeps sockets admitted through a rotation and refuses the old value once it is retired', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const OLD = SECRET, NEW = 'N'.repeat(64), later = () => vi.setSystemTime(Date.now() + 5 * 60_000 + 1);
+    expect((await connect({ 'x-remarp-edge': OLD })).statusCode).toBe(200);
+    // 1. put-secret-value: AWSCURRENT=NEW, AWSPREVIOUS=OLD. CloudFront still sends OLD.
+    versions(NEW, OLD);
+    expect((await connect({ 'x-remarp-edge': OLD })).statusCode).toBe(200);
+    later();
+    expect((await connect({ 'x-remarp-edge': OLD })).statusCode).toBe(200);
+    // 2. The deploy with the new pinned version reaches the edge locations one by one.
+    expect((await connect({ 'x-remarp-edge': NEW })).statusCode).toBe(200);
+    expect((await connect({ 'x-remarp-edge': 'X'.repeat(64) })).statusCode).toBe(403);
+    // 3. Retire OLD (remove the AWSPREVIOUS label). Refused once the cache expires.
+    versions(NEW);
+    later();
+    expect((await connect({ 'x-remarp-edge': OLD })).statusCode).toBe(403);
+    expect((await connect({ 'x-remarp-edge': NEW })).statusCode).toBe(200);
+  });
+
+  it('answers 503 when the previous value is unreadable, without blocking the current one', async () => {
+    secrets.reset();
+    secrets.on(GetSecretValueCommand, { VersionStage: 'AWSCURRENT' }).resolves({ SecretString: SECRET });
+    secrets.on(GetSecretValueCommand, { VersionStage: 'AWSPREVIOUS' }).rejectsOnce(new Error('throttled')).rejects(notFound());
+    expect((await connect({ 'x-remarp-edge': 'X'.repeat(64) })).statusCode).toBe(503);
+    expect((await connect({ 'x-remarp-edge': SECRET })).statusCode).toBe(200);
+    // The failure was not cached: the next mismatch reads again and gets a plain 403.
+    expect((await connect({ 'x-remarp-edge': 'X'.repeat(64) })).statusCode).toBe(403);
   });
 
   it('counts direct execute-api sockets in phase 1 and refuses them once enforced', async () => {
@@ -187,7 +228,8 @@ describe('CloudFront origin header', () => {
   });
 
   it('refuses with 503 while the secret is unreadable and retries on the next socket', async () => {
-    secrets.on(GetSecretValueCommand).rejectsOnce(new Error('throttled')).resolves({ SecretString: SECRET });
+    secrets.reset();
+    secrets.on(GetSecretValueCommand, { VersionStage: 'AWSCURRENT' }).rejectsOnce(new Error('throttled')).resolves({ SecretString: SECRET });
     expect((await connect({ 'x-remarp-edge': SECRET })).statusCode).toBe(503);
     expect((await connect({ 'x-remarp-edge': SECRET })).statusCode).toBe(200);
   });

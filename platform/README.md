@@ -75,12 +75,7 @@ Review `tools/remarp-mac/scripts/install-personal.sh` in Atom-oh/oh-my-cloud-ski
 -c macInstallerCommit="${REVIEWED_COMMIT:?}" -c macInstallerSha256="${REVIEWED_SHA256:?}"
 ```
 
-Once the relay rollout below has reached step 1b or 2a, append its flags to the same commands every time. A deploy that omits them reverts to the previous step. After 2b, that revert is an outage.
-
-```bash
--c remoteRelayEdgeUrls=true        # from step 1b
--c remoteRelayEnforceEdge=true     # from step 2a
-```
+The relay rollout step is not a command-line flag. It lives in `platform/cdk.json` as `remoteRelayStage` (`paths`, `urls` or `enforce`), so every synth, diff and deploy from a checkout uses the committed step. Change it only in a reviewed commit. Synthesis fails on a missing or unknown step, on the retired `remoteRelayEdgeUrls`/`remoteRelayEnforceEdge` flags, and on the production alias without an explicit `remoteRelay=true` (or `false` to remove the relay on purpose). A command-line `-c remoteRelayStage=…` overrides the file and is meant only for a rollback deploy, which the next commit must then record.
 
 Synthesis uses curl to fetch the fixed raw GitHub path at the full 40-character commit. Both pins use lowercase hex. A partial pair, failed download, empty file or SHA-256 mismatch stops synthesis before deployment. The verified bytes go to a private S3 bucket under a digest prefix before CloudFront switches origins. The exact HTTPS path serves plain text directly with caching disabled and `Cache-Control: no-store`. A missing object returns 404.
 
@@ -409,8 +404,10 @@ answered a ping through CloudFront in the scratch check.
 
 API Gateway has no OAC. CloudFront adds `x-remarp-edge` to every socket request
 from the generated secret (a CloudFormation dynamic reference, never a literal
-in the template). `$connect` reads the secret at runtime, caches it for five
-minutes and compares in constant time. A wrong header is refused. A missing
+in the template). `$connect` reads the `AWSCURRENT` value at runtime, caches it
+for five minutes and compares in constant time. Only on a mismatch does it also
+read and cache `AWSPREVIOUS`, so a rotation never refuses the value CloudFront is
+still sending. A wrong header is refused, and an unreadable secret answers 503. A missing
 header means the client reached execute-api directly. The relay logs only an
 embedded metric `Remarp/Relay Connect` with `Path=Edge|Direct`, never headers.
 Browser sockets must also come from `REMOTE_ORIGINS`: the platform origin, and
@@ -431,36 +428,74 @@ fragment. It sends no `Origin` and no custom header, and its Info.plist has no
 host exception. The server therefore moves every new room. A room keeps the
 URLs it was created with for up to four hours, including reconnects.
 
-1. **1a: add the paths.** Deploy with the existing production context. URLs
+1. **1a: add the paths** (`remoteRelayStage: "paths"`, committed). Deploy with the existing production context. URLs
    handed out stay on execute-api. Verify `curl -sSI https://presentation.atomai.click/relay/`
    (200, the CSP `connect-src` is still the execute-api URL),
    `/relay/index.html` (404), and a socket upgrade on `/relay/ws`. Check the
    `Connect` metric shows `Path=Edge` for that socket.
-2. **1b: hand out the CloudFront URLs.** Add `-c remoteRelayEdgeUrls=true`.
-   Only the Lambda environments change. New rooms get
+2. **1b: hand out the CloudFront URLs.** A separate reviewed commit sets
+   `remoteRelayStage` to `"urls"` in `cdk.json`. Only the Lambda environments change. New rooms get
    `wss://presentation.atomai.click/relay/ws` and
    `https://presentation.atomai.click/relay/`. Existing rooms and old QR pages
    keep working on execute-api. Right after the flip, pair a real Mac 0.3.16
-   through a new QR and send a command. Roll back by removing the flag.
+   through a new QR and send a command. Roll back with a deploy using
+   `-c remoteRelayStage=paths`, then revert the commit.
    Doing 1a and 1b in one deploy could hand out URLs before CloudFront has the
    new behaviors, because the Lambda environment cannot depend on the
    distribution without a cycle.
 3. **2a: enforce, then switch the origin.** Wait until `Path=Direct` has stayed 0
-   for at least a day (rooms last four hours). Then add
-   `-c remoteRelayEnforceEdge=true`: sockets without the header and the legacy
-   page origin are refused. Phase 2 also removes the RemotePhone HTTP API. Before
+   for at least a day (rooms last four hours), and `Path=Edge` keeps arriving (a
+   silent metric is not proof). Then commit `remoteRelayStage: "enforce"`: sockets
+   without the header and the legacy page origin are refused. Phase 2 also removes the RemotePhone HTTP API. Before
    2b, add an API Gateway custom domain for the WebSocket API: a regional ACM
    certificate in ap-northeast-2, an API mapping for the `live` stage, and an
    alias record in the `atomai.click` zone. Then point the CloudFront origin and
    `REMOTE_CALLBACK` (`https://<domain>` with no stage path) at it.
 4. **2b: `disableExecuteApiEndpoint: true`.** Only after 2a is live, in a window
-   with no live rooms. Synthesis must refuse the disable without both flags above. The scratch check
+   with no live rooms. Synthesis must refuse the disable unless the stage is `enforce`. The scratch check
    showed that disabling the default endpoint immediately refuses new
    sockets through a CloudFront origin on the execute-api host. Frames on
    sockets already open stopped reaching the relay. The custom-domain origin is
    therefore not optional. The custom domain is still a regional endpoint that
    anyone can reach. The header enforcement from 2a is what limits it to
    CloudFront. 2b removes the second, unprotected name.
+
+#### Rotating the CloudFront header secret
+
+The distribution sends the secret version that was current at its first deploy,
+or the VersionId committed as `remoteRelayEdgeSecretVersion` in `cdk.json`.
+Changing only the secret's value changes nothing at the edge: CloudFormation
+resolves the reference again only when the reference itself changes. Rotate in
+this order. No step prints the value, and the `cloudfront get-distribution-config`
+output contains it, so do not save that output.
+
+1. Write a new value. The old one moves to `AWSPREVIOUS` and stays accepted.
+   ```bash
+   SECRET_ARN=$(aws cloudformation describe-stack-resources --stack-name RemarpPlatform \
+     --query "StackResources[?starts_with(LogicalResourceId,'RemoteEdgeSecret')].PhysicalResourceId" --output text)
+   # tr: --output text ends with a newline, and file:// keeps it in the value.
+   aws secretsmanager get-random-password --password-length 64 --exclude-punctuation --query RandomPassword --output text |
+     tr -d '\n' | aws secretsmanager put-secret-value --secret-id "$SECRET_ARN" --secret-string file:///dev/stdin --query VersionId --output text
+   ```
+2. Wait at least 6 minutes so every warm relay has re-read `AWSCURRENT`. A pairing
+   through `/relay/ws` must still succeed (CloudFront still sends the old value).
+3. Commit the printed VersionId as `remoteRelayEdgeSecretVersion` and deploy. Only
+   the distribution changes. Wait for `Deployed`, then pair through `/relay/ws` again.
+   While edge locations update, both values are accepted.
+4. Retire the old value: remove `AWSPREVIOUS` from the old version.
+   ```bash
+   OLD=$(aws secretsmanager list-secret-version-ids --secret-id "$SECRET_ARN" \
+     --query "Versions[?contains(VersionStages, 'AWSPREVIOUS')].VersionId | [0]" --output text)
+   [ -n "$OLD" ] && [ "$OLD" != None ] && aws secretsmanager update-secret-version-stage --secret-id "$SECRET_ARN" \
+     --version-stage AWSPREVIOUS --remove-from-version-id "$OLD"
+   ```
+   After 6 minutes the old value is refused, which is the point. A missing
+   `AWSPREVIOUS` is not an error.
+
+Never write another value before step 3 is deployed. Otherwise the version
+CloudFront sends is no longer `AWSCURRENT` or `AWSPREVIOUS`, and every socket
+through CloudFront gets 403. To recover, commit the current VersionId and
+deploy.
 
 #### Disconnect and delivery races
 

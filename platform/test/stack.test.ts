@@ -63,12 +63,12 @@ const deploymentTo = (prefix: string) => {
 
 describe('PlatformStack', () => {
   describe('phone relay', () => {
-    const PROD = { ...CONTEXT, baseUrl: 'https://presentation.atomai.click', remoteRelay: 'true' };
+    const PROD = { ...CONTEXT, baseUrl: 'https://presentation.atomai.click', remoteRelay: 'true', remoteRelayStage: 'paths' };
     let relay: Template;
     let edge: Template;
     beforeAll(() => {
       relay = synth(PROD).template;
-      edge = synth({ ...PROD, remoteRelayEdgeUrls: 'true' }).template;
+      edge = synth({ ...PROD, remoteRelayStage: 'urls' }).template;
     }, 360_000);
     const of = (t: Template, type: string) => Object.entries(t.toJSON().Resources as Record<string, Resource>).filter(([, r]) => r.Type === type);
     const fn = (t: Template, prefix: string) => of(t, 'AWS::Lambda::Function').filter(([id]) => id.startsWith(prefix)).map(([, r]) => r.Properties);
@@ -162,12 +162,38 @@ describe('PlatformStack', () => {
       expect(origins).toContain('RemotePhone');
     });
 
-    it('enforcement drops the legacy page origin and requires the CloudFront URLs', () => {
-      expect(() => synth({ ...PROD, remoteRelayEnforceEdge: 'true' })).toThrow(/remoteRelayEdgeUrls/);
-      const enforced = synth({ ...PROD, remoteRelayEdgeUrls: 'true', remoteRelayEnforceEdge: 'true' }).template;
+    it('enforcement drops the legacy page origin', () => {
+      const enforced = synth({ ...PROD, remoteRelayStage: 'enforce' }).template;
       const [vars] = fn(enforced, 'RemoteRelay').map(f => f.Environment.Variables);
       expect(vars.REMOTE_EDGE_ENFORCE).toBe('true');
       expect(vars.REMOTE_ORIGINS).toBe('https://presentation.atomai.click');
+      expect(fn(enforced, 'Api')[0].Environment.Variables.REMOTE_WS).toBe('wss://presentation.atomai.click/relay/ws');
+    }, 180_000);
+
+    it('takes the rollout step only from a known remoteRelayStage, committed in cdk.json', () => {
+      const committed = JSON.parse(readFileSync(new URL('../cdk.json', import.meta.url), 'utf8')).context;
+      expect(committed.remoteRelayStage).toBe('paths');
+      const { remoteRelayStage: _, ...missing } = PROD;
+      expect(() => synth(missing)).toThrow(/remoteRelayStage/);
+      expect(() => synth({ ...PROD, remoteRelayStage: 'url' })).toThrow(/paths, urls, enforce/);
+      // The retired per-step flags fail loudly instead of being ignored.
+      expect(() => synth({ ...PROD, remoteRelayEdgeUrls: 'true' })).toThrow(/replaced by remoteRelayStage/);
+      expect(() => synth({ ...PROD, remoteRelayEnforceEdge: 'true' })).toThrow(/replaced by remoteRelayStage/);
+      expect(() => synth({ ...PROD, remoteRelay: 'yes' })).toThrow(/true or false/);
+    });
+
+    it('pins the CloudFront header to a secret version only when one is committed', () => {
+      const header = (t: Template) => JSON.stringify(behavior(t, '/relay/ws').origin.OriginCustomHeaders[0].HeaderValue);
+      expect(header(relay)).toMatch(/:SecretString:::\}\}/);
+      const version = '0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b';
+      const pinned = synth({ ...PROD, remoteRelayEdgeSecretVersion: version }).template;
+      expect(header(pinned)).toContain(`:SecretString:::${version}}}`);
+      expect(() => synth({ ...PROD, remoteRelayEdgeSecretVersion: 'AWSCURRENT' })).toThrow(/VersionId/);
+      // Only the distribution changes: CloudFormation re-resolves the header, nothing else moves.
+      const before = relay.toJSON().Resources, after = pinned.toJSON().Resources;
+      const changed = Object.keys(after).filter(id => JSON.stringify(before[id]) !== JSON.stringify(after[id]));
+      expect(changed.every(id => id.startsWith('Cdn'))).toBe(true);
+      expect(changed.some(id => after[id].Type === 'AWS::CloudFront::Distribution')).toBe(true);
     }, 180_000);
 
     it('opens no network path and creates no VPC', () => {
@@ -188,7 +214,9 @@ describe('PlatformStack', () => {
       .toThrow(/us-east-1/);
     expect(() => synth({ ...CONTEXT, productionCertificateArn: arn, baseUrl: 'https://staging.example.com' }))
       .toThrow(/baseUrl/);
-    const production = synth({ ...CONTEXT, productionCertificateArn: arn }).template;
+    // The alias must state the relay: dropping the flag would plan its deletion.
+    expect(() => synth({ ...CONTEXT, productionCertificateArn: arn })).toThrow(/explicit remoteRelay/);
+    const production = synth({ ...CONTEXT, productionCertificateArn: arn, remoteRelay: 'false' }).template;
     production.hasResourceProperties('AWS::CloudFront::Distribution', {
       DistributionConfig: {
         Aliases: ['presentation.atomai.click'],
@@ -600,7 +628,7 @@ describe('Mac installer', () => {
     });
     try {
       const result = synth({
-        ...CONTEXT, remoteRelay: 'true', macInstallerCommit: commit, macInstallerSha256: digest,
+        ...CONTEXT, remoteRelay: 'true', remoteRelayStage: 'paths', macInstallerCommit: commit, macInstallerSha256: digest,
         'aws:cdk:disable-asset-staging': disabled,
       });
       expect(download).toHaveBeenCalledWith('curl', expect.arrayContaining([

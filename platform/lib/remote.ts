@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { Duration, type Stack } from 'aws-cdk-lib';
+import { Duration, SecretValue, type Stack } from 'aws-cdk-lib';
 import { HttpApi, HttpMethod, HttpStage, WebSocketApi, WebSocketStage } from 'aws-cdk-lib/aws-apigatewayv2';
 import { HttpLambdaIntegration, WebSocketLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
@@ -17,17 +17,30 @@ export const RELAY_SOCKET_PATH = '/relay/ws';
 /** CloudFront adds this origin header; the $connect handler compares it with the secret. */
 export const EDGE_HEADER = 'x-remarp-edge';
 
+/**
+ * The rollout step, committed in cdk.json so a deploy cannot silently fall back.
+ * - paths: CloudFront serves /relay/ and /relay/ws; rooms still get the execute-api URLs.
+ * - urls: new rooms get the CloudFront URLs. Deploy only after `paths` is live.
+ * - enforce: refuse sockets without the CloudFront header and the legacy page origin.
+ */
+export const RELAY_STAGES = ['paths', 'urls', 'enforce'] as const;
+export type RelayStage = typeof RELAY_STAGES[number];
+
 export type RemoteOptions = {
   /** The platform's public origin, e.g. https://presentation.atomai.click. */
   baseUrl: string;
-  /** Phase 1b: hand out the CloudFront URLs. Deploy only after the behaviors exist (phase 1a). */
-  edgeUrls: boolean;
-  /** Phase 2a: refuse sockets without the CloudFront header and the legacy page origin. */
-  enforceEdge: boolean;
+  stage: RelayStage;
+  /** Secrets Manager VersionId CloudFront sends. Unset: the version current at first deploy. */
+  edgeSecretVersion?: string;
 };
 
 export function addRemote(stack: Stack, api: NodejsFunction, options: RemoteOptions) {
-  if (options.enforceEdge && !options.edgeUrls) throw new Error('remoteRelayEnforceEdge requires remoteRelayEdgeUrls');
+  if (!RELAY_STAGES.includes(options.stage)) throw new Error(`remoteRelayStage must be one of ${RELAY_STAGES.join(', ')}`);
+  if (options.edgeSecretVersion !== undefined && !/^[\w-]{32,64}$/.test(options.edgeSecretVersion)) {
+    throw new Error('remoteRelayEdgeSecretVersion must be a Secrets Manager VersionId');
+  }
+  const edgeUrls = options.stage !== 'paths';
+  const enforceEdge = options.stage === 'enforce';
   const base = new URL(options.baseUrl);
   const table = new Table(stack, 'RemoteSessions', {
     partitionKey: { name: 'id', type: AttributeType.STRING },
@@ -54,8 +67,8 @@ export function addRemote(stack: Stack, api: NodejsFunction, options: RemoteOpti
   });
   const edgePhone = base.origin + RELAY_PAGE_PATH;
   const edgeSocket = 'wss://' + base.host + RELAY_SOCKET_PATH;
-  const phoneUrl = options.edgeUrls ? edgePhone : phone.apiEndpoint + '/';
-  const socketUrl = options.edgeUrls ? edgeSocket : stage.url;
+  const phoneUrl = edgeUrls ? edgePhone : phone.apiEndpoint + '/';
+  const socketUrl = edgeUrls ? edgeSocket : stage.url;
   const settings = {
     runtime: Runtime.NODEJS_22_X, architecture: Architecture.ARM_64,
     timeout: Duration.seconds(10), memorySize: 256,
@@ -74,9 +87,9 @@ export function addRemote(stack: Stack, api: NodejsFunction, options: RemoteOpti
     reservedConcurrentExecutions: 12,
     environment: {
       REMOTE_EDGE_SECRET: edgeSecret.secretArn,
-      REMOTE_EDGE_ENFORCE: String(options.enforceEdge),
+      REMOTE_EDGE_ENFORCE: String(enforceEdge),
       // Browser origins allowed to open a socket. Native clients send none.
-      REMOTE_ORIGINS: options.enforceEdge ? base.origin : `${base.origin} ${phone.apiEndpoint}`,
+      REMOTE_ORIGINS: enforceEdge ? base.origin : `${base.origin} ${phone.apiEndpoint}`,
     },
   });
   edgeSecret.grantRead(relay);
@@ -116,7 +129,10 @@ export function addRemote(stack: Stack, api: NodejsFunction, options: RemoteOpti
       `${websocket.apiId}.execute-api.${stack.region}.${stack.urlSuffix}`, {
         protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY,
         originSslProtocols: [cloudfront.OriginSslPolicy.TLS_V1_2],
-        customHeaders: { [EDGE_HEADER]: edgeSecret.secretValue.unsafeUnwrap() },
+        // Rotation changes the pinned version, so CloudFormation re-resolves the header (README).
+        customHeaders: { [EDGE_HEADER]: SecretValue.secretsManager(edgeSecret.secretArn, {
+          versionId: options.edgeSecretVersion,
+        }).unsafeUnwrap() },
       }), {
       viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
       allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,

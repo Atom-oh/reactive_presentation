@@ -435,7 +435,7 @@ class CommittedFilesTest(Base):
 
 class RealRepositoryDryRunTest(Base):
     EXPECTED = [
-        'ai-agent-cases', 'aws-landing-zone', 'checkpointless-training', 'claude-code-fsi',
+        'ai-agent-cases', 'aws-landing-zone', 'checkpointless-training',
         'claude-code-plugin-marketplace', 'eks-automode-karpenter', 'eks-hybrid-nodes', 'eks-hybrid-nodes-1h',
         'eks-migration-from-ecs', 'eks-observability-ops', 'eks-workload-identity', 'multi-region-architecture',
         'vllm-on-eks',
@@ -443,7 +443,7 @@ class RealRepositoryDryRunTest(Base):
 
     @unittest.skipUnless((REPO_ROOT / 'index.html').is_file() and (REPO_ROOT / 'vllm-on-eks').is_dir(),
                          'not inside the presentations repository')
-    def test_finds_the_13_hub_decks_and_the_static_set(self):
+    def test_finds_the_public_hub_decks_and_the_static_set(self):
         api = ReadOnlyApi()
         report = self.run_import(api, dry_run=True, root=REPO_ROOT)
         self.assertEqual(api.calls, [])
@@ -454,6 +454,7 @@ class RealRepositoryDryRunTest(Base):
         self.assertEqual(entries['checkpointless-training'], 'docs/index.html')
         self.assertEqual({p.split('/')[0] for p in report.static['static']},
                          {'common', 'favicon.png', 'CallOps', 'architecture-diagrams', 'eks-capabilities'})
+        self.assertIn('common/share-pdf.js', report.static['static'])
         self.assertEqual(report.static['meta'], ['robots.txt'])
         self.assertEqual(report.static['hub'], ['404.html', 'index.html'])
         for c in report.decks:

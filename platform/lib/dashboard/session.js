@@ -249,7 +249,7 @@ export async function api(path, method = 'GET', data, { verifyDeletion = false }
   }
   if (!response.ok) {
     throw Object.assign(new Error(messages[result?.code] || '요청을 처리하지 못했습니다. 목록을 새로 고쳐 확인하세요.'), {
-      status: response.status,
+      status: response.status, code: result?.code, body: result,
     });
   }
   return result;

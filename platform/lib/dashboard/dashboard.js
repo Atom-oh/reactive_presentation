@@ -730,7 +730,18 @@ on('passwordForm', async () => {
   const body = $('generatePassword').checked ? { generate: true } : { password: $('password').value };
   if (!known) body.create = true;
   $('password').value = '';
-  const result = await api('admin/customers/' + name, 'PUT', body);
+  let result;
+  try {
+    result = await api('admin/customers/' + name, 'PUT', body);
+  } catch (error) {
+    // These leave the customer in the KVS, so the list must show it before the admin follows the message.
+    if (!['customer_exists', 'route_taken', 'password_not_stored'].includes(error.code)) throw error;
+    await refreshList().catch(() => {});
+    if (error.body?.password) {
+      showRevealed(name, error.body.password, '고객 경로에는 이 비밀번호가 적용됐지만 확인용 사본을 저장하지 못했습니다. 지금 복사해 두고 비밀번호를 다시 재설정하세요.');
+    }
+    throw error;
+  }
   if (result.password) showRevealed(name, result.password, '새 비밀번호입니다. 고객에게 전달하세요. 고객 목록에서 다시 확인할 수 있습니다.');
   try {
     await refreshList();

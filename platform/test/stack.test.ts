@@ -65,6 +65,7 @@ describe('PlatformStack', () => {
   describe('phone relay', () => {
     const PROD = { ...CONTEXT, baseUrl: 'https://presentation.atomai.click', remoteRelay: 'true', remoteRelayStage: 'paths' };
     const DOMAIN = {
+      productionCertificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789abc',
       remoteRelayOriginDomain: 'remarp-relay-origin.atomai.click',
       remoteRelayOriginCertificateArn: 'arn:aws:acm:ap-northeast-2:123456789012:certificate/12345678-1234-1234-1234-123456789abc',
       remoteRelayOriginZoneId: 'Z0123456789ABCDEFGHIJ',
@@ -259,6 +260,12 @@ describe('PlatformStack', () => {
         for (const bad of ['atomai.click', 'Relay.atomai.click', 'relay.atomai.click/x', 'https://relay.atomai.click']) {
           expect(at({ remoteRelayOriginDomain: bad })).toThrow(/remoteRelayOriginDomain/);
         }
+        // Another stack in the account ignores the committed production name and stays soft.
+        const { productionCertificateArn: _p, ...elsewhere } = DOMAIN;
+        const staging = synth({ ...PROD, ...elsewhere, remoteRelayStage: 'urls' }).template;
+        expect(of(staging, 'AWS::ApiGatewayV2::DomainName')).toHaveLength(0);
+        expect(JSON.stringify(behavior(staging, '/relay/ws').origin.DomainName)).toContain('execute-api');
+        expect(() => synth({ ...PROD, ...elsewhere, remoteRelayStage: 'enforce' })).toThrow(/only the production alias/);
       });
 
       it('opens no network path and creates no VPC', () => {

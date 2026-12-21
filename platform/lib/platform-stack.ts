@@ -214,12 +214,13 @@ export class PlatformStack extends Stack {
         ...(publisherGroup ? { PUBLISHER_GROUP: publisherGroup } : {}),
       },
     });
+    const relayStage = () => this.requiredContext('remoteRelayStage', 'the relay rollout step, committed in cdk.json') as RelayStage;
     const attachRelay = this.relayEnabled(certificateArn)
       ? addRemote(this, api, {
         baseUrl,
-        stage: this.requiredContext('remoteRelayStage', 'the relay rollout step, committed in cdk.json') as RelayStage,
+        stage: relayStage(),
         edgeSecretVersion: this.optionalContext('remoteRelayEdgeSecretVersion'),
-        originDomain: this.relayOriginDomain(),
+        originDomain: this.relayOriginDomain(certificateArn, relayStage()),
       })
       : undefined;
     bucket.grantRead(api);
@@ -429,10 +430,20 @@ export class PlatformStack extends Stack {
     return relay === 'true';
   }
 
-  /** The committed origin name; its certificate and zone come with the production context. */
-  private relayOriginDomain() {
+  /**
+   * The committed origin name; its certificate and zone come with the production context.
+   * Only the production alias uses it: another stack in the account would collide with the
+   * production domain name and record, so it stays on execute-api and at most `urls`.
+   */
+  private relayOriginDomain(productionCertificateArn: string | undefined, stage: RelayStage) {
     const name = this.optionalContext('remoteRelayOriginDomain');
     if (!name) return undefined;
+    if (!productionCertificateArn) {
+      if (stage === 'enforce' || stage === 'closed') {
+        throw new Error(`remoteRelayStage "${stage}" needs the origin domain, which only the production alias uses. Pass -c remoteRelayStage=urls for this stack`);
+      }
+      return undefined;
+    }
     return {
       name,
       certificateArn: this.requiredContext('remoteRelayOriginCertificateArn', `an existing ACM certificate in ${this.region} covering ${name}`),

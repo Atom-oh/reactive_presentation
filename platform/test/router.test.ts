@@ -48,6 +48,13 @@ const redirect = async (u: string, qs?: Record<string, unknown>) => {
 const status = async (u: string) => (await run(u)).statusCode;
 
 describe('router', () => {
+  it.each([{ 'service-worker': { value: 'script' } }, { 'sec-fetch-dest': { value: 'serviceworker' } }])(
+    'refuses service worker registration before routing scripts', async headers => {
+      for (const uri of ['/claude-code-fsi/app.js', '/acme/cust-a/app.js', '/common/app.js']) {
+        expect((await handler({ request: { uri, headers } })).statusCode).toBe(403);
+      }
+    },
+  );
   it.each(['/mac', '/mac/', '/mac/install.sh', '/mac/other.sh', '/%6dac/install.sh', '/mac%2finstall.sh'])(
     'refuses %s even with a stale deck mapping', async (path) => {
       expect(await status(path)).toBe(404);

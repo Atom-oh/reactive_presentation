@@ -102,6 +102,11 @@ async function customerRequest(request, customer, hash, rest) {
 async function handler(event) {
   const request = event.request;
   const uri = request.uri;
+  // Published scripts must never take control of navigations on the hub origin.
+  const headers = request.headers || {};
+  if (headers['service-worker'] || (headers['sec-fetch-dest'] && headers['sec-fetch-dest'].value === 'serviceworker')) {
+    return { statusCode: 403, statusDescription: 'Forbidden' };
+  }
   // Only a separate, admin-configured behavior may serve the installer or the phone relay.
   if (/^\/+(?:mac|relay)(?:\/|$)/.test(decodedUri(uri))) return NOT_FOUND;
   if (hasDotDotSegment(uri)) return NOT_FOUND;

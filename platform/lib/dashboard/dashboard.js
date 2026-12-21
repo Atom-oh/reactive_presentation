@@ -754,6 +754,8 @@ on('passwordForm', async () => {
   message(known ? '비밀번호를 재설정했습니다.' : '고객 경로를 만들었습니다.');
 }, 'submit');
 $('generatePassword').onchange = syncPasswordMode;
+// A restored form state can uncheck the box without a change event.
+syncPasswordMode();
 on('copyPassword', async () => {
   await navigator.clipboard.writeText($('revealedPassword').textContent);
   message('비밀번호를 복사했습니다.');

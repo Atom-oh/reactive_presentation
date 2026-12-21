@@ -110,17 +110,11 @@ describe('isolated dashboard sessions', () => {
     }
   });
 
-  it('requires isolation for both menus and account views, keeping anonymous visits passive', async () => {
+  it('rejects account frames outside the isolated portal', async () => {
     vi.resetModules();
     vi.stubGlobal('window', { parent, top: parent, crossOriginIsolated: false });
-    vi.stubGlobal('sessionStorage', { removeItem: vi.fn() });
-    parent.postMessage.mockClear();
     const session = await import(dashboard + 'session.js');
-    await expect(session.initialize({ page: 'public' })).rejects.toThrow('공개 발표자료');
     await expect(session.initialize({ page: 'mine' })).rejects.toThrow('공개 발표자료');
-    vi.stubGlobal('window', { parent, top: parent, crossOriginIsolated: true });
-    await expect(session.initialize({ page: 'public' })).resolves.toBeUndefined();
-    expect(parent.postMessage).not.toHaveBeenCalled();
   });
 
   it('explains blocked storage instead of sending the user through a sign-in loop', async () => {
@@ -135,7 +129,7 @@ describe('isolated dashboard sessions', () => {
     expect(parent.postMessage).not.toHaveBeenCalled();
   });
 
-  it('reuses a browser storage grant for the returning public header', async () => {
+  it('reuses a browser storage grant after the login redirect', async () => {
     const first = await tab('first');
     const handle = { localStorage, sessionStorage };
     expect(first.hasSession()).toBe(true);
@@ -144,7 +138,7 @@ describe('isolated dashboard sessions', () => {
     vi.stubGlobal('navigator', { permissions: { query: async () => ({ state: 'granted' }) } });
     vi.stubGlobal('document', { requestStorageAccess: async () => handle });
     const header = await import(dashboard + 'session.js');
-    await header.initialize({ page: 'public' });
+    await header.initialize({ page: 'mine' });
     expect(header.hasSession()).toBe(true);
   });
 

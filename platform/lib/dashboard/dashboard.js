@@ -815,22 +815,17 @@ on('logo', async () => {
 }, 'change');
 on('removeLogo', () => logoChange(null));
 window.addEventListener('storage', () => {
-  if (!sharedStorage) return;
-  if (!me) {
-    if (page === 'public' && sharedStorage.getItem('remarp.session.v1')) notifyHub('reload', '/');
-    return;
-  }
-  if (hasSession()) return;
+  if (!me || hasSession()) return;
   if (dirty) tabStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
   dirty = false;
-  notifyHub(page === 'public' || !sharedStorage.getItem('remarp.session.v1') ? 'reload' : 'retry');
+  if (!sharedStorage.getItem('remarp.session.v1')) notifyHub('session', null);
+  notifyHub(sharedStorage.getItem('remarp.session.v1') ? 'retry' : 'reload');
 });
 window.onbeforeunload = event => { if (dirty) event.preventDefault(); };
 window.onpageshow = event => { if (event.persisted) location.reload(); };
 
 const params = new URLSearchParams(location.hash.slice(1));
-// PublicHubSecurity permits only /index.html. Its fragment cannot select a private view.
-const page = location.pathname === '/index.html' ? 'public' : params.get('page') || 'public';
+const page = params.get('page');
 let openCustomers;
 run(async () => {
   if (window.top === window) {
@@ -838,7 +833,6 @@ run(async () => {
     location.replace(baseUrl + '/hub/mine/' + (location.hash === '#customers' ? '#customers' : ''));
     return;
   }
-  if (page === 'public') document.querySelector('main').hidden = true;
   const start = await initialize({ page, manage: params.has('manage'), returnTo: params.get('returnTo') });
   if (!start) return;
   baseUrl = start.baseUrl;
@@ -849,22 +843,9 @@ run(async () => {
   $('mine').href = $('name').href = baseUrl + '/hub/mine/';
   $('name').textContent = (me.name || '발표자') + ' (로그인됨)';
   $('name').title = '내 발표자료';
-  $('logout').hidden = page === 'public';
-  $(page === 'customers' ? 'customersLink' : page).setAttribute('aria-current', 'page');
-  const header = document.querySelector('header');
-  header.hidden = false;
-  if (page === 'public') {
-    const signOut = document.createElement('a');
-    signOut.href = baseUrl + '/hub/mine/#logout';
-    signOut.target = '_top';
-    signOut.className = 'button';
-    signOut.textContent = '로그아웃';
-    $('logout').after(signOut);
-    new ResizeObserver(() => {
-      window.parent.postMessage({ type: 'header', height: header.offsetHeight }, baseUrl);
-    }).observe(header);
-    return;
-  }
+  $('logout').hidden = false;
+  $(page === 'customers' ? 'customersLink' : 'mine').setAttribute('aria-current', 'page');
+  document.querySelector('header').hidden = false;
   if (page === 'customers') return showLibrary(baseUrl);
   if (params.has('logout') && await ask('로그아웃할까요?')) return logout();
   try {

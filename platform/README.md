@@ -1,6 +1,6 @@
 # Remarp platform
 
-Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. The public hub and account menus share the same address bar origin.
+Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. Web login returns to the initiating hub URL. The signed-in header links to customer materials and the publishing dashboard.
 
 How it fits together:
 
@@ -94,38 +94,22 @@ Redeploy with the previous reviewed pair to roll back. Omit **both** installer a
 
 Run the content-review-agent gate (minimum 85) before deployment. Use the existing RemarpPlatform
 stack and production context above including productionCertificateArn and the current publisherGroup.
-The public catalog at `/` and the account pages at `/hub/customers/` and `/hub/mine/`
-share the same header. The old `/login/` bookmark opens `/hub/mine/`. The Mac link
-`/#customers` and the old Web distribution root with `#customers` open customer management.
-The public login link starts Cognito at `/hub/signin/` and returns through `/hub/auth/`.
-The initiating tab stores the same-origin path, query and fragment with its PKCE flow.
-The web client keeps its legacy CloudFront callback and logout URLs for open tabs.
-New sessions return to the initiating URL and sign out to `/`. Use a browser supporting
-COOP and COEP. The callback relies on the browser enforcing these policies to separate
-its browsing context from published pages. The Mac client uses `remarp://auth/callback`
-and `remarp://auth/signout`.
-Set baseUrl to the staging content origin before testing. Invalidate the public root,
-`/index.html`, `/login/`, `/login/index.html`, `/config.json` and `/hub/*` after rollout.
+The web client signs in at `/hub/signin/`, returns through `/hub/auth/`, and signs out
+to `/`. The original same-origin path, query and fragment are kept in the tab's PKCE flow.
+The previous CloudFront web callback and sign-out URLs remain registered. Direct visits
+to the old Web origin and `/login/` open the existing dashboard at `/hub/mine/`.
+Use the actual staging origin as baseUrl when testing.
+The customer library at `/hub/customers/` uses the same reader policy as the catalog API.
+It lists live decks by customer display name or path. The customer viewer checks the
+existing customer password cookie when opening a deck.
 
-The existing private web asset bucket and Web distribution serve an embedded account frame.
-The public root and /index.html use COOP same-origin and COEP require-corp.
-The public CSP permits only the header entry point on Web. If the browser blocks embedded
-storage, use the access button on the sign-in page or allow site storage in browser settings.
-Browser privacy policies can expire stored sessions before the 30-day server limit.
-The four exact account routes receive COOP same-origin, COEP require-corp and
-frame-ancestors none. The viewer request function serves only the static hub or portal.
-The edge rejects service worker scripts, and the hub and portal unregister earlier workers
-before loading account UI. Published decks must use ordinary scripts.
-The callback opens in an isolated browsing context group and passes the response directly
-to the private frame with an origin-bound message. The frame checks browser isolation
-before starting any private page. Preserve these headers when changing the distribution.
-Only that frame calls the API with an ID token. The public page receives header height and
-navigation messages. Browser storage is partitioned by the top-level site, so users may need
-one new sign-in after migration. Test with embedded storage enabled. OAuth state and recovery
-drafts stay in sessionStorage. The customer library uses the same reader policy as the
-customer catalog API (admins and authorized publishers). Opening a viewer link still requires
-the customer's password cookie. Test login, draft save and reload, sandbox preview, target
-confirmation, version restore, customer gate and logout using staging accounts.
+The public hub stores only a display deadline for the account link. The existing isolated
+Web distribution retains the session and calls the API. The four static portal routes
+require COOP and COEP and deny framing. The edge blocks service worker registration on
+published paths and the portal unregisters old workers. Browsers blocking embedded storage
+may require a storage grant or an exception in site settings. Users may need to sign in
+once when moving from the previous top-level origin. Invalidate `/`, `/index.html`,
+`/login/*`, `/config.json` and `/hub/*` after rollout.
 
 Web and native clients receive one-hour ID and access tokens. Automatic renewal on demand lets users keep working through a 12-hour day without signing in again. Opening another dashboard window restores the shared session. The refresh window ends 30 days after the original sign-in, and renewals do not extend it.
 
@@ -207,7 +191,7 @@ Send `DELETE /api/v1/decks/<slug>?baseRev=N` with no body and the confirmed `hea
 
 After a 5xx or lost deletion response, recheck the account and GET the same deck. Only after a 404, send a bodyless `DELETE /api/v1/decks/<slug>/cleanup?baseRev=N` with the original revision. This endpoint only reconciles routing and listings for an already deleted deck. It returns 204 on success, 400 for missing or invalid revisions, 409 `not_deleted` for live decks and 409 `stale_base` for a mismatched deleted revision. Never fall back to the original DELETE for cleanup.
 
-Admin-only import of this repository (the 13 decks linked from the hub, the static prefixes, `robots.txt` and the temporary hub page):
+Admin-only import of this repository (the 12 decks linked from the hub, the static prefixes, `robots.txt` and the temporary hub page):
 
 ```bash
 platform/cli/remarp --base-url <base> import . --dry-run
@@ -281,6 +265,14 @@ If a concurrent update returns HTTP 409, check the latest branding before retryi
 The dashboard's 로고 삭제 action sends `{"logo":null}` and clears both artwork and display name.
 The page returns to `장표 목록` and the original catalog titles. To restore the name, submit the
 poster and display name together through the admin API again.
+
+## Shared PDF rollout
+
+1. Request the upload for `common/share-pdf.js` with `POST /api/v1/admin/uploads`, upload the blob if requested, then publish that file with `POST /api/v1/admin/static` (target `static`). Check that CloudFront returns HTTP 200 and JavaScript at `/common/share-pdf.js`. The repository import above uploads static assets first, processes all 12 decks with the common-file and revision guards, then writes the hub. Use that command only when the full import is intended.
+2. Deploy the platform stack. CDK's `CustomerPages` writes the hub and customer HTML, and the versions API supplies the direct-link viewer. If the script is unavailable, the pages keep their deck links and omit the PDF buttons. Reload after the script is available.
+3. Once the API is live, follow the viewer refresh procedure below for direct links. Existing decks can already be exported from the public and customer lists. A block's own button exports that block. Use the list to export the full presentation.
+
+For the local browser regression tests, install Python packages `playwright` and `PyMuPDF`, run `python3 -m playwright install chromium`, then run `python3 platform/scripts/test_share_pdf.py` from the repository root. The tests serve local fixtures and inspect the generated PDF, including link annotations.
 
 ## Mobile slide viewer
 

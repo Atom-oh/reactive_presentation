@@ -454,6 +454,7 @@ class RealRepositoryDryRunTest(Base):
         self.assertEqual(entries['checkpointless-training'], 'docs/index.html')
         self.assertEqual({p.split('/')[0] for p in report.static['static']},
                          {'common', 'favicon.png', 'CallOps', 'architecture-diagrams', 'eks-capabilities'})
+        self.assertIn('common/share-pdf.js', report.static['static'])
         self.assertEqual(report.static['meta'], ['robots.txt'])
         self.assertEqual(report.static['hub'], ['404.html', 'index.html'])
         for c in report.decks:

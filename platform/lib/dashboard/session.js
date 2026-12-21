@@ -20,7 +20,7 @@ function useStorage(storage) {
 
 // Some browsers require a user gesture before an embedded account can use storage.
 // Keep the callback in the parent until the frame is ready to finish the PKCE flow.
-async function prepareStorage(page) {
+async function prepareStorage() {
   if (useStorage(globalThis)) return true;
   async function request() {
     try {
@@ -33,10 +33,6 @@ async function prepareStorage(page) {
   // A previous grant can be reused after returning from Cognito without a second click.
   const permission = await navigator.permissions?.query({ name: 'storage-access' }).catch(() => null);
   if (permission?.state === 'granted' && await request()) return true;
-  if (page === 'public') {
-    notifyHub('storage-blocked');
-    return false;
-  }
   const status = document.getElementById('status');
   const allow = document.getElementById('allowStorage');
   const back = document.getElementById('backToHub');
@@ -152,6 +148,7 @@ export async function logout() {
     return;
   }
   const params = new URLSearchParams({ client_id, logout_uri: config.baseUrl + '/' });
+  notifyHub('session', null);
   notifyHub('logout', domain + '/logout?' + params);
 }
 
@@ -220,7 +217,7 @@ export async function initialize(portal) {
   }
   callback = config.baseUrl + '/hub/auth/';
   const isCallback = portal.page === 'auth';
-  if (!await prepareStorage(portal.page)) return;
+  if (!await prepareStorage()) return;
   if (isCallback) {
     const query = await new Promise(resolve => {
       function receive(event) {
@@ -242,10 +239,11 @@ export async function initialize(portal) {
     await exchange({
       grant_type: 'authorization_code', code: query.get('code'), redirect_uri: callback, code_verifier: flow.verifier,
     }, flow.nonce);
+    notifyHub('session', session.deadline);
     return notifyHub('route', returnPath(flow.destination, config.baseUrl));
   }
   session = readSession();
-  if (portal.page === 'public' && !session) return;
+  notifyHub('session', session?.deadline ?? null);
   const destination = portal.page === 'signin' ? returnPath(portal.returnTo, config.baseUrl) :
     portal.page === 'customers' ? '/hub/customers/' : '/hub/mine/' + (portal.manage ? '#customers' : '');
   if (!session) return login(destination);

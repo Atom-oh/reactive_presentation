@@ -275,7 +275,6 @@ header nav { padding-block: 1.5rem; border-bottom: thin solid var(--color-border
 }
 #name, #sections a { flex-basis: auto; margin: 0; letter-spacing: normal; }
 #name { overflow-wrap: anywhere; }
-header nav .button { margin: 0; flex-basis: auto; font-size: var(--font-size-base); letter-spacing: normal; }
 #sections { padding-block: .75rem; min-height: 0; gap: .5rem; }
 #sections a {
   color: var(--color-text-secondary);

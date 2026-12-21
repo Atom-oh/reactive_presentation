@@ -239,20 +239,6 @@ export class PlatformStack extends Stack {
     // Only these exact HTML paths get a separate browsing context group. Decks
     // never receive these headers. The account frame requires crossOriginIsolated.
     const portalPages = ['mine', 'customers', 'auth', 'signin'];
-    const publicHeaders = new cloudfront.ResponseHeadersPolicy(this, 'PublicHubSecurity', {
-      customHeadersBehavior: { customHeaders: [
-        { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
-        { header: 'Cross-Origin-Embedder-Policy', value: 'require-corp', override: true },
-      ] },
-      securityHeadersBehavior: {
-        frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
-        contentTypeOptions: { override: true },
-        contentSecurityPolicy: {
-          contentSecurityPolicy: `frame-src ${webOrigin}/index.html; frame-ancestors 'none'; object-src 'none'; base-uri 'self'`,
-          override: true,
-        },
-      },
-    });
     const portalHeaders = new cloudfront.ResponseHeadersPolicy(this, 'PortalSecurity', {
       customHeadersBehavior: { customHeaders: [
         { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
@@ -277,7 +263,7 @@ export class PlatformStack extends Stack {
         function handler(event) {
           const request = event.request;
           if (request.headers && request.headers['service-worker']) return { statusCode: 403 };
-          request.uri = request.uri === '/' || request.uri === '/index.html' ? '/hub/index.html' : '/hub/portal.html';
+          request.uri = '/hub/portal.html';
           return event.request;
         }
       `),
@@ -290,7 +276,6 @@ export class PlatformStack extends Stack {
       functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: portalRoute }],
     };
 
-    const publicHubBehavior = { ...portalBehavior, responseHeadersPolicy: publicHeaders };
     const distribution = new cloudfront.Distribution(this, 'Cdn', {
       domainNames: certificateArn ? [new URL(DEFAULT_BASE_URL).hostname] : undefined,
       certificate: certificateArn ? acm.Certificate.fromCertificateArn(this, 'ProductionCertificate', certificateArn) : undefined,
@@ -305,8 +290,6 @@ export class PlatformStack extends Stack {
         functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: router }],
       },
       additionalBehaviors: {
-        '/': publicHubBehavior,
-        '/index.html': publicHubBehavior,
         ...Object.fromEntries(portalPages.map(page => [`/hub/${page}/`, portalBehavior])),
         '/api/*': {
           origin: apiOrigin,
@@ -355,8 +338,8 @@ export class PlatformStack extends Stack {
           userPoolId,
           clientId: client.userPoolClientId,
           authDomain,
-          // The Mac app appends /#customers to this URL.
-          dashboardUrl: baseUrl,
+          // Legacy clients append /#customers to the existing Web origin.
+          dashboardUrl: webOrigin,
           accountOrigin: webOrigin,
           apiVersion: 1,
         }),

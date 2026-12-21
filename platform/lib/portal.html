@@ -25,8 +25,8 @@
     if (location.hash === '#customers') params.set('manage', '1');
     if (location.hash === '#logout') params.set('logout', '1');
     history.replaceState(null, '', location.pathname);
-    if (page === 'mine') document.title = '내 발표자료 / Reactive Presentations';
     if (page === 'customers') document.title = '고객 전용 자료 / Reactive Presentations';
+    if (page === 'mine') document.title = '내 발표자료 / Reactive Presentations';
 
     async function mount() {
       if (!window.crossOriginIsolated || window.top !== window) throw new Error();
@@ -47,6 +47,13 @@
         if (type === 'ready' && page === 'auth') {
           frame.contentWindow.postMessage({ type: 'callback', callback }, config.accountOrigin);
           callback = '';
+          return;
+        }
+        if (type === 'session') {
+          try {
+            if (Number.isFinite(url) && url > Date.now()) localStorage.setItem('remarp.webUntil', String(url));
+            else localStorage.removeItem('remarp.webUntil');
+          } catch { /* The public link also works without a display hint. */ }
           return;
         }
         if (type === 'reload') return location.replace('/');

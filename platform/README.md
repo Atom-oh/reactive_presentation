@@ -186,7 +186,7 @@ Send `DELETE /api/v1/decks/<slug>?baseRev=N` with no body and the confirmed `hea
 
 After a 5xx or lost deletion response, recheck the account and GET the same deck. Only after a 404, send a bodyless `DELETE /api/v1/decks/<slug>/cleanup?baseRev=N` with the original revision. This endpoint only reconciles routing and listings for an already deleted deck. It returns 204 on success, 400 for missing or invalid revisions, 409 `not_deleted` for live decks and 409 `stale_base` for a mismatched deleted revision. Never fall back to the original DELETE for cleanup.
 
-Admin-only import of this repository (the 13 decks linked from the hub, the static prefixes, `robots.txt` and the temporary hub page):
+Admin-only import of this repository (the 12 decks linked from the hub, the static prefixes, `robots.txt` and the temporary hub page):
 
 ```bash
 platform/cli/remarp --base-url <base> import . --dry-run
@@ -268,6 +268,14 @@ If a concurrent update returns HTTP 409, check the latest branding before retryi
 The dashboard's 로고 삭제 action sends `{"logo":null}` and clears both artwork and display name.
 The page returns to `장표 목록` and the original catalog titles. To restore the name, submit the
 poster and display name together through the admin API again.
+
+## Shared PDF rollout
+
+1. Request the upload for `common/share-pdf.js` with `POST /api/v1/admin/uploads`, upload the blob if requested, then publish that file with `POST /api/v1/admin/static` (target `static`). Check that CloudFront returns HTTP 200 and JavaScript at `/common/share-pdf.js`. The repository import above uploads static assets first, processes all 12 decks with the common-file and revision guards, then writes the hub. Use that command only when the full import is intended.
+2. Deploy the platform stack. CDK's `CustomerPages` writes the hub and customer HTML, and the versions API supplies the direct-link viewer. If the script is unavailable, the pages keep their deck links and omit the PDF buttons. Reload after the script is available.
+3. Once the API is live, follow the viewer refresh procedure below for direct links. Existing decks can already be exported from the public and customer lists. A block's own button exports that block. Use the list to export the full presentation.
+
+For the local browser regression tests, install Python packages `playwright` and `PyMuPDF`, run `python3 -m playwright install chromium`, then run `python3 platform/scripts/test_share_pdf.py` from the repository root. The tests serve local fixtures and inspect the generated PDF, including link annotations.
 
 ## Mobile slide viewer
 

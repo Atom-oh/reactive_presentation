@@ -134,8 +134,8 @@ class FakePlatform:
             raise self.customer_errors.pop(0)
         if method == 'PUT':
             password = body.get('password')
-            # JavaScript string length: UTF-16 code units.
-            if not isinstance(password, str) or len(password.encode('utf-16-le')) // 2 < 8:
+            # Code points without edge whitespace, as the API counts the minimum.
+            if not isinstance(password, str) or len(password.strip()) < 8:
                 raise ApiError(400, 'weak_password', {'code': 'weak_password',
                                                       'error': 'password must be at least 8 characters'})
             if name in self.decks:

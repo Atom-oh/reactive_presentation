@@ -137,6 +137,11 @@ export async function deleteCustomer(ctx: RouteContext): Promise<RouteResult> {
   // Secret first: once the KVS key is gone a retry is 404 and could no longer reach the secret.
   await deleteSecret(name);
   await ctx.deps.edgeMap.remove(name);
+  // A reset racing this delete can store a secret after the first delete; once the key is gone nothing reads it,
+  // so this second pass only keeps an orphan password copy from lingering and may fail without undoing the delete.
+  await deleteSecret(name).catch((error: unknown) => {
+    console.error('customer secret not removed after delete', { customer: name, error: errorName(error) });
+  });
   return { status: 204 };
 }
 

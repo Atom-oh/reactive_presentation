@@ -25,7 +25,8 @@ describe('dashboard and API deck names', () => {
   });
 });
 
-const origin = 'https://dashboard.example';
+const origin = 'https://presentation.example';
+const parent = { postMessage: vi.fn() };
 const key = 'remarp.session.v1';
 const hour = 3600000;
 const shared = new Map<string, string>();
@@ -45,13 +46,22 @@ function tokens(sub = 'first', login = false) {
 
 async function tab(account?: string) {
   vi.resetModules();
-  const flow = JSON.stringify({ nonce: 'nonce', verifier: 'test', state: 'state', created: Date.now() });
+  const flow = JSON.stringify({ destination: '/hub/mine/', nonce: 'nonce', verifier: 'test', state: 'state', created: Date.now() });
   vi.stubGlobal('sessionStorage', { getItem: () => flow, removeItem: vi.fn() });
-  vi.stubGlobal('location', {
-    origin, pathname: '/index.html', search: account ? '?code=' + account + '&state=state' : '', replace: vi.fn(),
-  });
+  const page = account ? 'auth' : 'mine';
+  if (account) {
+    parent.postMessage.mockImplementationOnce(() => {
+      const message = new Event('message');
+      Object.assign(message, {
+        source: parent, origin, data: { type: 'callback', callback: '?code=' + account + '&state=state' },
+      });
+      window.dispatchEvent(message);
+    });
+  }
   const session = await import(dashboard + 'session.js');
-  await session.initialize();
+  await session.initialize({ page });
+  if (account) expect(parent.postMessage).toHaveBeenCalledWith({ type: 'route', url: '/hub/mine/' }, origin);
+  parent.postMessage.mockClear();
   return session;
 }
 
@@ -60,7 +70,7 @@ describe('isolated dashboard sessions', () => {
     shared.clear();
     renew.mockReset().mockImplementation(async () => tokens());
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.stubGlobal('history', { replaceState: vi.fn() });
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { parent, top: parent, crossOriginIsolated: true }));
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => shared.get(key) ?? null,
       setItem: (key: string, value: string) => shared.set(key, value),
@@ -87,6 +97,49 @@ describe('isolated dashboard sessions', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('restores only same-origin hub, shared slide and customer URLs', async () => {
+    const { returnPath } = await import(dashboard + 'session.js');
+    for (const path of ['/?folder=cloud#list', '/index.html?folder=', '/demo/?present=1#slide-5', '/acme/demo/']) {
+      expect(returnPath(path, origin)).toBe(path);
+    }
+    for (const path of [null, 'https://outside.example/', '//outside.example', '/\\outside.example',
+      '/x/..//outside.example', '/hub/signin/', '/hub/auth/', '/login/']) {
+      expect(returnPath(path, origin)).toBe('/');
+    }
+  });
+
+  it('rejects account frames outside the isolated portal', async () => {
+    vi.resetModules();
+    vi.stubGlobal('window', { parent, top: parent, crossOriginIsolated: false });
+    const session = await import(dashboard + 'session.js');
+    await expect(session.initialize({ page: 'mine' })).rejects.toThrow('공개 발표자료');
+  });
+
+  it('explains blocked storage instead of sending the user through a sign-in loop', async () => {
+    vi.resetModules();
+    vi.stubGlobal('localStorage', { getItem() { throw new DOMException('Denied', 'SecurityError'); } });
+    const status = { textContent: '' };
+    vi.stubGlobal('document', { getElementById: (id: string) => id === 'status' ? status : {} });
+    const session = await import(dashboard + 'session.js');
+    parent.postMessage.mockClear();
+    await session.initialize({ page: 'signin' });
+    expect(status.textContent).toContain('저장소 접근');
+    expect(parent.postMessage).not.toHaveBeenCalled();
+  });
+
+  it('reuses a browser storage grant after the login redirect', async () => {
+    const first = await tab('first');
+    const handle = { localStorage, sessionStorage };
+    expect(first.hasSession()).toBe(true);
+    vi.resetModules();
+    vi.stubGlobal('localStorage', { getItem() { throw new DOMException('Denied', 'SecurityError'); } });
+    vi.stubGlobal('navigator', { permissions: { query: async () => ({ state: 'granted' }) } });
+    vi.stubGlobal('document', { requestStorageAccess: async () => handle });
+    const header = await import(dashboard + 'session.js');
+    await header.initialize({ page: 'mine' });
+    expect(header.hasSession()).toBe(true);
   });
 
   it('requires a new confirmation after renewal and accepts only a 204 for deletion', async () => {
@@ -221,14 +274,14 @@ describe('isolated dashboard sessions', () => {
       expect(renew).toHaveBeenCalledTimes(elapsed);
       expect(saved()).toMatchObject({ login, deadline, expires: Date.now() + hour });
     }
-    expect(location.replace).not.toHaveBeenCalled();
+    expect(parent.postMessage).not.toHaveBeenCalled();
 
     vi.setSystemTime(start + 13 * hour);
     const second = await tab();
     expect(second.hasSession()).toBe(true);
     await Promise.all([second.api('me'), first.api('me'), second.api('workspace')]);
     expect(renew).toHaveBeenCalledTimes(13);
-    expect(location.replace).not.toHaveBeenCalled();
+    expect(parent.postMessage).not.toHaveBeenCalled();
 
     // A final renewal can issue an ID token that outlives the original session.
     vi.setSystemTime(deadline - hour / 2);
@@ -270,7 +323,7 @@ describe('isolated dashboard sessions', () => {
     await first.logout();
     expect(other.hasSession()).toBe(true);
     expect(saved().sub).toBe('other');
-    expect(location.replace).toHaveBeenCalledWith('/');
+    expect(parent.postMessage).toHaveBeenCalledWith({ type: 'reload', url: '/' }, origin);
     expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining('/oauth2/revoke'), expect.anything());
   });
 

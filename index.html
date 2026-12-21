@@ -223,9 +223,24 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 3h20M4 3v13h16V3M12 16v5m-4 0h8M8 12l3-4 3 2 2-3"/></svg>
       Reactive Presentations
     </h1>
-    <a class="hub-login" id="login" href="/login/" rel="noreferrer">로그인 / 내 발표자료</a>
+    <a class="hub-login" id="login" href="/hub/signin/" rel="noreferrer">로그인</a>
   </header>
 
+  <script type="module">
+    const login = document.getElementById('login');
+    // A display hint only. The isolated account page always verifies the actual session.
+    function updateLogin() {
+      let signedIn = false;
+      try {
+        signedIn = Number(localStorage.getItem('remarp.webUntil')) > Date.now();
+      } catch { /* Browsers may disable site storage. */ }
+      const returnTo = location.pathname + location.search + location.hash;
+      login.href = signedIn ? '/hub/mine/' : '/hub/signin/#' + new URLSearchParams({ returnTo });
+      login.textContent = signedIn ? '내 발표자료' : '로그인';
+    }
+    updateLogin();
+    for (const event of ['pageshow', 'storage', 'hashchange']) window.addEventListener(event, updateLogin);
+  </script>
   <main class="hub-main">
     <h2 class="hub-section-title">공개 발표자료 <output id="resultCount" aria-label="검색 결과 수"></output></h2>
     <section class="filters" aria-label="자료 탐색">

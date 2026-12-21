@@ -1,6 +1,6 @@
 import { deckSlug } from './deck-name.js';
 import { isSilentMp4, motionLimit } from './motion.js';
-import { initialize, logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion } from './session.js';
+import { sharedStorage, tabStorage, initialize, notifyHub, logout, api, hasSession, cleanupDeletedDeck, uncertainDeletion } from './session.js';
 import { importSlides } from './import.js';
 
 const $ = id => document.getElementById(id);
@@ -18,14 +18,14 @@ async function run(action) {
     await action();
   } catch (error) {
     if (!me || !hasSession()) {
-      if (dirty && me) sessionStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
+      if (dirty && me) tabStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
       dirty = false;
       $('app').hidden = true;
       $('logout').hidden = true;
       $('name').textContent = '';
       $('login').hidden = false;
     }
-    if (me && $('app').hidden && $('login').hidden) $('retryLoad').hidden = false;
+    if (page === 'mine' && me && $('app').hidden && $('login').hidden) $('retryLoad').hidden = false;
     message(error instanceof TypeError ? '연결을 확인하고 다시 시도하세요.' : error.message, true);
   } finally {
     $('app').inert = false;
@@ -73,7 +73,7 @@ function topicOptions(select, value, filter = false) {
 }
 
 async function newTopic() {
-  const name = prompt('공개 폴더 이름 (최대 60자)\n폴더는 즉시 생성되며 자료를 게시하면 이름이 공개됩니다.');
+  const name = await ask('공개 폴더 이름 (최대 60자)\n폴더는 즉시 생성되며 자료를 게시하면 이름이 공개됩니다.', true);
   if (name === null) return;
   const topic = await api('folders', 'POST', { name });
   if (!workspace.folders.some(item => item.id === topic.id)) workspace.folders.push(topic);
@@ -149,8 +149,29 @@ async function refreshList() {
   }
 }
 
+// Browser prompts are suppressed in cross-origin frames.
+function ask(text, withInput = false) {
+  const dialog = $('question');
+  const field = $('answer');
+  $('questionText').textContent = text;
+  field.hidden = !withInput;
+  field.value = '';
+  dialog.returnValue = '';
+  $('yes').onclick = () => dialog.close('ok');
+  $('no').onclick = () => dialog.close();
+  field.onkeydown = event => { if (event.key === 'Enter') dialog.close('ok'); };
+  return new Promise(resolve => {
+    dialog.onclose = () => {
+      const accepted = dialog.returnValue === 'ok';
+      resolve(withInput ? (accepted ? field.value : null) : accepted);
+    };
+    dialog.showModal();
+    (withInput ? field : $('no')).focus();
+  });
+}
+
 function leaveEditor() {
-  return !dirty || confirm('저장하지 않은 변경 사항을 버릴까요?');
+  return !dirty || ask('저장하지 않은 변경 사항을 버릴까요?');
 }
 
 function edit(draft = {}) {
@@ -244,8 +265,8 @@ const pendingCleanup = new Map();
 function saveCleanupRetries() {
   const key = 'cleanup:' + me.sub;
   try {
-    if (pendingCleanup.size) sessionStorage.setItem(key, JSON.stringify([...pendingCleanup]));
-    else sessionStorage.removeItem(key);
+    if (pendingCleanup.size) tabStorage.setItem(key, JSON.stringify([...pendingCleanup]));
+    else tabStorage.removeItem(key);
   } catch { /* Keep retries available in memory if tab storage is full. */ }
 }
 
@@ -362,7 +383,7 @@ async function historyView(slug) {
     move.disabled = true;
     select.onchange = () => { move.disabled = select.value === (deck.folderId ?? ''); };
     move.onclick = () => run(async () => {
-      if (!confirm(deck.title + ' → ' + select.selectedOptions[0].text + ' 변경할까요?')) {
+      if (!await ask(deck.title + ' → ' + select.selectedOptions[0].text + ' 변경할까요?')) {
         select.value = deck.folderId ?? '';
         move.disabled = true;
         return;
@@ -381,7 +402,7 @@ async function historyView(slug) {
     const toggle = document.createElement('button');
     toggle.textContent = deck.takenDown ? '게시 재개' : '게시 중단';
     toggle.onclick = () => run(async () => {
-      if (!confirm(audience(deck.customer) + ' / ' + slug + ' ' + toggle.textContent + '할까요?')) return;
+      if (!await ask(audience(deck.customer) + ' / ' + slug + ' ' + toggle.textContent + '할까요?')) return;
       await api('decks/' + slug + '/takedown', 'POST', { hidden: !deck.takenDown });
       await refreshList();
       await historyView(slug);
@@ -618,29 +639,30 @@ on('returnToBrowser', async () => {
 
 async function logoChange(logo) {
   const customer = $('logoClient').value;
-  if (!customer || !confirm('/' + customer + '/ 로고를 ' + (logo ? '변경' : '삭제') + '할까요?')) return;
+  if (!customer || !await ask('/' + customer + '/ 로고를 ' + (logo ? '변경' : '삭제') + '할까요?')) return;
   await api('admin/customers/' + customer + '/logo', 'PUT', { logo });
   clearMotion();
   message(logo ? '고객 로고를 저장했습니다.' : '고객 로고를 삭제했습니다.');
 }
 
 on('login', () => {
-  location.replace('/');
+  if (page === 'auth' || page === 'signin') notifyHub('route', '/hub/signin/');
+  else notifyHub('retry');
 });
 on('logout', async () => {
-  if (!leaveEditor()) return;
+  if (!await leaveEditor()) return;
   dirty = false;
   $('app').hidden = true;
   await logout();
 });
 on('library', async () => {
-  if (!leaveEditor()) return;
+  if (!await leaveEditor()) return;
   await refreshList();
   dirty = false;
   show('list');
 });
-on('accounts', () => {
-  if (!leaveEditor()) return;
+on('accounts', async () => {
+  if (!await leaveEditor()) return;
   dirty = false;
   show('customers');
 });
@@ -678,7 +700,7 @@ on('passwordForm', async () => {
     throw new Error('고객 목록이 변경되었습니다. 경로를 다시 확인하세요.');
   }
   const action = known ? '비밀번호를 변경' : '고객 경로를 생성';
-  if (!confirm('/' + name + '/ ' + action + '할까요?')) return;
+  if (!await ask('/' + name + '/ ' + action + '할까요?')) return;
   const password = $('password').value;
   $('password').value = '';
   await api('admin/customers/' + name, 'PUT', { password });
@@ -792,30 +814,37 @@ on('logo', async () => {
 on('removeLogo', () => logoChange(null));
 window.addEventListener('storage', () => {
   if (!me || hasSession()) return;
-  if (dirty) sessionStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
+  if (dirty) tabStorage.setItem('recovery', JSON.stringify({ ...draftFields(), savedPathSlug, sub: me.sub }));
   dirty = false;
-  if (localStorage.getItem('remarp.session.v1')) location.replace('/');
-  else location.replace('/signed-out.html');
+  if (!sharedStorage.getItem('remarp.session.v1')) notifyHub('session', null);
+  notifyHub(sharedStorage.getItem('remarp.session.v1') ? 'retry' : 'reload');
 });
 window.onbeforeunload = event => { if (dirty) event.preventDefault(); };
 window.onpageshow = event => { if (event.persisted) location.reload(); };
 
+const params = new URLSearchParams(location.hash.slice(1));
+const page = params.get('page');
 let openCustomers;
 run(async () => {
-  const start = await initialize();
+  if (window.top === window) {
+    const { baseUrl } = await (await fetch('/web.json', { cache: 'no-store' })).json();
+    location.replace(baseUrl + '/hub/mine/' + (location.hash === '#customers' ? '#customers' : ''));
+    return;
+  }
+  const start = await initialize({ page, manage: params.has('manage'), returnTo: params.get('returnTo') });
   if (!start) return;
   baseUrl = start.baseUrl;
   openCustomers = start.openCustomers;
   me = await api('me');
+  $('name').textContent = me.name;
+  $('home').href = baseUrl;
+  $('logout').hidden = false;
   try {
-    for (const [slug, rev] of JSON.parse(sessionStorage.getItem('cleanup:' + me.sub) || '[]')) {
+    for (const [slug, rev] of JSON.parse(tabStorage.getItem('cleanup:' + me.sub) || '[]')) {
       if (typeof slug === 'string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug) &&
           Number.isSafeInteger(rev) && rev > 0) pendingCleanup.set(slug, rev);
     }
   } catch { /* Ignore an unreadable tab-local retry list. */ }
-  $('name').textContent = me.name;
-  $('home').href = baseUrl;
-  $('logout').hidden = false;
   await loadDashboard();
 });
 
@@ -826,8 +855,8 @@ async function loadDashboard() {
   $('app').hidden = false;
   show(openCustomers && me.isAdmin ? 'customers' : 'list');
   if (openCustomers && !me.isAdmin) message('고객 관리는 관리자만 사용할 수 있습니다.', true);
-  const recovery = JSON.parse(sessionStorage.getItem('recovery'));
-  sessionStorage.removeItem('recovery');
+  const recovery = JSON.parse(tabStorage.getItem('recovery'));
+  tabStorage.removeItem('recovery');
   if (recovery?.sub === me.sub) {
     edit(recovery);
     dirty = true;

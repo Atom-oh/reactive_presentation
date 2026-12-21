@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>Reactive Presentations</title>
+  <style>
+    body { margin: 0; background: #f5f7fa; color: #172338; font-family: system-ui, sans-serif; }
+    iframe { display: block; width: 100%; height: 100dvh; border: none; }
+    p { margin: 2rem; }
+  </style>
+</head>
+<body>
+  <p role="status">로그인 확인 중…</p>
+  <script type="module">
+    const page = location.pathname.split('/')[2];
+    const params = new URLSearchParams({ page });
+    let callback = page === 'auth' ? location.search : '';
+    if (page === 'signin') {
+      const requested = new URLSearchParams(location.hash.slice(1)).get('returnTo');
+      if (requested) params.set('returnTo', requested);
+    }
+    if (location.hash === '#customers') params.set('manage', '1');
+    history.replaceState(null, '', location.pathname);
+    if (page === 'mine') document.title = '내 발표자료 / Reactive Presentations';
+
+    async function mount() {
+      if (!window.crossOriginIsolated || window.top !== window) throw new Error();
+      // Retire registrations from before the edge denied service worker scripts.
+      if (navigator.serviceWorker) {
+        const registrations = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(registrations.map(registration => registration.unregister()));
+      }
+      const config = await (await fetch('/config.json', { cache: 'no-store' })).json();
+      if (!config.accountOrigin) throw new Error();
+      const frame = document.createElement('iframe');
+      frame.title = '발표자료 계정';
+      frame.allow = 'cross-origin-isolated; clipboard-write';
+      frame.src = config.accountOrigin + '/#' + params;
+      window.addEventListener('message', event => {
+        if (event.origin !== config.accountOrigin || event.source !== frame.contentWindow) return;
+        const { type, url } = event.data || {};
+        if (type === 'ready' && page === 'auth') {
+          frame.contentWindow.postMessage({ type: 'callback', callback }, config.accountOrigin);
+          callback = '';
+          return;
+        }
+        if (type === 'session') {
+          try {
+            if (Number.isFinite(url) && url > Date.now()) localStorage.setItem('remarp.webUntil', String(url));
+            else localStorage.removeItem('remarp.webUntil');
+          } catch { /* The public link also works without a display hint. */ }
+          return;
+        }
+        if (type === 'reload') return location.replace('/');
+        if (type === 'retry') return location.reload();
+        if (type === 'route' && typeof url === 'string' && url.startsWith('/')) {
+          const destination = new URL(url, location.origin);
+          if (destination.origin === location.origin) location.replace(destination.href);
+          return;
+        }
+        if (type === 'authorize' || type === 'logout') {
+          const target = new URL(url);
+          const path = type === 'authorize' ? '/oauth2/authorize' : '/logout';
+          if (target.origin === 'https://' + config.authDomain && target.pathname === path) location.replace(target);
+        }
+      });
+      document.body.replaceChildren(frame);
+    }
+    mount().catch(() => {
+      document.querySelector('p').textContent = '계정 화면을 불러오지 못했습니다. 최신 브라우저에서 다시 열어 주세요.';
+    });
+  </script>
+</body>
+</html>

@@ -196,7 +196,7 @@ describe('PlatformStack', () => {
 
   it('runs the router on the default behavior with the KVS id substituted', () => {
     const [kvsId] = onlyOne('AWS::CloudFront::KeyValueStore');
-    const [fnId, fn] = onlyOne('AWS::CloudFront::Function');
+    const [fnId, fn] = resource('AWS::CloudFront::Function', 'Router');
     expect(fn.Properties.FunctionConfig.Runtime).toBe('cloudfront-js-2.0');
     expect(JSON.stringify(fn.Properties.FunctionConfig.KeyValueStoreAssociations)).toContain(kvsId);
     const code = JSON.stringify(fn.Properties.FunctionCode);
@@ -398,7 +398,31 @@ describe('PlatformStack', () => {
 });
 
 describe('isolated web publisher', () => {
-  it('binds OAuth callbacks, API CORS and the app shell to the dedicated distribution', () => {
+  it('isolates only the fixed account shell and prevents other pages from framing it', () => {
+    const cfg = resource('AWS::CloudFront::Distribution', 'Cdn')[1].Properties.DistributionConfig;
+    const [id, policy] = resource('AWS::CloudFront::ResponseHeadersPolicy', 'PortalSecurity');
+    const [route, fn] = resource('AWS::CloudFront::Function', 'PortalRoute');
+    const headers = policy.Properties.ResponseHeadersPolicyConfig;
+    expect(headers.SecurityHeadersConfig.FrameOptions.FrameOption).toBe('DENY');
+    expect(headers.CustomHeadersConfig.Items).toEqual(expect.arrayContaining([
+      { Header: 'Cross-Origin-Opener-Policy', Value: 'same-origin', Override: true },
+      { Header: 'Cross-Origin-Embedder-Policy', Value: 'require-corp', Override: true },
+    ]));
+    const isolated = cfg.CacheBehaviors.filter((b: any) => b.ResponseHeadersPolicyId?.Ref === id);
+    expect(isolated.map((b: any) => b.PathPattern).sort()).toEqual([
+      '/hub/auth/', '/hub/mine/', '/hub/signin/',
+    ]);
+    for (const behavior of isolated) {
+      expect(behavior.FunctionAssociations).toEqual([
+        { EventType: 'viewer-request', FunctionARN: { 'Fn::GetAtt': [route, 'FunctionARN'] } },
+      ]);
+    }
+    const handler = new Function(fn.Properties.FunctionCode + '\nreturn handler;')();
+    expect(handler({ request: { uri: '/hub/mine/' } }).uri).toBe('/hub/portal.html');
+    expect(cfg.DefaultCacheBehavior.ResponseHeadersPolicyId).toBeUndefined();
+  });
+
+  it('keeps the private UI and API CORS isolated behind the public OAuth return path', () => {
     const [web, distribution] = resource('AWS::CloudFront::Distribution', 'Web');
     const [assets] = resource('AWS::S3::Bucket', 'WebAssets');
     const [api] = resource('AWS::CloudFront::Distribution', 'Cdn');
@@ -414,11 +438,18 @@ describe('isolated web publisher', () => {
     }
     expect(client.Properties.AllowedOAuthFlows).toEqual(['code']);
     expect(client.Properties.GenerateSecret).toBe(false);
-    for (const urls of [client.Properties.CallbackURLs, client.Properties.LogoutURLs]) {
-      expect(urls).toHaveLength(1);
-      expect(JSON.stringify(urls)).toContain(web);
-      expect(JSON.stringify(urls)).not.toContain(api);
+    expect(client.Properties.CallbackURLs[0]).toBe('https://presentation.atomai.click/hub/auth/');
+    expect(client.Properties.LogoutURLs[0]).toBe('https://presentation.atomai.click/');
+    for (const [urls, path] of [
+      [client.Properties.CallbackURLs, '/index.html'],
+      [client.Properties.LogoutURLs, '/signed-out.html'],
+    ]) {
+      expect(urls).toHaveLength(2);
+      expect(JSON.stringify(urls[1])).toContain(web);
+      expect(JSON.stringify(urls[1])).toContain(path);
     }
+    const [, security] = resource('AWS::CloudFront::ResponseHeadersPolicy', 'WebSecurity');
+    expect(JSON.stringify(security)).toContain('frame-ancestors https://presentation.atomai.click;');
     const [, cors] = resource('AWS::CloudFront::ResponseHeadersPolicy', 'WebApiCors');
     const config = cors.Properties.ResponseHeadersPolicyConfig.CorsConfig;
     expect(config.AccessControlAllowOrigins.Items).toHaveLength(1);

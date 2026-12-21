@@ -1,6 +1,6 @@
 # Remarp platform
 
-Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. The public hub links to the web dashboard through /login/.
+Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. Web login returns to the initiating hub URL. The signed-in link opens the existing dashboard.
 
 How it fits together:
 
@@ -94,18 +94,21 @@ Redeploy with the previous reviewed pair to roll back. Omit **both** installer a
 
 Run the content-review-agent gate (minimum 85) before deployment. Use the existing RemarpPlatform
 stack and production context above including productionCertificateArn and the current publisherGroup.
-Review the diff for a separate private web asset bucket, its CloudFront distribution, the web client
-and branding in the existing pool, and the retained Drafts table. The web distribution's default
-HTTPS domain is the DashboardUrl output. It needs no DNS change. The repository root index.html is the source of truth for hub/index.html. A redeploy can replace
-manual hub index uploads made through publishStatic. The stack deploys the hub index,
-/login/ redirect and customer pages with prune disabled. Invalidate /, /index.html, /hub/index.html,
-/login/ and /hub/login/index.html on the content distribution if older copies are cached.
-A staging stack must set baseUrl to its own reachable HTTPS content origin before testing sign-in.
+The web client signs in at `/hub/signin/`, returns through `/hub/auth/`, and signs out
+to `/`. The original same-origin path, query and fragment are kept in the tab's PKCE flow.
+The previous CloudFront web callback and sign-out URLs remain registered. Direct visits
+to the old Web origin and `/login/` open the existing dashboard at `/hub/mine/`.
+Use the actual staging origin as baseUrl when testing.
 
-Check the public list, login, draft save and reload, sandbox preview, target confirmation, version
-restore, customer gate and logout using test accounts in staging. Dashboard requests carry the
-ID token and a SHA-256 digest for JSON bodies. CloudFront allows CORS only from DashboardUrl.
-The separate dashboard origin shares login across windows via localStorage. OAuth state and recovery drafts stay in sessionStorage. Web and native clients receive one-hour ID and access tokens. Automatic renewal on demand lets users keep working through a 12-hour day without signing in again. Opening another dashboard window restores the shared session. The refresh window ends 30 days after the original sign-in, and renewals do not extend it.
+The public hub stores only a display deadline for the account link. The existing isolated
+Web distribution retains the session and calls the API. The three static portal routes
+require COOP and COEP and deny framing. The edge blocks service worker registration on
+published paths and the portal unregisters old workers. Browsers blocking embedded storage
+may require a storage grant or an exception in site settings. Users may need to sign in
+once when moving from the previous top-level origin. Invalidate `/`, `/index.html`,
+`/login/*`, `/config.json` and `/hub/*` after rollout.
+
+Web and native clients receive one-hour ID and access tokens. Automatic renewal on demand lets users keep working through a 12-hour day without signing in again. Opening another dashboard window restores the shared session. The refresh window ends 30 days after the original sign-in, and renewals do not extend it.
 
 The API checks roles and ownership on each request. Group membership comes from the ID token. After logout or a group change, an already issued ID token can remain valid until it expires, for up to one hour.
 A saved private draft belongs to one Cognito sub and slug. The browser imports plain slide text

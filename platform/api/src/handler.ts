@@ -3,7 +3,6 @@ import type { LambdaFunctionURLEvent, LambdaFunctionURLResult } from 'aws-lambda
 import { createSession, deleteSession } from './remote.js';
 import { requireCaller } from './auth.js';
 import { getDraft, preview, previewPath, publishDraft, publishPath, restoreVersion, saveDraft, savePathDraft, workspace } from './workspace.js';
-import { customerLibrary } from './customer-library.js';
 import { putLogo, deleteCustomer, getCustomerCatalog, getCustomers, putCustomer } from './customers.js';
 import {
   createDeck,
@@ -15,6 +14,7 @@ import {
   putEditors,
   takedownDeck,
 } from './decks.js';
+import { customerLibrary } from './customer-library.js';
 import { edgeMap } from './edge-map.js';
 import { HttpError } from './http-error.js';
 import type { Deps, Route } from './route.js';

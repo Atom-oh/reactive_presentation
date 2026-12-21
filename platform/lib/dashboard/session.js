@@ -39,11 +39,9 @@ function invalidate(previous) {
 
 const encoder = new TextEncoder();
 let callback;
-let embedded = false;
 
 export function notifyHub(type, url) {
-  if (embedded) window.parent.postMessage({ type, url }, config.baseUrl);
-  else location.replace(url);
+  window.parent.postMessage({ type, url }, config.baseUrl);
 }
 let config;
 let session;
@@ -56,8 +54,8 @@ function base64url(bytes) {
 const random = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 const hash = async text => new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text)));
 
-async function login(openCustomers, destination) {
-  const flow = { openCustomers, destination, state: random(), nonce: random(), verifier: random(), created: Date.now() };
+async function login(destination) {
+  const flow = { destination, state: random(), nonce: random(), verifier: random(), created: Date.now() };
   sessionStorage.setItem('flow', JSON.stringify(flow));
   const query = new URLSearchParams({
     client_id: config.clientId, response_type: 'code', redirect_uri: callback, scope: 'openid email profile',
@@ -139,19 +137,14 @@ async function exchange(params, nonce, previous) {
 
 export async function initialize(portal) {
   config = await (await fetch('/web.json', { cache: 'no-store' })).json();
-  embedded = !!portal;
-  if (embedded) {
-    const referrer = new URL(document.referrer);
-    const expected = portal.page === 'public' ? ['/', '/index.html'] : ['/hub/' + portal.page + '/'];
-    if (referrer.origin !== config.baseUrl || !expected.includes(referrer.pathname) || window.parent !== window.top) {
-      throw new Error('공개 발표자료에서 다시 열어 주세요.');
-    }
+  const referrer = new URL(document.referrer);
+  const expected = portal.page === 'public' ? '/' : '/hub/' + portal.page + '/';
+  if (referrer.origin !== config.baseUrl || referrer.pathname !== expected || window.parent !== window.top) {
+    throw new Error('공개 발표자료에서 다시 열어 주세요.');
   }
   callback = config.baseUrl + '/hub/auth/';
-  const query = new URLSearchParams(portal ? portal.callback : location.search);
-  let openCustomers = portal ? portal.manage : location.hash === '#customers';
-  const isCallback = portal ? portal.page === 'auth' :
-    location.pathname === '/index.html' && (query.has('code') || query.has('error'));
+  const query = new URLSearchParams(portal.callback);
+  const isCallback = portal.page === 'auth';
   sessionStorage.removeItem('session');
   if (isCallback || query.has('code') || query.has('error')) {
     const flow = JSON.parse(sessionStorage.getItem('flow'));
@@ -165,17 +158,15 @@ export async function initialize(portal) {
     await exchange({
       grant_type: 'authorization_code', code: query.get('code'), redirect_uri: callback, code_verifier: flow.verifier,
     }, flow.nonce);
-    openCustomers = flow.openCustomers === true;
-    if (embedded) return notifyHub('route', flow.destination);
-  } else {
-    session = readSession();
-    if (portal?.page === 'public' && !session) return;
-    const destination = portal?.page === 'signin' ? '/' :
-      portal?.page === 'customers' ? '/hub/customers/' : '/hub/mine/' + (openCustomers ? '#customers' : '');
-    if (!session) return login(openCustomers, destination);
-    if (portal?.page === 'signin') return notifyHub('route', destination);
+    return notifyHub('route', flow.destination);
   }
-  return { baseUrl: config.baseUrl, openCustomers };
+  session = readSession();
+  if (portal.page === 'public' && !session) return;
+  const destination = portal.page === 'signin' ? '/' :
+    portal.page === 'customers' ? '/hub/customers/' : '/hub/mine/' + (portal.manage ? '#customers' : '');
+  if (!session) return login(destination);
+  if (portal.page === 'signin') return notifyHub('route', destination);
+  return { baseUrl: config.baseUrl, openCustomers: portal.manage };
 }
 
 async function refresh(previous) {

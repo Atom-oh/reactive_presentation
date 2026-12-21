@@ -25,7 +25,8 @@ describe('dashboard and API deck names', () => {
   });
 });
 
-const origin = 'https://dashboard.example';
+const origin = 'https://presentation.example';
+const parent = { postMessage: vi.fn() };
 const key = 'remarp.session.v1';
 const hour = 3600000;
 const shared = new Map<string, string>();
@@ -45,13 +46,14 @@ function tokens(sub = 'first', login = false) {
 
 async function tab(account?: string) {
   vi.resetModules();
-  const flow = JSON.stringify({ nonce: 'nonce', verifier: 'test', state: 'state', created: Date.now() });
+  const flow = JSON.stringify({ destination: '/hub/mine/', nonce: 'nonce', verifier: 'test', state: 'state', created: Date.now() });
   vi.stubGlobal('sessionStorage', { getItem: () => flow, removeItem: vi.fn() });
-  vi.stubGlobal('location', {
-    origin, pathname: '/index.html', search: account ? '?code=' + account + '&state=state' : '', replace: vi.fn(),
-  });
+  const page = account ? 'auth' : 'mine';
+  vi.stubGlobal('document', { referrer: origin + '/hub/' + page + '/' });
   const session = await import(dashboard + 'session.js');
-  await session.initialize();
+  await session.initialize({ page, callback: account ? '?code=' + account + '&state=state' : '' });
+  if (account) expect(parent.postMessage).toHaveBeenCalledWith({ type: 'route', url: '/hub/mine/' }, origin);
+  parent.postMessage.mockClear();
   return session;
 }
 
@@ -60,7 +62,7 @@ describe('isolated dashboard sessions', () => {
     shared.clear();
     renew.mockReset().mockImplementation(async () => tokens());
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.stubGlobal('history', { replaceState: vi.fn() });
+    vi.stubGlobal('window', { parent, top: parent });
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => shared.get(key) ?? null,
       setItem: (key: string, value: string) => shared.set(key, value),
@@ -87,6 +89,17 @@ describe('isolated dashboard sessions', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('keeps anonymous public visits passive and rejects a private frame outside its hub path', async () => {
+    vi.resetModules();
+    vi.stubGlobal('document', { referrer: origin + '/' });
+    vi.stubGlobal('sessionStorage', { removeItem: vi.fn() });
+    parent.postMessage.mockClear();
+    const session = await import(dashboard + 'session.js');
+    await expect(session.initialize({ page: 'public' })).resolves.toBeUndefined();
+    await expect(session.initialize({ page: 'mine' })).rejects.toThrow('공개 발표자료');
+    expect(parent.postMessage).not.toHaveBeenCalled();
   });
 
   it('requires a new confirmation after renewal and accepts only a 204 for deletion', async () => {
@@ -221,14 +234,14 @@ describe('isolated dashboard sessions', () => {
       expect(renew).toHaveBeenCalledTimes(elapsed);
       expect(saved()).toMatchObject({ login, deadline, expires: Date.now() + hour });
     }
-    expect(location.replace).not.toHaveBeenCalled();
+    expect(parent.postMessage).not.toHaveBeenCalled();
 
     vi.setSystemTime(start + 13 * hour);
     const second = await tab();
     expect(second.hasSession()).toBe(true);
     await Promise.all([second.api('me'), first.api('me'), second.api('workspace')]);
     expect(renew).toHaveBeenCalledTimes(13);
-    expect(location.replace).not.toHaveBeenCalled();
+    expect(parent.postMessage).not.toHaveBeenCalled();
 
     // A final renewal can issue an ID token that outlives the original session.
     vi.setSystemTime(deadline - hour / 2);
@@ -270,7 +283,7 @@ describe('isolated dashboard sessions', () => {
     await first.logout();
     expect(other.hasSession()).toBe(true);
     expect(saved().sub).toBe('other');
-    expect(location.replace).toHaveBeenCalledWith('/');
+    expect(parent.postMessage).toHaveBeenCalledWith({ type: 'reload', url: '/' }, origin);
     expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining('/oauth2/revoke'), expect.anything());
   });
 

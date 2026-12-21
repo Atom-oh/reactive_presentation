@@ -1,4 +1,4 @@
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { DynamoDBDocumentClient, GetCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -251,6 +251,7 @@ it('authorizes the customer library before reading metadata and shows only live 
   seedDeck({ slug: 'two', customer: 'beta' });
   seedDeck({ slug: 'hidden', customer: 'empty', takenDown: true });
   seedDeck({ slug: 'public' });
+  const { GetObjectCommand } = await import('@aws-sdk/client-s3');
   s3.on(GetObjectCommand).callsFake(async input => {
     if (input.Key === 'meta/customers/acme/logo.json') {
       return { Body: { transformToString: async () => JSON.stringify({ displayName: '고객 A', poster: 'art' }) } };

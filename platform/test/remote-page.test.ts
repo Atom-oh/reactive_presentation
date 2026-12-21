@@ -29,13 +29,14 @@ async function phone() {
     className = '';
     scrollTop = 0;
     disabled = false;
+    hidden = false;
     attributes = new Map<string, string>();
     appendChild = vi.fn();
     replaceChildren = vi.fn();
     scrollIntoView = vi.fn();
     setAttribute = vi.fn((name: string, value: string) => { this.attributes.set(name, value); });
     getAttribute(name: string) { return this.attributes.get(name); }
-    removeAttribute = vi.fn();
+    removeAttribute(name: string) { this.attributes.delete(name); }
   }
   const elements = new Map<string, Element>();
   function element(id: string) {
@@ -95,6 +96,45 @@ async function phone() {
   };
   return { device, element, buttons, receive, sent, state, tap, commands, swipe };
 }
+
+it('clears presenter content and queued commands while paired before Play, then resumes on the same socket', async () => {
+  const { buttons, element, state, receive, commands, swipe, tap, sent } = await phone();
+  const waiting = { total: 0, index: 0, paused: true, elapsed: 0, nextIndex: -1, title: '연결됨 · Mac에서 발표 시작을 기다리는 중' };
+  const live = { total: 3, index: 0, nextIndex: 1, notes: '도입', hasCard: true };
+  state(2, { ...live, paused: true, blackout: true });
+  await vi.waitFor(() => expect(element('notes').textContent).toBe('도입'));
+  tap();
+  tap();
+  await vi.waitFor(() => expect(commands()).toEqual(['pause']));
+  state(3, waiting);
+  await vi.waitFor(() => expect(element('banner').textContent).toContain('발표 시작'));
+  expect(element('dot').className).toBe('on');
+  expect(buttons.every(button => button.disabled)).toBe(true);
+  expect(element('card').hidden).toBe(true);
+  expect(element('timer').hidden).toBe(true);
+  expect(element('timer').getAttribute('aria-label')).toBeUndefined();
+  for (const id of ['timer', 'notes', 'nextTitle', 'title']) expect(element(id).textContent).toBe('');
+  receive({ op: 'ack', seq: 2 });
+  buttons.forEach(button => button.dispatchEvent(new Event('click')));
+  swipe(0, 160);
+  swipe(-160, 0);
+  receive({ op: 'offline' });
+  await vi.waitFor(() => expect(element('dot').className).toBe('off'));
+  receive({ op: 'online' });
+  await vi.waitFor(() => expect(sent).toEqual([1, 2, 3]));
+  receive({ op: 'ack', seq: 3 });
+  state(4, waiting);
+  await vi.waitFor(() => expect(element('dot').className).toBe('on'));
+  expect(commands()).toEqual(['pause']);
+  expect(buttons.every(button => button.disabled)).toBe(true);
+  state(5, live);
+  await vi.waitFor(() => expect(element('notes').textContent).toBe('도입'));
+  expect(element('card').hidden || element('timer').hidden).toBe(false);
+  expect(element('banner').textContent).toBe('');
+  expect(buttons.every(button => !button.disabled)).toBe(true);
+  swipe(0, 160);
+  await vi.waitFor(() => expect(commands()).toEqual(['pause', 'next']));
+});
 
 it('ignores ping and mismatched errors before changing the UI or releasing a queued command', async () => {
   const { device, element, buttons, receive, sent, tap } = await phone();

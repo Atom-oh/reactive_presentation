@@ -17,16 +17,20 @@
   let authenticated = false, pending = null;
   let outgoing = { tail: Promise.resolve() }, incoming = Promise.resolve();
   let lastMessage = 0, lastPing = 0, lastHello = 0, nextSeq = 0, stateSeq = 0, highest = 0;
-  let expiresAt = Date.now() + 14400000, enabled = false;
+  let expiresAt = Date.now() + 14400000, connected = false, enabled = false;
   let state = null, baseElapsed = 0, receivedAt = 0;
   const seen = new Set(), images = new Map();
 
   function status(text, terminal = false) {
-    enabled = !text;
+    connected = !text;
+    const waiting = connected && !state;
+    enabled = connected && !waiting;
+    if (!enabled) sx = null;
     $('request').textContent = '';
-    $('banner').textContent = text;
-    $('banner').className = terminal ? 'bad' : '';
-    $('dot').className = enabled ? 'on' : 'off';
+    const banner = waiting ? 'Mac에 연결되었습니다. 발표 시작을 기다리는 중입니다. Mac에서 ▶를 누르세요.' : text;
+    if ($('banner').textContent !== banner) $('banner').textContent = banner;
+    $('banner').className = waiting ? 'waiting' : terminal ? 'bad' : '';
+    $('dot').className = connected ? 'on' : 'off';
     document.querySelectorAll('button').forEach(b => b.disabled = !enabled);
   }
 
@@ -163,8 +167,8 @@
     if (message.type === 'thumb') chunk(message, seq);
     if (message.type === 'state' && seq > stateSeq) {
       stateSeq = seq;
-      status('');
       render(message);
+      status('');
     }
   }
 
@@ -196,7 +200,7 @@
     const now = Date.now();
     if (now >= expiresAt) return end('연결이 만료되었습니다. 새 QR 코드를 스캔하세요.');
     if (socket && now - lastMessage > (authenticated ? 65000 : 15000)) socket.close();
-    if (!enabled && authenticated && socket?.readyState === 1 && now - lastHello > 10000) hello();
+    if (!connected && authenticated && socket?.readyState === 1 && now - lastHello > 10000) hello();
     if (socket?.readyState === 1 && now - lastPing >= 45000) {
       lastPing = now;
       socket.send(JSON.stringify({ op: 'ping' }));
@@ -246,6 +250,20 @@
   }
 
   function render(m) {
+    const waiting = m.total === 0;
+    $('timer').hidden = $('card').hidden = waiting;
+    if (waiting) {
+      if (enabled) discardOutgoing();
+      state = shownNotes = shownCard = shownStep = null;
+      images.clear();
+      thumbnail();
+      $('deck').textContent = 'remarp';
+      for (const id of ['timer', 'pos', 'title', 'cue', 'notes', 'nextTitle']) $(id).textContent = '';
+      $('timer').removeAttribute('aria-label');
+      $('black').className = '';
+      $('black').textContent = '화면 가리기';
+      return;
+    }
     state = m; baseElapsed = m.elapsed || 0; receivedAt = Date.now();
     $('deck').textContent = m.deck || 'remarp';
     $('pos').textContent = '';
@@ -275,7 +293,6 @@
     $('black').className = m.blackout ? 'on' : '';
     $('black').textContent = m.blackout ? '화면 다시 보이기' : '화면 가리기';
     $('timer').className = m.paused ? 'paused' : '';
-    $('go').disabled = $('prev').disabled = !socket;
     tickTimer();
   }
 
@@ -297,7 +314,7 @@
   }
   var sx = null, sy = null, tops = [];
   $('card').addEventListener('touchstart', function (e) {
-    if (e.touches.length !== 1) { sx = null; return; }
+    if (!enabled || e.touches.length !== 1) { sx = null; return; }
     sx = e.touches[0].clientX; sy = e.touches[0].clientY; tops = scrollers(e.target);
   }, { passive: true });
   $('card').addEventListener('touchend', function (e) {

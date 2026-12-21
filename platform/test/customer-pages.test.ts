@@ -247,7 +247,8 @@ describe('customer.html', () => {
     await list.init();
     expect(fetch).toHaveBeenCalledWith('catalog.json', { cache: 'no-store' });
     expect(storage.size).toBe(0);
-    const cards = page.byId.decks.children;
+    const cards = page.byId.decks.children.map(card => card.children[0]);
+    expect(page.byId.decks.children[0].children[1].text).toBe('PDF로 저장');
     expect(cards.map((c) => c.href)).toEqual(['/acme/cust-a/', '/acme/vllm/toc.html']);
     expect(cards[0].text).toContain('<b>제목</b>');
     expect(cards[0].text).toContain('설명');
@@ -288,7 +289,7 @@ describe('customer.html', () => {
       vi.stubGlobal('matchMedia', () => ({ matches: true }));
       const page = fakePage('/sample/', [...IDS, 'heading', 'logo']);
       await list.init();
-      expect(page.byId.decks.children[0].text).toBe(FILE_TITLE);
+      expect(page.byId.decks.children[0].children[0].text).toBe(FILE_TITLE);
       expect(page.byId.heading.textContent).toBe('');
       if (logo) expect(page.byId.logo).toMatchObject({ src: 'data:image/png;base64,AA==' });
     },
@@ -305,7 +306,8 @@ describe('customer.html', () => {
     await list.init();
     expect(page.byId.heading.textContent).toBe('예시기업 전용 발표자료');
     expect((page.document as { title?: string }).title).toBe('예시기업 전용 발표자료');
-    const cards = page.byId.decks.children;
+    const cards = page.byId.decks.children.map(card => card.children[0]);
+    expect(page.byId.decks.children[0].children[1].text).toBe('PDF로 저장');
     expect(cards.map((c) => c.href)).toEqual(['/sample/sample-one/', '/sample/sample-two/toc.html']);
     expect(cards[0].children[0].textContent).toBe('Demo Part1 기초');
     expect(cards[0].text).toContain('2025-01-02');

@@ -1,5 +1,33 @@
 // Bundled after SlideFramework for both legacy blocks and HTML v1.
 ;(() => {
+  // Direct shared links have no catalog around them. Keep export out of
+  // embedded viewers, including the frame that prepares the PDF.
+  if (window === window.top) {
+    function addPDF() {
+      if (!document.querySelector('.slide-deck .slide')) return;
+      const script = document.createElement('script');
+      script.src = '/common/share-pdf.js';
+      script.onload = () => {
+        const button = document.createElement('button');
+        button.textContent = 'PDF로 저장';
+        button.className = 'rp-save-pdf';
+        button.onclick = () => window.sharePDF(location.pathname);
+        const style = document.createElement('style');
+        style.textContent = `
+          .rp-save-pdf { position: fixed; right: 12px; top: 12px; z-index: 1000;
+            font: 500 14px system-ui; padding: 7px 12px; border-radius: 20px;
+            color: #175cd3; background: white; border: 1px solid #d6dce5; cursor: pointer }
+          :fullscreen .rp-save-pdf { display: none }
+          @media print { .rp-save-pdf { display: none } }`;
+        document.head.append(style);
+        document.body.append(button);
+      };
+      document.head.append(script);
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', addPDF);
+    else addPDF();
+  }
+
   if (!matchMedia('(pointer: coarse) and (hover: none)').matches) return;
 
   function mount() {

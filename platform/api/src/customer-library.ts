@@ -27,8 +27,12 @@ async function displayName(name: string): Promise<string> {
     }
     return label;
   } catch (error) {
-    if (error instanceof SyntaxError || (error instanceof Error && ['NotFound', 'NoSuchKey'].includes(error.name))) return name;
-    throw error;
+    // Logo metadata is optional. Leave failures uncached so the next visit can recover.
+    const code = error instanceof Error ? error.name : 'unknown';
+    if (code !== 'NotFound' && code !== 'NoSuchKey') {
+      console.warn('customer logo unavailable', { customer: name, error: code });
+    }
+    return name;
   }
 }
 

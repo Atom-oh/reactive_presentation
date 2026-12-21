@@ -192,7 +192,7 @@ const messages = {
   route_taken: '사이트에서 사용 중인 경로입니다. 다른 고객 경로를 입력하세요.',
   password_view_denied: '이 계정은 고객 비밀번호를 볼 수 없습니다. 비밀번호가 필요하면 관리자에게 요청하세요.',
   customer_exists: '이미 등록된 고객 경로입니다. 목록에서 선택해 비밀번호를 재설정하세요.',
-  weak_password: '비밀번호는 8자 이상 입력하세요.', password_too_long: '비밀번호는 128자까지 입력할 수 있습니다.',
+  weak_password: '비밀번호는 앞뒤 공백을 빼고 8자 이상 입력하세요.', password_too_long: '비밀번호는 128자까지 입력할 수 있습니다.',
   password_not_stored: '고객 경로에는 새 비밀번호가 적용됐지만 확인용 사본을 저장하지 못했습니다. 비밀번호를 다시 재설정하세요.',
   forbidden: '이 작업을 수행할 권한이 없습니다.', unknown_customer: '고객 경로를 다시 확인하세요.',
   bad_request: '입력 내용을 확인하세요. 슬라이드는 1~300장까지 지원합니다.',

@@ -733,6 +733,13 @@ on('preview', async () => {
   $('viewer').showModal();
 });
 $('close').onclick = () => $('viewer').close();
+// The API still set the password when a later step failed; these say what is left to do.
+const STEP_WARNINGS = {
+  logo_not_cleared: '이전 로고를 지우지 못했습니다. 로고 삭제를 다시 눌러 주세요.',
+  catalog_not_published: '고객 자료 목록을 게시하지 못했습니다. 다음 고객 변경이나 덱 게시 때 다시 게시됩니다.',
+};
+const stepWarnings = (warnings) => (Array.isArray(warnings) ? warnings : [])
+  .map(w => ' ' + (STEP_WARNINGS[w] || '일부 후속 작업이 실패했습니다(' + w + ').')).join('');
 on('passwordForm', async () => {
   const name = $('customer').value;
   if (publishing && name === publishing.slug) throw new Error('초안 게시 경로와 다른 고객 경로를 입력하세요.');
@@ -761,6 +768,7 @@ on('passwordForm', async () => {
     if (error.body?.password) {
       showRevealed(name, error.body.password, '고객 경로에는 이 비밀번호가 적용됐지만 확인용 사본을 저장하지 못했습니다. 지금 복사해 두고 비밀번호를 다시 재설정하세요.', false);
     }
+    error.message += stepWarnings(error.body?.warnings);
     throw error;
   }
   if (result.password) showRevealed(name, result.password, '새 비밀번호입니다. 고객에게 전달하세요. 고객 목록에서 다시 확인할 수 있습니다.');
@@ -770,7 +778,7 @@ on('passwordForm', async () => {
     throw new Error('고객 저장 완료. 목록을 새로고침하세요.');
   }
   $('logoClient').value = name;
-  message(known ? '비밀번호를 재설정했습니다.' : '고객 경로를 만들었습니다.');
+  message((known ? '비밀번호를 재설정했습니다.' : '고객 경로를 만들었습니다.') + stepWarnings(result.warnings));
 }, 'submit');
 $('generatePassword').onchange = syncPasswordMode;
 // A restored form state can uncheck the box without a change event.

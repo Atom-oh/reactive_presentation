@@ -469,7 +469,10 @@ URLs it was created with for up to four hours, including reconnects.
    `-c remoteRelayOriginCertificateArn="${RELAY_CERT_ARN:?}"` (the existing ACM
    certificate for `*.atomai.click` in ap-northeast-2; no new certificate) and
    `-c remoteRelayOriginZoneId="${ZONE_ID:?}"` (the public `atomai.click` zone).
-   Synthesis fails when either is missing. The deploy creates the regional custom
+   Synthesis fails when either is missing. Only the production alias
+   (`productionCertificateArn`) uses the committed name. Any other stack in the account would collide with
+   its domain and record, so it stays on execute-api and refuses `enforce`/`closed` (deploy it
+   with `-c remoteRelayStage=urls`). The deploy creates the regional custom
    domain (TLS 1.2), the API mapping with key `live`, and an alias A record. It also
    points the `/relay/ws` origin and `REMOTE_CALLBACK` (`https://<domain>/live`,
    PostToConnection) at the domain. The distribution and Lambdas wait for the mapping and record.

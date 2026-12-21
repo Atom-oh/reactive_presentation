@@ -39,7 +39,8 @@ export function parseDenyList(raw: string): DenyList {
 export function canViewPasswords(caller: Caller): boolean {
   let deny: DenyList;
   try {
-    deny = parseDenyList(process.env.PASSWORD_VIEW_DENY ?? DEFAULT_PASSWORD_VIEW_DENY);
+    // Blank counts as unset, so clearing the variable by hand keeps the default rather than denying nobody.
+    deny = parseDenyList(process.env.PASSWORD_VIEW_DENY?.trim() || DEFAULT_PASSWORD_VIEW_DENY);
   } catch (error) {
     // The stack validates the list at synth; a broken one here fails closed instead of failing the request.
     console.error('password view deny list unreadable', { error: error instanceof Error ? error.name : 'unknown' });

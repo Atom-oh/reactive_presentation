@@ -41,6 +41,13 @@ describe('canViewPasswords', () => {
     expect(canViewPasswords(caller('demo@atomai.click'))).toBe(true);
   });
 
+  it.each(['', '  '])('keeps the default for a blank PASSWORD_VIEW_DENY %j instead of denying nobody', (raw) => {
+    vi.stubEnv('PASSWORD_VIEW_DENY', raw);
+    expect(canViewPasswords(caller('demo@atomai.click'))).toBe(false);
+    expect(canViewPasswords(caller('changed@else.where', 'd4a80dfc-5071-7081-26ba-fa037d655bdd'))).toBe(false);
+    expect(canViewPasswords(caller('someone@atomai.click'))).toBe(true);
+  });
+
   it('fails closed on an unreadable list', () => {
     vi.stubEnv('PASSWORD_VIEW_DENY', 'not-an-entry');
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});

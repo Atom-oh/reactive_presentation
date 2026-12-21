@@ -319,6 +319,35 @@ describe('PUT /api/v1/admin/customers/{customer} create and generate', () => {
     expect(s3Put('meta/customers/acme/logo.json').map((i) => i.Body)).toEqual(['null']);
   });
 
+  it('keeps the secret, the audit line, the catalog and the generated password when clearing the logo fails', async () => {
+    s3.on(PutObjectCommand, { Key: 'meta/customers/acme/logo.json' }).rejects(new Error('s3 down'));
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { generate: true, create: true });
+    const audit = info.mock.calls.map((c) => JSON.parse(String(c[0])));
+    const logged = JSON.stringify([info.mock.calls, errors.mock.calls]);
+    info.mockRestore();
+    errors.mockRestore();
+    expect(r.statusCode).toBe(200);
+    expect(r.json).toEqual({ customer: 'acme', created: true, password: expect.any(String), generated: true, warnings: ['logo_not_cleared'] });
+    expect(kvs.get('acme')).toBe('c:' + customerHash('acme', r.json.password));
+    expect(secrets.has('acme')).toBe(true);
+    expect(audit.map((a) => [a.event, a.stored])).toEqual([['customer_password_set', true]]);
+    expect(s3Put('meta/customers/acme/catalog.json')).toHaveLength(1);
+    expect(logged).not.toContain(r.json.password);
+  });
+
+  it('still returns the password with a warning when publishing the catalog fails', async () => {
+    s3.on(PutObjectCommand, { Key: 'meta/customers/acme/catalog.json' }).rejects(new Error('s3 down'));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { r } = await quietCall({ generate: true, create: true });
+    errors.mockRestore();
+    expect(r.statusCode).toBe(200);
+    expect(r.json.warnings).toEqual(['catalog_not_published']);
+    expect(kvs.get('acme')).toBe('c:' + customerHash('acme', r.json.password));
+    expect(secrets.has('acme')).toBe(true);
+  });
+
   it('creates with a typed password under create and returns no password', async () => {
     const { r } = await quietCall({ password: PASSWORD, create: true });
     expect(r.statusCode).toBe(200);
@@ -510,16 +539,44 @@ describe('GET /api/v1/customers/{customer}/password', () => {
     expect(logged).not.toContain(PASSWORD);
   });
 
-  it('is 401 without a token, 404 for a non-customer, and 403 outside the publisher group', async () => {
+  it('is 401 without a token, 404 for a non-customer, and 403 outside the publisher group, auditing each signed-in refusal', async () => {
     kvs.set('deck-p', 'd:v1-aa');
-    expect((await view(undefined)).r.statusCode).toBe(401);
-    expect((await view('user', 'deck-p')).r.statusCode).toBe(404);
+    const anonymous = await view(undefined);
+    expect(anonymous.r.statusCode).toBe(401);
+    // No verified caller to name, so a 401 has no audit line.
+    expect(anonymous.audit).toEqual([]);
+    const missing = await view('user', 'deck-p');
+    expect(missing.r.statusCode).toBe(404);
+    expect(missing.audit).toEqual([{
+      event: 'customer_password_view', customer: 'deck-p', sub: 'sub-user', email: 'user@x.io', outcome: 'not_found', at: expect.any(String),
+    }]);
     vi.stubEnv('PUBLISHER_GROUP', 'publishers');
     kvs.set('acme', ACME);
     const { r, audit } = await view('user');
     expect(r.statusCode).toBe(403);
-    expect(audit).toEqual([]);
+    expect(audit.map((a) => [a.customer, a.sub, a.outcome])).toEqual([['acme', 'sub-user', 'forbidden']]);
     expect(kms.commandCalls(DecryptCommand)).toHaveLength(0);
+  });
+
+  it('caps the audited name of an invalid path', async () => {
+    const { r, audit } = await view('user', 'x'.repeat(300));
+    expect(r.statusCode).toBe(404);
+    expect(audit).toHaveLength(1);
+    expect(audit[0].customer).toBe('x'.repeat(128));
+  });
+
+  it.each([
+    ['the secrets table', () => { ddb.on(GetCommand, { TableName: SECRETS }).rejects(new Error('ddb down')); }],
+    ['the KVS customer check', () => { edgeMap.get.mockRejectedValueOnce(new Error('kvs down')); }],
+    ['the KVS check after decrypting', () => { edgeMap.get.mockImplementationOnce(async (k: string) => kvs.get(k)).mockRejectedValueOnce(new Error('kvs down')); }],
+  ])('audits one error line, without the password, when %s fails', async (_, fail) => {
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    fail();
+    const { r, audit, logged } = await view('user');
+    expect(r.statusCode).toBe(500);
+    expect(r.body).not.toContain(PASSWORD);
+    expect(audit.map((a) => [a.customer, a.outcome])).toEqual([['acme', 'error']]);
+    expect(logged).not.toContain(PASSWORD);
   });
 
   it('keeps the secret after a reset and removes it with the customer', async () => {
@@ -635,6 +692,21 @@ describe('PUT /api/v1/admin/customers/{customer} secret storage failures', () =>
     expect(lines.join()).not.toContain(PASSWORD);
   });
 
+  it('is still 503 with the generated password when the catalog cannot be published either', async () => {
+    ddb.on(PutCommand, { TableName: SECRETS }).rejects(new Error('ddb down'));
+    s3.on(PutObjectCommand, { Key: 'meta/customers/acme/catalog.json' }).rejects(new Error('s3 down'));
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { generate: true, create: true });
+    const audit = info.mock.calls.map((c) => JSON.parse(String(c[0])));
+    info.mockRestore();
+    errors.mockRestore();
+    expect(r.statusCode).toBe(503);
+    expect(r.json).toMatchObject({ code: 'password_not_stored', generated: true, warnings: ['catalog_not_published'] });
+    expect(kvs.get('acme')).toBe('c:' + customerHash('acme', r.json.password));
+    expect(audit.map((a) => [a.event, a.stored])).toEqual([['customer_password_set', false]]);
+  });
+
   it('does not echo a typed password in the 503', async () => {
     ddb.on(PutCommand, { TableName: SECRETS }).rejects(new Error('ddb down'));
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -660,6 +732,22 @@ describe('PUT /api/v1/admin/customers/{customer} secret storage failures', () =>
     expect((await call('DELETE', '/api/v1/admin/customers/acme', 'admin')).statusCode).toBe(204);
     expect(kvs.has('acme')).toBe(false);
     expect(secrets.has('acme')).toBe(false);
+  });
+
+  it.each([['8 spaces', ' '.repeat(8)], ['4 emoji', '🔑🔑🔑🔑'], ['7 letters padded with spaces', '  abcdefg  ']])(
+    'rejects %s as weak_password', async (_, password) => {
+      const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password });
+      expect(r.statusCode).toBe(400);
+      expect(r.json.code).toBe('weak_password');
+      expect(kms.commandCalls(EncryptCommand)).toHaveLength(0);
+    });
+
+  it('keeps edge spaces of a typed password, because the gate hashes what the customer types', async () => {
+    const quiet = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: ' ' + PASSWORD + ' ' });
+    quiet.mockRestore();
+    expect(r.statusCode).toBe(200);
+    expect(kvs.get('acme')).toBe('c:' + customerHash('acme', ' ' + PASSWORD + ' '));
   });
 
   it('rejects a typed password longer than 128 characters', async () => {

@@ -37,6 +37,8 @@ export function generatePassword(): string {
   return groups.join('-');
 }
 
+const errorName = (error: unknown) => (error instanceof Error ? error.name : 'unknown');
+
 const customerExists = (name: string) => new HttpError(409, 'customer_exists', `${name} is already a customer`);
 const routeTaken = (name: string) => new HttpError(409, 'route_taken', `${name} is already a site path`);
 
@@ -61,7 +63,9 @@ export async function putCustomer({ caller, params, body, deps }: RouteContext):
     if (password !== undefined) throw badRequest('send either password or generate');
     password = generatePassword();
   }
-  if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) {
+  // Counted in code points and without edge whitespace, so 8 spaces or 4 emoji are not 8 characters.
+  // Only a check: the gate hashes what the customer types, so the stored value is never trimmed.
+  if (typeof password !== 'string' || [...password.trim()].length < MIN_PASSWORD_LENGTH) {
     throw new HttpError(400, 'weak_password', `password must be at least ${MIN_PASSWORD_LENGTH} characters`);
   }
   if (password.length > MAX_PASSWORD_LENGTH) {
@@ -84,29 +88,41 @@ export async function putCustomer({ caller, params, body, deps }: RouteContext):
     if (!(error instanceof KeyExistsError)) throw error;
     throw isCustomerValue(error.value) ? customerExists(name) : routeTaken(name);
   }
-  if (current === undefined && create) await writeLogo(name, null);
   const created = current === undefined;
   const at = new Date().toISOString();
+  // The secret and the audit line come before every other write, so nothing after them can lose the password.
   // After the KVS write: a failure here only leaves a secret that no longer matches, shown as reset_required.
   let stored = true;
   try {
     await putSecret({ customer: name, ciphertext, routeDigest: routeDigest(value), updatedAt: at, updatedBy: caller.sub });
   } catch (error) {
     stored = false;
-    console.error('customer secret not stored', { customer: name, error: error instanceof Error ? error.name : 'unknown' });
+    console.error('customer secret not stored', { customer: name, error: errorName(error) });
   }
   console.info(JSON.stringify({
     event: 'customer_password_set', customer: name, sub: caller.sub, email: caller.email, created, generated, stored, at,
   }));
+  // The gate already uses the new password, so these steps only report a failure instead of losing the response.
+  const warnings: string[] = [];
+  const attempt = async (warning: string, step: () => Promise<unknown>) => {
+    try {
+      await step();
+    } catch (error) {
+      warnings.push(warning);
+      console.error('customer update step failed', { customer: name, step: warning, error: errorName(error) });
+    }
+  };
+  if (current === undefined && create) await attempt('logo_not_cleared', () => writeLogo(name, null));
   // The customer exists in the KVS either way, so its catalog must too.
-  await publishListings(deps.edgeMap);
+  await attempt('catalog_not_published', () => publishListings(deps.edgeMap));
+  const extra = warnings.length ? { warnings } : {};
   if (!stored) {
     // The gate already uses a generated password, so hand it over rather than lock every viewer out.
     throw new HttpError(503, 'password_not_stored',
       `${name} now uses the new password, but it could not be stored for viewing; reset it again without create`,
-      generated ? { customer: name, created, password, generated: true } : { customer: name, created });
+      generated ? { customer: name, created, password, generated: true, ...extra } : { customer: name, created, ...extra });
   }
-  const result = { customer: name, created };
+  const result = { customer: name, created, ...extra };
   return { status: 200, body: generated ? { ...result, password, generated: true } : result };
 }
 
@@ -131,7 +147,7 @@ export async function getCustomers({ caller, deps }: RouteContext): Promise<Rout
     listDecks(),
     deps.edgeMap.list(),
     secretDigests().catch((error: unknown) => {
-      console.error('customer secrets unavailable', { error: error instanceof Error ? error.name : 'unknown' });
+      console.error('customer secrets unavailable', { error: errorName(error) });
       return undefined;
     }),
   ]);
@@ -149,37 +165,39 @@ type PasswordView =
   | { customer: string; status: 'available'; password: string; updatedAt: string }
   | { customer: string; status: 'reset_required'; reason: 'not_stored' | 'out_of_sync' };
 
-/** Any customer reader may see the password; every attempt is logged without it. */
+// The path is unvalidated on 403 and 404, so its audit copy is capped (JSON.stringify escapes the rest).
+const MAX_AUDITED_NAME = 128;
+
+/** Any customer reader may see the password; every authenticated attempt is logged once, without it. */
 export async function getCustomerPassword(ctx: RouteContext): Promise<RouteResult> {
   const { caller } = ctx;
-  requireCustomerReader(caller);
-  const name = await requireCustomer(ctx);
   const audit = (outcome: string) => console.info(JSON.stringify({
-    event: 'customer_password_view', customer: name, sub: caller.sub, email: caller.email, outcome, at: new Date().toISOString(),
+    event: 'customer_password_view', customer: String(ctx.params.customer ?? '').slice(0, MAX_AUDITED_NAME),
+    sub: caller.sub, email: caller.email, outcome, at: new Date().toISOString(),
   }));
-  if (!canViewPasswords(caller)) {
-    audit('denied');
-    throw new HttpError(403, 'password_view_denied', 'this account may not view customer passwords');
-  }
   let view: PasswordView;
-  const secret = await getSecret(name);
-  if (!secret) {
-    view = { customer: name, status: 'reset_required', reason: 'not_stored' };
-  } else {
-    let password: string;
-    try {
-      password = await openPassword(name, secret.ciphertext);
-    } catch (error) {
-      audit('error');
-      throw error;
-    }
-    // The KVS decides who gets in, so the stored copy is only shown while it still opens the gate.
-    view = (await ctx.deps.edgeMap.get(name)) === customerValue(customerHash(name, password))
-      ? { customer: name, status: 'available', password, updatedAt: secret.updatedAt }
-      : { customer: name, status: 'reset_required', reason: 'out_of_sync' };
+  try {
+    view = await readPassword(ctx);
+  } catch (error) {
+    audit(error instanceof HttpError && error.status === 403 ? (error.code === 'forbidden' ? 'forbidden' : 'denied')
+      : error instanceof HttpError && error.status === 404 ? 'not_found' : 'error');
+    throw error;
   }
   audit(view.status === 'available' ? 'shown' : view.reason);
   return { status: 200, body: view };
+}
+
+async function readPassword(ctx: RouteContext): Promise<PasswordView> {
+  requireCustomerReader(ctx.caller);
+  const name = await requireCustomer(ctx);
+  if (!canViewPasswords(ctx.caller)) throw new HttpError(403, 'password_view_denied', 'this account may not view customer passwords');
+  const secret = await getSecret(name);
+  if (!secret) return { customer: name, status: 'reset_required', reason: 'not_stored' };
+  const password = await openPassword(name, secret.ciphertext);
+  // The KVS decides who gets in, so the stored copy is only shown while it still opens the gate.
+  return (await ctx.deps.edgeMap.get(name)) === customerValue(customerHash(name, password))
+    ? { customer: name, status: 'available', password, updatedAt: secret.updatedAt }
+    : { customer: name, status: 'reset_required', reason: 'out_of_sync' };
 }
 
 export async function getCustomerCatalog(ctx: RouteContext): Promise<RouteResult> {

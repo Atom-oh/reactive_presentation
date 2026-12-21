@@ -2,11 +2,13 @@ import { ApiGatewayManagementApiClient, PostToConnectionCommand } from '@aws-sdk
 import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, TransactWriteCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from '../api/src/handler.js';
 import { relay } from '../api/src/remote.js';
 import { handler as page } from '../api/src/remote-page.js';
 import { handler as socket } from '../api/src/remote-socket.js';
+import { resetEdgeCache } from '../api/src/remote-edge.js';
+import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 
 const db = mockClient(DynamoDBDocumentClient);
 const rows = new Map<string, Record<string, any>>();
@@ -21,8 +23,10 @@ const session = (sub?: string, sid?: string) => api({
 
 beforeEach(() => {
   vi.stubEnv('REMOTE_TABLE', 'relay');
-  vi.stubEnv('REMOTE_WS', 'wss://socket.example/live');
-  vi.stubEnv('REMOTE_PHONE', 'https://phone.example/');
+  vi.stubEnv('REMOTE_WS', 'wss://deck.example/relay/ws');
+  vi.stubEnv('REMOTE_CALLBACK', 'https://socket.example/live');
+  vi.stubEnv('REMOTE_PHONE', 'https://deck.example/relay/');
+  vi.stubEnv('REMOTE_ORIGINS', 'https://deck.example https://phone.example');
   rows.clear();
   db.reset();
   db.on(GetCommand).callsFake(({ Key }) => ({ Item: structuredClone(rows.get(Key.id)) }));
@@ -116,15 +120,119 @@ it('enforces invite and session deadlines before asynchronous TTL cleanup', asyn
   expect((await send('mac', { op: 'ping' })).get('mac')?.code).toBe('denied');
 });
 
-it('limits browser connections to the separate phone origin and pins the inline script', async () => {
-  const connect = (origin: string) => socket({ isBase64Encoded: false, requestContext: { routeKey: '$connect', connectionId: 'test' }, headers: { origin } });
-  expect((await connect('https://deck.example')).statusCode).toBe(403);
-  expect((await connect('https://phone.example')).statusCode).toBe(200);
+it('admits only the platform and legacy phone page origins and pins the inline script', async () => {
+  const connect = (headers: Record<string, string>) => socket({ isBase64Encoded: false, requestContext: { routeKey: '$connect', connectionId: 'test' }, headers });
+  // Phase 1: the CloudFront page and the legacy execute-api page share one socket.
+  expect((await connect({ origin: 'https://evil.example' })).statusCode).toBe(403);
+  expect((await connect({ origin: 'https://deck.example/' })).statusCode).toBe(403);
+  expect((await connect({ Origin: 'https://deck.example' })).statusCode).toBe(200);
+  expect((await connect({ origin: 'https://phone.example' })).statusCode).toBe(200);
+  // The Mac's URLSession sends no Origin.
+  expect((await connect({})).statusCode).toBe(200);
   const response = await page();
   const source = response.body.split('<script>')[1].split('</script>')[0];
   const digest = createHash('sha256').update(source).digest('base64');
   expect(response.headers['Content-Security-Policy']).toContain("script-src 'sha256-" + digest + "'");
-  expect(source).toContain('wss://socket.example/live');
+  expect(response.headers['Content-Security-Policy']).toContain('connect-src wss://deck.example/relay/ws');
+  expect(source).toContain('wss://deck.example/relay/ws');
+});
+
+it('hands out the public URLs but posts to the API callback endpoint', async () => {
+  const created = JSON.parse((await session('owner')).body!);
+  expect(created).toMatchObject({ wsUrl: 'wss://deck.example/relay/ws', phoneUrl: 'https://deck.example/relay/' });
+  const gateway = mockClient(ApiGatewayManagementApiClient);
+  try {
+    gateway.on(PostToConnectionCommand).resolves({});
+    await socket({ requestContext: { routeKey: '$default', connectionId: 'bad' }, body: '{', isBase64Encoded: false });
+    const client = gateway.send.getCall(0).thisValue as ApiGatewayManagementApiClient;
+    const endpoint = await client.config.endpoint!();
+    expect(`${endpoint.protocol}//${endpoint.hostname}${endpoint.path}`).toBe('https://socket.example/live');
+  } finally {
+    gateway.restore();
+  }
+});
+
+describe('CloudFront origin header', () => {
+  const secrets = mockClient(SecretsManagerClient);
+  const SECRET = 'S'.repeat(64);
+  const connect = (headers: Record<string, string>) => socket({ isBase64Encoded: false, requestContext: { routeKey: '$connect', connectionId: 'test' }, headers });
+  const log = vi.spyOn(console, 'log');
+  const notFound = () => Object.assign(new Error('no version'), { name: 'ResourceNotFoundException' });
+  // Secrets Manager staging labels: AWSPREVIOUS exists only after a rotation.
+  function versions(current: string, previous?: string) {
+    secrets.reset();
+    secrets.on(GetSecretValueCommand, { VersionStage: 'AWSCURRENT' }).resolves({ SecretString: current });
+    if (previous) secrets.on(GetSecretValueCommand, { VersionStage: 'AWSPREVIOUS' }).resolves({ SecretString: previous });
+    else secrets.on(GetSecretValueCommand, { VersionStage: 'AWSPREVIOUS' }).rejects(notFound());
+  }
+  const reads = (stage: string) => secrets.commandCalls(GetSecretValueCommand).filter(c => c.args[0].input.VersionStage === stage).length;
+  beforeEach(() => {
+    resetEdgeCache();
+    versions(SECRET);
+    vi.stubEnv('REMOTE_EDGE_SECRET', 'arn:aws:secretsmanager:ap-northeast-2:123456789012:secret:edge');
+    log.mockClear();
+  });
+  afterEach(() => { vi.useRealTimers(); });
+  afterAll(() => { secrets.restore(); log.mockRestore(); });
+
+  it('admits the right header, refuses a wrong one and never logs either', async () => {
+    expect((await connect({ 'x-remarp-edge': SECRET, origin: 'https://deck.example' })).statusCode).toBe(200);
+    expect((await connect({ 'X-Remarp-Edge': SECRET })).statusCode).toBe(200);
+    // A match never reads the previous value.
+    expect(reads('AWSPREVIOUS')).toBe(0);
+    expect((await connect({ 'x-remarp-edge': SECRET.slice(1) + 'T' })).statusCode).toBe(403);
+    expect((await connect({ 'x-remarp-edge': SECRET + 'S' })).statusCode).toBe(403);
+    expect((await connect({ 'x-remarp-edge': '' })).statusCode).toBe(403);
+    // A valid header does not excuse a foreign page.
+    expect((await connect({ 'x-remarp-edge': SECRET, origin: 'https://evil.example' })).statusCode).toBe(403);
+    // Both labels are cached, including a missing AWSPREVIOUS.
+    expect([reads('AWSCURRENT'), reads('AWSPREVIOUS')]).toEqual([1, 1]);
+    expect(JSON.stringify(log.mock.calls)).not.toContain(SECRET.slice(0, 16));
+  });
+
+  it('keeps sockets admitted through a rotation and refuses the old value once it is retired', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const OLD = SECRET, NEW = 'N'.repeat(64), later = () => vi.setSystemTime(Date.now() + 5 * 60_000 + 1);
+    expect((await connect({ 'x-remarp-edge': OLD })).statusCode).toBe(200);
+    // 1. put-secret-value: AWSCURRENT=NEW, AWSPREVIOUS=OLD. CloudFront still sends OLD.
+    versions(NEW, OLD);
+    expect((await connect({ 'x-remarp-edge': OLD })).statusCode).toBe(200);
+    later();
+    expect((await connect({ 'x-remarp-edge': OLD })).statusCode).toBe(200);
+    // 2. The deploy with the new pinned version reaches the edge locations one by one.
+    expect((await connect({ 'x-remarp-edge': NEW })).statusCode).toBe(200);
+    expect((await connect({ 'x-remarp-edge': 'X'.repeat(64) })).statusCode).toBe(403);
+    // 3. Retire OLD (remove the AWSPREVIOUS label). Refused once the cache expires.
+    versions(NEW);
+    later();
+    expect((await connect({ 'x-remarp-edge': OLD })).statusCode).toBe(403);
+    expect((await connect({ 'x-remarp-edge': NEW })).statusCode).toBe(200);
+  });
+
+  it('answers 503 when the previous value is unreadable, without blocking the current one', async () => {
+    secrets.reset();
+    secrets.on(GetSecretValueCommand, { VersionStage: 'AWSCURRENT' }).resolves({ SecretString: SECRET });
+    secrets.on(GetSecretValueCommand, { VersionStage: 'AWSPREVIOUS' }).rejectsOnce(new Error('throttled')).rejects(notFound());
+    expect((await connect({ 'x-remarp-edge': 'X'.repeat(64) })).statusCode).toBe(503);
+    expect((await connect({ 'x-remarp-edge': SECRET })).statusCode).toBe(200);
+    // The failure was not cached: the next mismatch reads again and gets a plain 403.
+    expect((await connect({ 'x-remarp-edge': 'X'.repeat(64) })).statusCode).toBe(403);
+  });
+
+  it('counts direct execute-api sockets in phase 1 and refuses them once enforced', async () => {
+    expect((await connect({})).statusCode).toBe(200);
+    expect(log.mock.calls.map(([line]) => JSON.parse(line).Path)).toEqual(['Direct']);
+    vi.stubEnv('REMOTE_EDGE_ENFORCE', 'true');
+    expect((await connect({})).statusCode).toBe(403);
+    expect((await connect({ 'x-remarp-edge': SECRET })).statusCode).toBe(200);
+  });
+
+  it('refuses with 503 while the secret is unreadable and retries on the next socket', async () => {
+    secrets.reset();
+    secrets.on(GetSecretValueCommand, { VersionStage: 'AWSCURRENT' }).rejectsOnce(new Error('throttled')).resolves({ SecretString: SECRET });
+    expect((await connect({ 'x-remarp-edge': SECRET })).statusCode).toBe(503);
+    expect((await connect({ 'x-remarp-edge': SECRET })).statusCode).toBe(200);
+  });
 });
 
 it('decrypts the CryptoKit interoperability vector with direction and sequence bound', () => {

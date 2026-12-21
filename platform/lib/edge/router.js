@@ -107,8 +107,8 @@ async function handler(event) {
   if (headers['service-worker'] || (headers['sec-fetch-dest'] && headers['sec-fetch-dest'].value === 'serviceworker')) {
     return { statusCode: 403, statusDescription: 'Forbidden' };
   }
-  // Only a separate, admin-configured behavior may serve the installer.
-  if (/^\/+mac(?:\/|$)/.test(decodedUri(uri))) return NOT_FOUND;
+  // Only a separate, admin-configured behavior may serve the installer or the phone relay.
+  if (/^\/+(?:mac|relay)(?:\/|$)/.test(decodedUri(uri))) return NOT_FOUND;
   if (hasDotDotSegment(uri)) return NOT_FOUND;
 
   const last = uri.slice(uri.lastIndexOf('/') + 1);

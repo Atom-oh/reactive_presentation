@@ -1,5 +1,5 @@
 import { addMacInstaller } from './mac-installer.js';
-import { addRemote } from './remote.js';
+import { addRemote, type RelayStage } from './remote.js';
 import { DEFAULT_PASSWORD_VIEW_DENY, parseDenyList } from '../api/src/password-view.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -214,7 +214,13 @@ export class PlatformStack extends Stack {
         ...(publisherGroup ? { PUBLISHER_GROUP: publisherGroup } : {}),
       },
     });
-    if (this.optionalContext('remoteRelay') === 'true') addRemote(this, api);
+    const attachRelay = this.relayEnabled(certificateArn)
+      ? addRemote(this, api, {
+        baseUrl,
+        stage: this.requiredContext('remoteRelayStage', 'the relay rollout step, committed in cdk.json') as RelayStage,
+        edgeSecretVersion: this.optionalContext('remoteRelayEdgeSecretVersion'),
+      })
+      : undefined;
     bucket.grantRead(api);
     bucket.grantPut(api);
     drafts.grantReadWriteData(api);
@@ -353,6 +359,8 @@ export class PlatformStack extends Stack {
     });
 
     addMacInstaller(this, distribution, this.optionalContext('macInstallerCommit'), this.optionalContext('macInstallerSha256'));
+    // After the installer: CDK numbers origins in order, so existing origin IDs stay put.
+    attachRelay?.(distribution);
 
     Annotations.of(distribution).acknowledgeWarning(
       '@aws-cdk/aws-cloudfront-origins:listBucketSecurityRisk',
@@ -405,6 +413,19 @@ export class PlatformStack extends Stack {
     new CfnOutput(this, 'BucketName', { value: bucket.bucketName });
     new CfnOutput(this, 'DistributionId', { value: distribution.distributionId });
     new CfnOutput(this, 'DistributionDomainName', { value: distribution.distributionDomainName });
+  }
+
+  private relayEnabled(productionCertificateArn: string | undefined): boolean {
+    for (const key of ['remoteRelayEdgeUrls', 'remoteRelayEnforceEdge']) {
+      if (this.optionalContext(key) !== undefined) throw new Error(`CDK context "${key}" was replaced by remoteRelayStage in cdk.json`);
+    }
+    const relay = this.optionalContext('remoteRelay');
+    if (relay !== undefined && relay !== 'true' && relay !== 'false') throw new Error('CDK context "remoteRelay" must be true or false');
+    // Omitting it on the production alias would plan the deletion of every relay resource.
+    if (productionCertificateArn && relay === undefined) {
+      throw new Error('The production alias requires an explicit remoteRelay=true (or false to remove the relay)');
+    }
+    return relay === 'true';
   }
 
   private optionalContext(key: string): string | undefined {

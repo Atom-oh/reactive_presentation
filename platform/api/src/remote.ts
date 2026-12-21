@@ -42,7 +42,8 @@ const read = async (id: string) => (await dynamo().send(new GetCommand({ ...key(
 let gateway: ApiGatewayManagementApiClient;
 export async function deliver(to: string | undefined, message: Frame): Promise<boolean | 'service'> {
   if (!to) return false;
-  gateway ??= new ApiGatewayManagementApiClient({ endpoint: process.env.REMOTE_WS!.replace(/^wss:/, 'https:') });
+  // The API's own callback endpoint, never the public CloudFront socket URL.
+  gateway ??= new ApiGatewayManagementApiClient({ endpoint: process.env.REMOTE_CALLBACK! });
   try {
     await gateway.send(new PostToConnectionCommand({ ConnectionId: to, Data: Buffer.from(JSON.stringify(message)) }));
     return true;

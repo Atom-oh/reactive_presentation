@@ -20,6 +20,7 @@ export const RESERVED_SLUGS: ReadonlySet<string> = new Set([
   'login',
   'admin',
   'mac',
+  'relay',
   ...STATIC_PREFIXES,
 ]);
 

@@ -1,4 +1,5 @@
 import type { APIGatewayProxyWebsocketEventV2 } from 'aws-lambda';
+import { admitConnect } from './remote-edge.js';
 import { deliver, relay, relayError } from './remote.js';
 
 type SocketEvent = Pick<APIGatewayProxyWebsocketEventV2, 'body' | 'isBase64Encoded'> & {
@@ -18,10 +19,7 @@ function parseFrame(event: SocketEvent) {
 
 export async function handler(event: SocketEvent) {
   const { routeKey, connectionId } = event.requestContext;
-  if (routeKey === '$connect') {
-    const origin = event.headers?.origin ?? event.headers?.Origin;
-    return { statusCode: origin && origin + '/' !== process.env.REMOTE_PHONE ? 403 : 200 };
-  }
+  if (routeKey === '$connect') return { statusCode: await admitConnect(event.headers) };
   const frame = routeKey === '$disconnect' ? { op: 'disconnect' } : parseFrame(event);
   try {
     if (routeKey === '$disconnect') {

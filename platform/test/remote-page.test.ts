@@ -56,8 +56,9 @@ async function phone() {
     scrollingElement: element('page'),
   };
   const vibrate = vi.fn();
+  const replaceState = vi.fn();
   runInNewContext(script, {
-    location: { hash: '#' + hash }, history: { replaceState: vi.fn() }, document,
+    location: { hash: '#' + hash, pathname: '/relay/' }, history: { replaceState }, document,
     navigator: { userAgent: 'Android', vibrate }, URLSearchParams, TextEncoder, TextDecoder,
     atob, btoa, crypto: webcrypto, setInterval: vi.fn(), setTimeout: vi.fn(), clearTimeout: vi.fn(),
     WebSocket: class { constructor() { return socket; } },
@@ -97,8 +98,14 @@ async function phone() {
     page.scrollTop += scroll;
     card.dispatchEvent(Object.assign(new Event('touchend'), { changedTouches: [{ clientX: 200 + dx, clientY: 300 + dy }] }));
   };
-  return { device, element, buttons, receive, sent, state, tap, commands, swipe, vibrate };
+  return { device, element, buttons, receive, sent, state, tap, commands, swipe, vibrate, replaceState };
 }
+
+it('clears the pairing fragment without leaving the relay page path', async () => {
+  const { replaceState } = await phone();
+  expect(replaceState).toHaveBeenCalledTimes(1);
+  expect(replaceState).toHaveBeenCalledWith(null, '', '/relay/');
+});
 
 it.each(['touch', 'mouse'])('rejects %s presses across waiting and reconnect without swallowing the next activation', async pointerType => {
   const { buttons, state, receive, sent, commands, vibrate } = await phone();

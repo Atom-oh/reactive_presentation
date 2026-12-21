@@ -750,6 +750,30 @@ describe('PUT /api/v1/admin/customers/{customer} secret storage failures', () =>
     expect(kvs.get('acme')).toBe('c:' + customerHash('acme', ' ' + PASSWORD + ' '));
   });
 
+  it('removes a secret that a racing reset stored between the first secret delete and the KVS removal', async () => {
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    const remove = edgeMap.remove.getMockImplementation()!;
+    edgeMap.remove.mockImplementationOnce(async (k: string) => {
+      secrets.set(k, { customer: k, ciphertext: new Uint8Array([1]), routeDigest: 'x', updatedAt: 'now', updatedBy: 'sub-admin' });
+      await remove(k);
+    });
+    expect((await call('DELETE', '/api/v1/admin/customers/acme', 'admin')).statusCode).toBe(204);
+    expect(kvs.has('acme')).toBe(false);
+    expect(secrets.has('acme')).toBe(false);
+  });
+
+  it('still deletes the customer when only the second secret delete fails', async () => {
+    await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: PASSWORD });
+    ddb.on(DeleteCommand, { TableName: SECRETS })
+      .callsFakeOnce(async (input) => { secrets.delete(input.Key.customer); return {}; })
+      .rejects(new Error('ddb down'));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const r = await call('DELETE', '/api/v1/admin/customers/acme', 'admin');
+    errors.mockRestore();
+    expect(r.statusCode).toBe(204);
+    expect(kvs.has('acme')).toBe(false);
+  });
+
   it('rejects a typed password longer than 128 characters', async () => {
     const r = await call('PUT', '/api/v1/admin/customers/acme', 'admin', { password: 'x'.repeat(129) });
     expect(r.statusCode).toBe(400);

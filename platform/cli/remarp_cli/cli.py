@@ -15,6 +15,7 @@ from .session import CliError, Session, Transport, normalize_base_url
 
 DEFAULT_BASE_URL = 'https://presentation.atomai.click'
 MIN_CUSTOMER_PASSWORD = 8
+MAX_CUSTOMER_PASSWORD = 128
 
 
 def resolve_base_url(flag: Optional[str]) -> str:
@@ -105,9 +106,13 @@ def _read_password(prompt: str) -> str:
 
 def _prompt_customer_password(name: str) -> str:
     first = _read_password('Password for %s: ' % name)
-    # The API counts JavaScript string length, which is UTF-16 code units.
-    if len(first.encode('utf-16-le')) // 2 < MIN_CUSTOMER_PASSWORD:
-        raise CliError('the password must be at least %d characters' % MIN_CUSTOMER_PASSWORD)
+    # As the API counts: the minimum in code points without edge whitespace (Python's len), the
+    # maximum in UTF-16 code units (JavaScript's length). The password itself is sent as typed.
+    if len(first.strip()) < MIN_CUSTOMER_PASSWORD:
+        raise CliError('the password must be at least %d characters, not counting leading or trailing spaces'
+                       % MIN_CUSTOMER_PASSWORD)
+    if len(first.encode('utf-16-le')) // 2 > MAX_CUSTOMER_PASSWORD:
+        raise CliError('the password must be at most %d characters' % MAX_CUSTOMER_PASSWORD)
     if _read_password('Repeat password: ') != first:
         raise CliError('the passwords do not match')
     return first

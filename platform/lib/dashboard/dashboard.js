@@ -730,6 +730,8 @@ on('passwordForm', async () => {
   const body = $('generatePassword').checked ? { generate: true } : { password: $('password').value };
   if (!known) body.create = true;
   $('password').value = '';
+  // Whatever was shown is about to stop opening the gate.
+  hideRevealed();
   let result;
   try {
     result = await api('admin/customers/' + name, 'PUT', body);

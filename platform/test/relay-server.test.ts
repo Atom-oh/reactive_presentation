@@ -290,6 +290,65 @@ describe('WebSocket', () => {
     expect(db.calls().filter(c => !(c.args[0] instanceof GetCommand))).toHaveLength(0);
   });
 
+  it('runs $disconnect when a socket closes while its login is still committing', async () => {
+    await start();
+    const { sid, hostToken } = JSON.parse((await session('owner')).body!);
+    let commit!: () => void;
+    const gate = new Promise<void>(resolve => { commit = resolve; });
+    db.on(TransactWriteCommand).callsFake(async ({ TransactItems }) => {
+      await gate;
+      for (const { Put } of TransactItems) rows.set(Put.Item.id, structuredClone(Put.Item));
+      return {};
+    });
+    const mac = await client();
+    mac.send({ op: 'host', sid, token: hostToken });
+    await vi.waitFor(() => expect(db.commandCalls(TransactWriteCommand)).toHaveLength(2));
+    mac.ws.close();
+    await vi.waitFor(() => expect(relay!.connections.size).toBe(0));
+    commit();
+    // The login commits (version 1), then the disconnect releases the host (version 2).
+    await vi.waitFor(() => expect(rows.get(sid)!.version).toBe(2));
+    expect(rows.get(sid)!.host).toBeUndefined();
+  });
+
+  it('never commits a login that was still queued when the socket closed', async () => {
+    await start();
+    const { sid, hostToken } = JSON.parse((await session('owner')).body!);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    db.on(GetCommand).callsFake(async ({ Key }) => {
+      await gate;
+      return { Item: structuredClone(rows.get(Key.id)) };
+    });
+    const mac = await client();
+    mac.send({ op: 'ping' });
+    mac.send({ op: 'host', sid, token: hostToken });
+    await vi.waitFor(() => expect(db.commandCalls(GetCommand)).toHaveLength(1));
+    mac.ws.close();
+    await vi.waitFor(() => expect(relay!.connections.size).toBe(0));
+    release();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(rows.get(sid)!.host).toBeUndefined();
+    expect(rows.get(sid)!.version).toBe(0);
+  });
+
+  it('bounds the frames waiting on a slow table, per socket and across the task', async () => {
+    await start({ maxPending: 2, maxPendingBytes: 1000 });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    db.on(GetCommand).callsFake(async () => { await gate; return {}; });
+    const a = await client(), b = await client();
+    for (let i = 0; i < 3; i++) a.send({ op: 'ping' });
+    expect(await a.next('error')).toEqual({ op: 'error', code: 'limit', reason: 'rate', request: 'ping' });
+    b.send({ op: 'ping', pad: 'x'.repeat(1000) });
+    expect(await b.next('error')).toEqual({ op: 'error', code: 'limit', reason: 'service', request: 'ping' });
+    release();
+    // The two admitted pings are answered and their room is given back.
+    await vi.waitFor(() => expect(a.frames.filter(f => f.reason === 'auth')).toHaveLength(2));
+    a.send({ op: 'ping' });
+    await vi.waitFor(() => expect(a.frames.filter(f => f.reason === 'auth')).toHaveLength(3));
+  });
+
   it('closes a socket over the API Gateway frame limit', async () => {
     await start();
     const a = await client();

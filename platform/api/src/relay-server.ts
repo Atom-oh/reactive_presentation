@@ -37,6 +37,10 @@ export type RelayServerOptions = {
   frameBurst?: number;
   /** Relay operations in flight across the task (the reserved concurrency of the Lambda relay). */
   maxInFlight?: number;
+  /** Frames one socket may have waiting on the table. Further frames are refused. */
+  maxPending?: number;
+  /** Bytes of waiting frames across the task, so a slow table cannot exhaust its memory. */
+  maxPendingBytes?: number;
 };
 
 type Frame = Record<string, unknown>;
@@ -51,6 +55,8 @@ type Connection = {
   tokens: number;
   refilled: number;
   queue: Promise<unknown>;
+  pending: number;
+  closed: boolean;
   authTimer?: NodeJS.Timeout;
 };
 
@@ -88,10 +94,12 @@ export function createRelayServer(options: RelayServerOptions = {}) {
   const {
     maxConnections = 1000, authDeadlineMs = 30_000, heartbeatMs = 30_000, sweepMs = 10_000,
     frameRate = 40, frameBurst = 80, maxInFlight = 256,
+    maxPending = 80, maxPendingBytes = 64 * 1024 * 1024,
   } = options;
   const connections = new Map<string, Connection>();
   const disconnects = new Set<Promise<unknown>>();
   let inFlight = 0;
+  let pendingBytes = 0;
   let closing = false;
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD_BYTES, perMessageDeflate: false });
 
@@ -105,11 +113,13 @@ export function createRelayServer(options: RelayServerOptions = {}) {
   }
 
   // Watches what relay() sends so the task knows which room each socket belongs to.
-  function sender(from: string, frame: Frame) {
+  function sender(from: Connection, frame: Frame) {
     return async (to: string | undefined, message: Frame) => {
-      const target = to ? connections.get(to) : undefined;
+      // The sender itself may have closed while its login was committing. It is bound all the
+      // same, so its close handler still runs the disconnect.
+      const target = to === from.id ? from : to ? connections.get(to) : undefined;
       if (target) {
-        if (to === from && message.op === 'ready' && (frame.op === 'host' || frame.op === 'phone') && typeof frame.sid === 'string') {
+        if (target === from && message.op === 'ready' && (frame.op === 'host' || frame.op === 'phone') && typeof frame.sid === 'string') {
           target.bound = true;
           target.sid = frame.sid;
           clearTimeout(target.authTimer);
@@ -135,13 +145,15 @@ export function createRelayServer(options: RelayServerOptions = {}) {
       deliverLocal(c.id, { op: 'error', code: 'invalid' });
       return;
     }
+    // A login queued behind other frames must not bind a socket that has closed since.
+    if (c.closed && (frame.op === 'host' || frame.op === 'phone')) return;
     if (inFlight >= maxInFlight) {
       deliverLocal(c.id, relayError(frame, 'service'));
       return;
     }
     inFlight++;
     try {
-      await relay(c.id, frame, sender(c.id, frame));
+      await relay(c.id, frame, sender(c, frame));
     } catch {
       // Never log frames, credentials or SDK exception details.
       deliverLocal(c.id, relayError(frame, 'service'));
@@ -153,7 +165,8 @@ export function createRelayServer(options: RelayServerOptions = {}) {
   function onConnection(ws: WebSocket) {
     const c: Connection = {
       id: CONTAINER_CONNECTION_PREFIX + randomBytes(16).toString('base64url'),
-      ws, bound: false, alive: true, tokens: frameBurst, refilled: Date.now(), queue: Promise.resolve(),
+      ws, bound: false, alive: true, tokens: frameBurst, refilled: Date.now(),
+      queue: Promise.resolve(), pending: 0, closed: false,
     };
     connections.set(c.id, c);
     c.authTimer = setTimeout(() => { if (!c.bound) ws.close(1008, 'login'); }, authDeadlineMs);
@@ -164,17 +177,28 @@ export function createRelayServer(options: RelayServerOptions = {}) {
         deliverLocal(c.id, relayError(parseFrame(data, binary) ?? {}, 'rate'));
         return;
       }
+      const size = Array.isArray(data) ? data.reduce((n, part) => n + part.length, 0) : data.byteLength;
+      if (c.pending >= maxPending || pendingBytes + size > maxPendingBytes) {
+        deliverLocal(c.id, relayError(parseFrame(data, binary) ?? {}, c.pending >= maxPending ? 'rate' : 'service'));
+        return;
+      }
+      c.pending++;
+      pendingBytes += size;
       // One frame at a time per socket, like the ordered Lambda invocations for a phone.
-      c.queue = c.queue.then(() => handle(c, data, binary));
+      c.queue = c.queue.then(() => handle(c, data, binary)).finally(() => {
+        c.pending--;
+        pendingBytes -= size;
+      });
     });
     ws.on('error', () => ws.terminate());
     ws.on('close', () => {
       clearTimeout(c.authTimer);
       connections.delete(c.id);
-      if (!c.bound) return;
+      c.closed = true;
       // $disconnect: the same relay call the Lambda made, after this socket's pending frames.
-      const done = c.queue.then(() => relay(c.id, { op: 'disconnect' }, async (to, message) =>
-        to === c.id ? true : deliverLocal(to, message))).catch(() => undefined);
+      // Whether it is bound is known only then: a login may still be committing.
+      const done = c.queue.then(() => c.bound ? relay(c.id, { op: 'disconnect' }, async (to, message) =>
+        to === c.id ? true : deliverLocal(to, message)) : undefined).catch(() => undefined);
       disconnects.add(done);
       void done.finally(() => disconnects.delete(done));
     });
@@ -192,6 +216,8 @@ export function createRelayServer(options: RelayServerOptions = {}) {
       status = 503;
     }
     if (status !== 200) return reject(socket, status);
+    // Checked again: other upgrades, or SIGTERM, may have passed while the secret was read.
+    if (closing || connections.size >= maxConnections) return reject(socket, 503);
     wss.handleUpgrade(req, socket, head, onConnection);
   }
 

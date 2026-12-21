@@ -40,8 +40,8 @@ const key = (id: string) => ({ TableName: table(), Key: { id } });
 const read = async (id: string) => (await dynamo().send(new GetCommand({ ...key(id), ConsistentRead: true }))).Item;
 
 /**
- * Sockets held by the relay container carry this prefix. API Gateway IDs never contain '-'
- * at this position, so the two backends can tell their own sockets apart during a switch.
+ * Sockets held by the relay container carry this prefix, so the Lambda side recognises them
+ * during a switch. API Gateway IDs are opaque; the ones seen are base64 text without '-'.
  */
 export const CONTAINER_CONNECTION_PREFIX = 'ct-';
 

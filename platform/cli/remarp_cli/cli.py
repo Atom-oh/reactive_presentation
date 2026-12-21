@@ -16,6 +16,13 @@ from .session import CliError, Session, Transport, normalize_base_url
 DEFAULT_BASE_URL = 'https://presentation.atomai.click'
 MIN_CUSTOMER_PASSWORD = 8
 MAX_CUSTOMER_PASSWORD = 128
+# What JavaScript's String.prototype.trim removes, so the CLI counts the minimum as the API does.
+JS_WHITESPACE = ('\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007'
+                 '\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff')
+CUSTOMER_WARNINGS = {
+    'logo_not_cleared': "the previous logo could not be cleared; remove it from the dashboard's logo settings",
+    'catalog_not_published': 'the catalogs could not be republished; the next customer change or deck publish will',
+}
 
 
 def resolve_base_url(flag: Optional[str]) -> str:
@@ -108,7 +115,7 @@ def _prompt_customer_password(name: str) -> str:
     first = _read_password('Password for %s: ' % name)
     # As the API counts: the minimum in code points without edge whitespace (Python's len), the
     # maximum in UTF-16 code units (JavaScript's length). The password itself is sent as typed.
-    if len(first.strip()) < MIN_CUSTOMER_PASSWORD:
+    if len(first.strip(JS_WHITESPACE)) < MIN_CUSTOMER_PASSWORD:
         raise CliError('the password must be at least %d characters, not counting leading or trailing spaces'
                        % MIN_CUSTOMER_PASSWORD)
     if len(first.encode('utf-16-le')) // 2 > MAX_CUSTOMER_PASSWORD:
@@ -129,6 +136,9 @@ def _customer_set(session: Session, args: argparse.Namespace) -> int:
                            '(lowercase letters, digits and hyphens)' % args.name) from e
         raise
     print('%s customer %s' % ('Created' if resp.get('created') else 'Changed the password of', args.name))
+    # The password is set either way; these name a later step that still needs attention.
+    for warning in resp.get('warnings') or []:
+        print('remarp: warning: %s' % CUSTOMER_WARNINGS.get(warning, warning), file=sys.stderr)
     return 0
 
 

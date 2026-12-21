@@ -84,6 +84,21 @@ class CustomerCommandTest(unittest.TestCase):
             self.assertEqual(self.customer_writes()[-1], ('PUT', '/api/v1/admin/customers/acme', {'password': password}))
             self.assertNotIn(password.strip(), out + err)
 
+    def test_set_prints_api_warnings_but_still_succeeds(self):
+        self.api.customer_warnings = ['logo_not_cleared', 'catalog_not_published']
+        code, out, err = self.run_cli('customer', 'set', 'acme', passwords=[PASSWORD, PASSWORD])
+        self.assertEqual(code, 0, err)
+        self.assertIn('Created customer acme', out)
+        self.assertIn('remarp: warning: the previous logo could not be cleared', err)
+        self.assertIn('remarp: warning: the catalogs could not be republished', err)
+        self.assertNotIn(PASSWORD, out + err)
+
+    def test_edge_whitespace_matches_javascript_trim(self):
+        # trim() removes U+FEFF and keeps U+001F; Python's bare strip() does the opposite.
+        for password, ok in (('\ufeff' + 'abcdefg', False), ('\x1f' + 'abcdefg', True)):
+            code, out, err = self.run_cli('customer', 'set', 'acme', passwords=[password, password])
+            self.assertEqual(code, 0 if ok else 1, (repr(password), err))
+
     def test_set_reports_api_refusals_without_the_password(self):
         self.api.seed('deck-a', {'index.html': b'x'})
         code, out, err = self.run_cli('customer', 'set', 'deck-a', passwords=[PASSWORD, PASSWORD])

@@ -235,7 +235,7 @@
       const frame = document.createElement('iframe');
       frame.title = '발표자료 메뉴';
       frame.style.cssText = 'display:block;width:100%;height:0;border:0';
-      frame.referrerPolicy = 'origin';
+      frame.referrerPolicy = 'no-referrer';
       frame.src = config.accountOrigin + '/#public';
       window.addEventListener('message', event => {
         if (event.origin !== config.accountOrigin || event.source !== frame.contentWindow) return;

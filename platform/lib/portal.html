@@ -17,23 +17,28 @@
   <script type="module">
     const page = location.pathname.split('/')[2];
     const params = new URLSearchParams({ page });
-    if (page === 'auth') params.set('callback', location.search);
+    let callback = page === 'auth' ? location.search : '';
     if (location.hash === '#customers') params.set('manage', '1');
     history.replaceState(null, '', '/hub/' + page + '/');
     if (page === 'mine') document.title = '내 발표자료 / Reactive Presentations';
     if (page === 'customers') document.title = '고객 전용 자료 / Reactive Presentations';
 
     async function mount() {
+      if (!window.crossOriginIsolated || window.top !== window) throw new Error();
       const config = await (await fetch('/config.json', { cache: 'no-store' })).json();
       if (!config.accountOrigin) throw new Error();
       const frame = document.createElement('iframe');
       frame.title = '발표자료 계정';
-      frame.referrerPolicy = 'unsafe-url';
-      frame.allow = 'clipboard-write';
+      frame.allow = 'cross-origin-isolated; clipboard-write';
       frame.src = config.accountOrigin + '/#' + params;
       window.addEventListener('message', event => {
         if (event.origin !== config.accountOrigin || event.source !== frame.contentWindow) return;
         const { type, url } = event.data || {};
+        if (type === 'ready' && page === 'auth') {
+          frame.contentWindow.postMessage({ type: 'callback', callback }, config.accountOrigin);
+          callback = '';
+          return;
+        }
         if (type === 'reload') return location.replace('/');
         if (type === 'route' && ['/', '/hub/mine/', '/hub/mine/#customers', '/hub/customers/'].includes(url)) {
           return location.replace(url);
@@ -47,7 +52,7 @@
       document.body.replaceChildren(frame);
     }
     mount().catch(() => {
-      document.querySelector('p').textContent = '계정 화면을 불러오지 못했습니다. 새로고침해 주세요.';
+      document.querySelector('p').textContent = '계정 화면을 불러오지 못했습니다. 최신 브라우저에서 다시 열어 주세요.';
     });
   </script>
 </body>

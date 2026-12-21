@@ -115,6 +115,8 @@ export class PlatformStack extends Stack {
           },
           customHeadersBehavior: { customHeaders: [
             { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
+            { header: 'Cross-Origin-Embedder-Policy', value: 'require-corp', override: true },
+            { header: 'Cross-Origin-Resource-Policy', value: 'cross-origin', override: true },
             { header: 'Cache-Control', value: 'no-store', override: true },
           ] },
         }),
@@ -233,6 +235,44 @@ export class PlatformStack extends Stack {
       cookieBehavior: cloudfront.OriginRequestCookieBehavior.none(),
     });
 
+    // Only these exact HTML paths get a separate browsing context group. Decks
+    // never receive these headers. The account frame requires crossOriginIsolated.
+    const portalPages = ['mine', 'customers', 'auth', 'signin'];
+    const portalHeaders = new cloudfront.ResponseHeadersPolicy(this, 'PortalSecurity', {
+      customHeadersBehavior: { customHeaders: [
+        { header: 'Cross-Origin-Opener-Policy', value: 'same-origin', override: true },
+        { header: 'Cross-Origin-Embedder-Policy', value: 'require-corp', override: true },
+        { header: 'Cache-Control', value: 'no-store', override: true },
+      ] },
+      securityHeadersBehavior: {
+        frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
+        contentTypeOptions: { override: true },
+        referrerPolicy: { referrerPolicy: cloudfront.HeadersReferrerPolicy.NO_REFERRER, override: true },
+        contentSecurityPolicy: {
+          contentSecurityPolicy: "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+            `frame-src ${webOrigin}; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+          override: true,
+        },
+      },
+    });
+    // Never apply the isolation headers to a deck, even when CloudFront normalizes the path.
+    const portalRoute = new cloudfront.Function(this, 'PortalRoute', {
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+      code: cloudfront.FunctionCode.fromInline(`
+        function handler(event) {
+          event.request.uri = '/hub/portal.html';
+          return event.request;
+        }
+      `),
+    });
+    const portalBehavior: cloudfront.BehaviorOptions = {
+      origin: contentOrigin,
+      cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+      responseHeadersPolicy: portalHeaders,
+      functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: portalRoute }],
+    };
+
     const distribution = new cloudfront.Distribution(this, 'Cdn', {
       domainNames: certificateArn ? [new URL(DEFAULT_BASE_URL).hostname] : undefined,
       certificate: certificateArn ? acm.Certificate.fromCertificateArn(this, 'ProductionCertificate', certificateArn) : undefined,
@@ -247,6 +287,7 @@ export class PlatformStack extends Stack {
         functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: router }],
       },
       additionalBehaviors: {
+        ...Object.fromEntries(portalPages.map(page => [`/hub/${page}/`, portalBehavior])),
         '/api/*': {
           origin: apiOrigin,
           viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
@@ -312,8 +353,7 @@ export class PlatformStack extends Stack {
       sources: [
         s3deploy.Source.asset(file('./customer-pages')),
         s3deploy.Source.data('index.html', readFileSync(file('../../index.html'), 'utf8')),
-        ...['mine', 'customers', 'auth', 'signin'].map(page =>
-          s3deploy.Source.data(`hub/${page}/index.html`, readFileSync(file('./portal.html'), 'utf8'))),
+        s3deploy.Source.data('portal.html', readFileSync(file('./portal.html'), 'utf8')),
         s3deploy.Source.data('login/index.html', '<meta http-equiv="refresh" content="0; url=/hub/mine/"><script>location.replace("/hub/mine/" + location.hash)</script>'),
       ],
       cacheControl: [s3deploy.CacheControl.fromString('no-store')],

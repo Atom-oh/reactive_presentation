@@ -836,9 +836,7 @@ run(async () => {
     return;
   }
   if (page === 'public') document.querySelector('main').hidden = true;
-  const callback = params.get('callback');
-  if (callback) history.replaceState(null, '', '/#page=auth');
-  const start = await initialize({ page, callback, manage: params.has('manage') });
+  const start = await initialize({ page, manage: params.has('manage') });
   if (!start) return;
   baseUrl = start.baseUrl;
   openCustomers = start.openCustomers;

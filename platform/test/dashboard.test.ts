@@ -49,9 +49,17 @@ async function tab(account?: string) {
   const flow = JSON.stringify({ destination: '/hub/mine/', nonce: 'nonce', verifier: 'test', state: 'state', created: Date.now() });
   vi.stubGlobal('sessionStorage', { getItem: () => flow, removeItem: vi.fn() });
   const page = account ? 'auth' : 'mine';
-  vi.stubGlobal('document', { referrer: origin + '/hub/' + page + '/' });
+  if (account) {
+    parent.postMessage.mockImplementationOnce(() => {
+      const message = new Event('message');
+      Object.assign(message, {
+        source: parent, origin, data: { type: 'callback', callback: '?code=' + account + '&state=state' },
+      });
+      window.dispatchEvent(message);
+    });
+  }
   const session = await import(dashboard + 'session.js');
-  await session.initialize({ page, callback: account ? '?code=' + account + '&state=state' : '' });
+  await session.initialize({ page });
   if (account) expect(parent.postMessage).toHaveBeenCalledWith({ type: 'route', url: '/hub/mine/' }, origin);
   parent.postMessage.mockClear();
   return session;
@@ -62,7 +70,7 @@ describe('isolated dashboard sessions', () => {
     shared.clear();
     renew.mockReset().mockImplementation(async () => tokens());
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.stubGlobal('window', { parent, top: parent });
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { parent, top: parent, crossOriginIsolated: true }));
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => shared.get(key) ?? null,
       setItem: (key: string, value: string) => shared.set(key, value),
@@ -91,9 +99,9 @@ describe('isolated dashboard sessions', () => {
     vi.unstubAllGlobals();
   });
 
-  it('keeps anonymous public visits passive and rejects a private frame outside its hub path', async () => {
+  it('keeps anonymous public visits passive and rejects private frames without browser isolation', async () => {
     vi.resetModules();
-    vi.stubGlobal('document', { referrer: origin + '/' });
+    vi.stubGlobal('window', { parent, top: parent, crossOriginIsolated: false });
     vi.stubGlobal('sessionStorage', { removeItem: vi.fn() });
     parent.postMessage.mockClear();
     const session = await import(dashboard + 'session.js');

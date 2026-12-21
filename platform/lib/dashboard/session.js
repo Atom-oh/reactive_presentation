@@ -137,19 +137,27 @@ async function exchange(params, nonce, previous) {
 
 export async function initialize(portal) {
   config = await (await fetch('/web.json', { cache: 'no-store' })).json();
-  const referrer = new URL(document.referrer);
-  const expected = portal.page === 'public' ? '/' : '/hub/' + portal.page + '/';
-  if (referrer.origin !== config.baseUrl || referrer.pathname !== expected || window.parent !== window.top) {
+  // Only an isolated, top-level hub shell can delegate this browser capability.
+  // A deck cannot opt into it via its URL, DOM attributes or a referrer policy.
+  if (window.parent !== window.top || (portal.page !== 'public' && !window.crossOriginIsolated)) {
     throw new Error('공개 발표자료에서 다시 열어 주세요.');
   }
   callback = config.baseUrl + '/hub/auth/';
-  const query = new URLSearchParams(portal.callback);
   const isCallback = portal.page === 'auth';
   sessionStorage.removeItem('session');
-  if (isCallback || query.has('code') || query.has('error')) {
+  if (isCallback) {
+    const query = await new Promise(resolve => {
+      function receive(event) {
+        if (event.source !== window.parent || event.origin !== config.baseUrl || event.data?.type !== 'callback') return;
+        window.removeEventListener('message', receive);
+        resolve(new URLSearchParams(event.data.callback));
+      }
+      window.addEventListener('message', receive);
+      notifyHub('ready');
+    });
     const flow = JSON.parse(sessionStorage.getItem('flow'));
     sessionStorage.removeItem('flow');
-    if (!isCallback || !flow?.nonce || !flow.verifier || !flow.state || !Number.isFinite(flow.created) ||
+    if (!flow?.nonce || !flow.verifier || !flow.state || !Number.isFinite(flow.created) ||
         Date.now() - flow.created > 600000 || query.has('error') ||
         query.getAll('code').length !== 1 || !query.get('code') ||
         query.getAll('state').length !== 1 || query.get('state') !== flow.state) {

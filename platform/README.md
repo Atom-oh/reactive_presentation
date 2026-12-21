@@ -102,6 +102,11 @@ Set baseUrl to the staging content origin before testing. Invalidate the public 
 `/index.html`, `/login/`, `/login/index.html`, `/config.json` and `/hub/*` after rollout.
 
 The existing private web asset bucket and Web distribution serve an embedded account frame.
+Only the four exact account routes receive COOP same-origin, COEP require-corp and
+frame-ancestors none. Their viewer request function always selects the same static portal.
+The callback opens in an isolated browsing context group and passes the response directly
+to the private frame with an origin-bound message. The frame checks browser isolation
+before starting any private page. Preserve these headers when changing the distribution.
 Only that frame calls the API with an ID token. The public page receives header height and
 navigation messages. Browser storage is partitioned by the top-level site, so users may need
 one new sign-in after migration. Test with embedded storage enabled. OAuth state and recovery

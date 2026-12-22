@@ -50,6 +50,8 @@ class Intake(Case):
             self.refused("unsafe_xml", **{name: '\n<!DOCTYPE x [<!ENTITY a SYSTEM "file:///etc/passwd">]><c:chart/>'})
             self.refused("unsafe_xml", **{name: "<x/>".encode("utf-16")})
         self.intake(**{"ppt/media/logo.svg": '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x"><svg/>'})
+        with zipfile.ZipFile(self.folder / "reference.pptx") as archive:
+            self.assertNotIn(b"DOCTYPE", archive.read("ppt/media/logo.svg"))
         self.refused("macros", **{"ppt/vbaProject.bin": b"x"})
         self.refused("not_pptx", **{"ppt/presentation.xml": "<broken"})
         self.refused("not_pptx", **{"../evil": b"x"})
@@ -60,6 +62,13 @@ class Intake(Case):
             with self.assertRaises(Refused) as caught:
                 intake.main({"folder": str(self.folder)})
             self.assertEqual(caught.exception.code, code)
+
+    def test_libreoffice_gets_svg_pictures_without_entities_that_name_a_file(self):
+        inside = '<!DOCTYPE svg [<!ENTITY a "red">]><svg xmlns="http://www.w3.org/2000/svg"><path fill="&a;"/></svg>'
+        outside = '<!DOCTYPE svg [<!ENTITY a SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg"><text>&a;</text></svg>'
+        self.assertIn(b'<path fill="red"', intake.plain_svg(inside.encode()))
+        for raw in (inside.encode(), outside.encode(), outside.encode("utf-16"), b"<broken"):
+            self.assertNotRegex(intake.plain_svg(raw), rb"ENTITY|DOCTYPE|passwd|root:")
 
     def test_a_zip_bomb_stops_at_the_real_size(self):
         limit, intake.UNPACKED_LIMIT = intake.UNPACKED_LIMIT, 1 << 20

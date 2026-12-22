@@ -42,10 +42,21 @@ def check_xml(raw):
 
 def is_xml(name, raw):
     """By content too: what a part is follows from its declared type, not from its file name. SVG pictures are media,
-    and drawing programs write a DOCTYPE into them; the converter cleans those itself."""
+    and drawing programs write a DOCTYPE into them: LibreOffice gets them without it, the converter cleans its own."""
     if name.lower().endswith((".xml", ".rels", ".vml")):
         return True
     return not name.lower().endswith(".svg") and raw[:256].lstrip(b"\xef\xbb\xbf\xff\xfe\0 \t\r\n").startswith(b"<")
+
+
+def plain_svg(raw):
+    """The picture without its DOCTYPE. The parser opens no file for an entity; a picture that needs one stays empty."""
+    from xml.etree.ElementTree import ParseError, fromstring, register_namespace, tostring
+    register_namespace("", "http://www.w3.org/2000/svg")
+    register_namespace("xlink", "http://www.w3.org/1999/xlink")
+    try:
+        return tostring(fromstring(raw), encoding="UTF-8", xml_declaration=True)
+    except (ParseError, ValueError, LookupError):
+        return b'<svg xmlns="http://www.w3.org/2000/svg"/>'
 
 
 def local(raw):
@@ -118,6 +129,8 @@ def main(request):
                         drawn = CLEAR_OUTLINE.sub(rb"\1", raw)
                     if name in ("ppt/presentation.xml", "ppt/_rels/presentation.xml.rels") or name.startswith("ppt/slides/slide"):
                         kept[name] = raw
+                elif name.lower().endswith(".svg"):
+                    drawn = plain_svg(raw)
                 method = zipfile.ZIP_DEFLATED if name.lower().endswith((".xml", ".rels", ".vml", ".emf", ".wmf")) else zipfile.ZIP_STORED
                 deck.writestr(name, raw, method, 1)
                 if not name.startswith("ppt/fonts/"):

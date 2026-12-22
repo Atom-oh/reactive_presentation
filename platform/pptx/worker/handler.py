@@ -31,6 +31,8 @@ class Job:
     def __init__(self, event):
         if not re.fullmatch(r"jobs/[0-9a-f-]{36}", event["prefix"]):
             raise ValueError("prefix")
+        if event["action"] == "build" and not re.fullmatch(r"[0-9a-f-]{36}", event["buildId"]):
+            raise ValueError("buildId")  # before a status is written: it would replace the conversion's
         self.bucket, self.prefix = event["bucket"], event["prefix"]
         access = event["credentials"]
         self.s3 = boto3.client(
@@ -250,8 +252,6 @@ def convert(job, event, folder):
 
 
 def build(job, event, folder):
-    if not re.fullmatch(r"[0-9a-f-]{36}", event["buildId"]):
-        raise ValueError("buildId")
     target = f"build/{event['buildId']}"
     job.status_name = f"{target}/status.json"
     job.report("running", "build")

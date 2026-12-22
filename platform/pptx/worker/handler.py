@@ -155,7 +155,9 @@ def usable(pages, slides, ratio):
 def draw(job, pdf, pages, folder, ratio):
     """A picture of each original slide. poppler starts again for every part so its memory stays bounded."""
     raw = folder.parent / "pages"
-    raw.mkdir()
+    for made in (raw, folder):  # an earlier PDF may have left some
+        shutil.rmtree(made, ignore_errors=True)
+        made.mkdir()
     height = round(WIDTH / ratio)
     last = max(page for page in pages if page)
     with Progress(job, "originals", raw, last):
@@ -199,20 +201,23 @@ def convert(job, event, folder):
 
     job.report("running", "originals", 0, total)
     originals = folder / "originals"
-    originals.mkdir()
-    source, note, pages, pdf = "libreoffice", None, None, None
+    source, note, drawn = "libreoffice", None, False
     if event["parts"].get("pdf"):
         pdf = folder / "in.pdf"
         job.upload("pdf", event["parts"]["pdf"], pdf, PDF_LIMIT)
         pages = usable(pdf_pages(pdf, total), hidden, ratio)
-        if pages:
+        drawn = bool(pages) and draw(job, pdf, pages, originals, ratio)
+        if drawn:
             source = "pdf"
+        elif pages:
+            note = "올린 PDF를 그림으로 바꾸지 못해서 쓰지 않았습니다. 원본 그림은 서버에서 만들었습니다."
         else:
             note = "올린 PDF의 쪽수나 비율이 PPTX와 달라서 쓰지 않았습니다. 원본 그림은 서버에서 만들었습니다."
-    if not pages:
+    if not drawn:
         pdf = office(folder)
         pages = usable(pdf_pages(pdf, total), hidden, ratio) if pdf else None
-    if not pages or not draw(job, pdf, pages, originals, ratio):
+        drawn = bool(pages) and draw(job, pdf, pages, originals, ratio)
+    if not drawn:
         raise Refused("no_original", "원본 그림을 만들지 못했습니다. PowerPoint에서 PDF로 내보낸 파일을 함께 올려 주세요.")
 
     job.report("running", "results", 0, total)

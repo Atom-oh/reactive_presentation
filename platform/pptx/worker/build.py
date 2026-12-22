@@ -11,6 +11,9 @@ from .common import CONVERTER, HTML_LIMIT, RUNTIME, Refused, lines, step
 
 sys.path[:0] = [str(CONVERTER / "app"), str(CONVERTER / "vendor/remarp/scripts")]
 
+# A notes element or attribute. A slide may well talk about them in its text or in an attribute's value.
+NOTES = re.compile(r'<aside\b|<[^<>"]*(?:"[^"]*"[^<>"]*)*?\sdata-speaker-notes\b', re.I)
+
 
 def picture(body, name, number):
     """The original as an image. Its text lies under the image: found by search, read aloud, copied into the PDF."""
@@ -37,7 +40,7 @@ def main(request):
             name = f"images/{hashlib.sha256(raw).hexdigest()}.jpg"
             (site / name).write_bytes(raw)
             html = html[:start] + picture(html[start:end], name, number) + html[end:]
-    if len(html.encode("utf-8")) > HTML_LIMIT or re.search(r"<aside\b|data-speaker-notes", html, re.I):
+    if len(html.encode("utf-8")) > HTML_LIMIT or NOTES.search(html):
         raise RuntimeError("unexpected page")
     index.write_text(html, encoding="utf-8")
     for image in (site / "images").iterdir():

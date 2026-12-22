@@ -98,6 +98,12 @@ class Publish(Case):
                 self.assertNotIn(b"NOTE-MARKER", path.read_bytes(), path.name)
         self.assertIn("NOTE-MARKER", (self.folder / "slides.json").read_text())
 
+    def test_a_slide_may_talk_about_speaker_notes(self):
+        from worker.build import NOTES
+        self.assertIsNone(NOTES.search('<p title="a data-speaker-notes b">&lt;aside&gt; data-speaker-notes</p>'))
+        for markup in ('<ASIDE class="x">', '<div data-speaker-notes>', '<p a="1" b="2 > 1" data-speaker-notes="x">'):
+            self.assertIsNotNone(NOTES.search(markup), markup)
+
     def test_a_swapped_slide_is_a_picture_with_its_text_and_nothing_to_edit(self):
         self.convert()
         html = self.build([2])

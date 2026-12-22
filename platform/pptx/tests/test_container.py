@@ -19,7 +19,7 @@ INSIDE = os.environ.get("PPTX_INSIDE") == "1"
 class Image(unittest.TestCase):
     def test_the_worker_in_its_image(self):
         done = subprocess.run(
-            ["docker", "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:size=2g", "--user", f"{os.getuid()}:{os.getgid()}",
+            ["docker", "run", "--rm", "--network", "none", "--ipc", "none", "--read-only", "--tmpfs", "/tmp:size=2g", "--user", f"{os.getuid()}:{os.getgid()}",
              "--memory", "5120m", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-v", f"{TESTS}:/tests:ro",
              "-e", "PPTX_INSIDE=1", "-e", "SECRET_MARKER=parent-only", "-e", "AWS_DEFAULT_REGION=ap-northeast-2",
              "--entrypoint", "/opt/venv/bin/python", IMAGE, "-B", "/tests/test_container.py"], capture_output=True, text=True)
@@ -105,6 +105,18 @@ class Inside(unittest.TestCase):
         self.convert(fixture.DEMO, pdf(shown[:1]))
         result = self.json("work/result.json")
         self.assertEqual(result["source"], "libreoffice")
+        self.assertIn("PDF", result["sourceNote"])
+        # A PDF that looks right but cannot be drawn.
+        draw, tried = self.handler.draw, []
+        def fail_once(job, path, pages, folder, ratio):
+            tried.append(path.name)
+            return draw(job, path, pages, folder, ratio) and len(tried) > 1
+        self.handler.draw = fail_once
+        self.addCleanup(setattr, self.handler, "draw", draw)
+        self.convert(fixture.DEMO, pdf(shown))
+        result = self.json("work/result.json")
+        self.assertEqual((tried, result["source"], [s["original"] for s in result["slides"]]),
+                         (["in.pdf", "reference.pdf"], "libreoffice", [True] * 4))
         self.assertIn("PDF", result["sourceNote"])
 
     def test_a_refused_file_says_why(self):

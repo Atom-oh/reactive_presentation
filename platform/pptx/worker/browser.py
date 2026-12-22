@@ -62,7 +62,8 @@ def main(request):
         return route.fulfill(body=path.read_bytes(), content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(args=["--no-zygote", "--disable-gpu", "--font-render-hinting=none"])
+        # Lambda has no /dev/shm.
+        browser = playwright.chromium.launch(args=["--disable-dev-shm-usage", "--no-zygote", "--disable-gpu", "--font-render-hinting=none"])
         context = browser.new_context(viewport={"width": WIDTH, "height": height}, service_workers="block",
                                       locale="ko-KR", timezone_id="Asia/Seoul")
         context.add_init_script(ERRORS)

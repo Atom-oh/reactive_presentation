@@ -65,6 +65,7 @@ export class PlatformStack extends Stack {
     };
     const decks = new dynamodb.Table(this, 'Decks', {
       ...tableProps,
+      stream: dynamodb.StreamViewType.NEW_AND_OLD_IMAGES, // deck-pdf.ts
       partitionKey: { name: 'slug', type: dynamodb.AttributeType.STRING },
     });
     const versions = new dynamodb.Table(this, 'Versions', {
@@ -250,7 +251,7 @@ export class PlatformStack extends Stack {
       }),
     );
     api.addToRolePolicy(new iam.PolicyStatement({ actions: ['cognito-idp:ListUsers'], resources: [pool.userPoolArn] }));
-    addDeckPdf(this, bucket, api, baseUrl);
+    addDeckPdf(this, bucket, decks, baseUrl);
     const apiUrl = api.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
 
     const routerSource = readFileSync(file('./edge/router.js'), 'utf8');

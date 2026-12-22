@@ -1,4 +1,4 @@
-// node --test platform/pdf/render.test.mjs   (CHROMIUM: path of a Chromium binary, unless playwright-core has installed its own)
+// node --test render.test.mjs   (after npm ci; CHROMIUM: path of a Chromium binary, unless playwright-core has installed its own)
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { inflateSync } from 'node:zlib';

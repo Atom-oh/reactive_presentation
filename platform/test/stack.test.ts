@@ -393,28 +393,46 @@ describe('PlatformStack', () => {
     });
   });
 
-  it('renders PDFs in a function without a URL, a VPC, or access beyond the deck files', () => {
-    const [id, renderer] = resource('AWS::Lambda::Function', 'DeckPdf');
-    expect(renderer.Properties).toMatchObject({
-      PackageType: 'Image', Architectures: ['arm64'], Timeout: 900, ReservedConcurrentExecutions: 3,
-    });
-    expect(renderer.Properties.VpcConfig).toBeUndefined();
+  describe('deck PDFs', () => {
     const refersTo = (value: unknown, logicalId: string) => JSON.stringify(value).includes(`"${logicalId}"`);
-    expect(ofType('AWS::Lambda::Url').some(([, url]) => refersTo(url.Properties.TargetFunctionArn, id))).toBe(false);
+    const roleOf = (fn: Resource) => fn.Properties.Role['Fn::GetAtt'][0];
+    const statementsOf = (role: string): Statement[] =>
+      ofType('AWS::IAM::Policy').filter(([, p]) => refersTo(p.Properties.Roles, role)).flatMap(([, p]) => p.Properties.PolicyDocument.Statement);
+    const renderer = () => resource('AWS::Lambda::Function', 'DeckPdfBD3FEE25');
+    const starter = () => resource('AWS::Lambda::Function', 'DeckPdfStart');
 
-    const role = renderer.Properties.Role['Fn::GetAtt'][0];
-    const policies = ofType('AWS::IAM::Policy').filter(([, p]) => refersTo(p.Properties.Roles, role));
-    const statements: Statement[] = policies.flatMap(([, p]) => p.Properties.PolicyDocument.Statement);
-    const [bucketId] = resource('AWS::S3::Bucket', 'Content');
-    const objects = (path: string) => ({ 'Fn::Join': ['', [{ 'Fn::GetAtt': [bucketId, 'Arn'] }, path]] });
-    expect(statements).toEqual([
-      { Effect: 'Allow', Action: 's3:GetObject', Resource: objects('/decks/*') },
-      { Effect: 'Allow', Action: 's3:PutObject', Resource: objects('/decks/*.pdf') },
-      {
-        Effect: 'Allow', Action: 's3:ListBucket', Resource: { 'Fn::GetAtt': [bucketId, 'Arn'] },
-        Condition: { StringLike: { 's3:prefix': 'decks/*' } },
-      },
-    ]);
+    it('renders in isolated environments without a URL, a VPC or any access of its own', () => {
+      const [id, fn] = renderer();
+      expect(fn.Properties).toMatchObject({
+        PackageType: 'Image', Architectures: ['arm64'], Timeout: 900, TenancyConfig: { TenantIsolationMode: 'PER_TENANT' },
+      });
+      expect(fn.Properties.VpcConfig).toBeUndefined();
+      expect(statementsOf(roleOf(fn))).toEqual([]);
+      const urls = ofType('AWS::Lambda::Url').map(([, url]) => url.Properties.TargetFunctionArn);
+      expect(urls.some((target) => refersTo(target, id) || refersTo(target, starter()[0]))).toBe(false);
+    });
+
+    it('lets only the starter assume a role for deck files, and starts from the Decks stream', () => {
+      const [id, fn] = starter();
+      const [bucketId] = resource('AWS::S3::Bucket', 'Content');
+      const [accessId, access] = resource('AWS::IAM::Role', 'DeckPdfAccess');
+      expect(access.Properties.AssumeRolePolicyDocument.Statement).toEqual([
+        { Effect: 'Allow', Action: 'sts:AssumeRole', Principal: { AWS: { 'Fn::GetAtt': [roleOf(fn), 'Arn'] } } },
+      ]);
+      const objects = (path: string) => ({ 'Fn::Join': ['', [{ 'Fn::GetAtt': [bucketId, 'Arn'] }, path]] });
+      expect(statementsOf(accessId)).toEqual([
+        { Effect: 'Allow', Action: 's3:GetObject', Resource: objects('/decks/*') },
+        { Effect: 'Allow', Action: 's3:PutObject', Resource: objects('/decks/*.pdf') },
+      ]);
+      expect(statementsOf(roleOf(fn)).flatMap(actionsOf).filter((action) => action.startsWith('s3:'))).toEqual([]);
+
+      const [decksId, decks] = resource('AWS::DynamoDB::Table', 'Decks');
+      expect(decks.Properties.StreamSpecification).toEqual({ StreamViewType: 'NEW_AND_OLD_IMAGES' });
+      const [, mapping] = onlyOne('AWS::Lambda::EventSourceMapping');
+      expect(mapping.Properties).toMatchObject({
+        EventSourceArn: { 'Fn::GetAtt': [decksId, 'StreamArn'] }, FunctionName: { Ref: id }, MaximumRetryAttempts: 3,
+      });
+    });
   });
 
   it('creates encrypted, PITR-enabled, retained tables with the keys the API uses', () => {
@@ -454,7 +472,7 @@ describe('PlatformStack', () => {
     const env = p.Environment.Variables;
     expect(Object.keys(env).sort()).toEqual(
       ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'WEB_CLIENT_ID', 'TABLE_DRAFTS', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID',
-        'TABLE_CUSTOMER_SECRETS', 'CUSTOMER_KEY_ID', 'PASSWORD_VIEW_DENY', 'PDF_FUNCTION'].sort(),
+        'TABLE_CUSTOMER_SECRETS', 'CUSTOMER_KEY_ID', 'PASSWORD_VIEW_DENY'].sort(),
     );
     expect(env.USER_POOL_ID).toBe('ap-northeast-2_TEST');
     expect(env.BASE_URL).toBe('https://presentation.atomai.click');

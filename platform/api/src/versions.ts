@@ -14,7 +14,6 @@ import { publishListings } from './listings.js';
 import { manifestKey, readManifest, readManifestText, type ManifestEntry } from './manifest.js';
 import { mapLimit } from './map-limit.js';
 import { parsePresentationMd } from './metadata.js';
-import { requestPdf } from './pdf.js';
 import { isSlideRuntime, withMobileViewer } from './mobile-viewer.js';
 import { badRequest, objectBody, type Deps, type RouteContext, type RouteResult } from './route.js';
 import { STATIC_PREFIXES } from './slug.js';
@@ -231,25 +230,12 @@ async function applyPresentationMeta(slug: string, vid: string, sha256: string):
   }
 }
 
-/** The deck is already live: without its PDF the button prints instead, so a failure must not fail the publish. */
-async function queuePdf(slug: string, vid: string): Promise<void> {
-  const functionName = process.env.PDF_FUNCTION;
-  if (!functionName) return;
-  try {
-    const deck = await getDeck(slug);
-    if (deck?.headVid === vid) await requestPdf(functionName, deck);
-  } catch (error) {
-    console.error('pdf not queued', { slug, vid, error });
-  }
-}
-
 /** Everything after the transaction; idempotent, so a requestId repeat runs it again (R17). */
 async function finishCommit(slug: string, vid: string, manifest: ManifestEntry[], deps: Deps): Promise<void> {
   const md = manifest.find((e) => e.path === '_presentation.md');
   if (md) await applyPresentationMeta(slug, vid, md.sha256);
   await reconcileRoute(slug, deps);
   await publishListings(deps.edgeMap);
-  await queuePdf(slug, vid);
 }
 
 async function repeatCommit(version: VersionItem, deps: Deps): Promise<RouteResult> {

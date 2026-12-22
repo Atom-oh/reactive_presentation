@@ -2,23 +2,11 @@ import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from 
 import { chromium } from 'playwright-core';
 import { loadPublic, renderDeck } from './render.mjs';
 
-const s3 = new S3Client({});
-const NAME = /^[a-z0-9][a-z0-9-]*$/;
-const VERSION = /^v\d+-[0-9a-f]+$/;
+const RUNTIME = /^_fw\/4\.0\/(remarp\.js|theme\.css|contract\.json|parts\.html|slide-renderer\.js|export-utils\.js)$/;
 
-/** Null when the object does not exist. */
-async function read(Command, Key) {
-  try {
-    return await s3.send(new Command({ Bucket: process.env.BUCKET, Key }));
-  } catch (error) {
-    if (error.$metadata?.httpStatusCode === 404) return null;
-    throw error;
-  }
-}
-
-/** What the edge router refuses (router.js readableDeckPath): a PDF shows only what a viewer can open. */
-const isPrivatePath = path =>
-  !path.startsWith('_fw/') && (/\.md$/i.test(path) || path.split('/').some(part => /^[._]/.test(part)));
+/** Same rule as the edge router's readableDeckPath (router.js): a PDF shows only what a viewer can open. */
+export const isReadable = path =>
+  RUNTIME.test(path) || !(/\.md$/i.test(path) || path.split('/').some(part => /^[._]/.test(part)));
 
 /** RFC 8187. */
 const encodeFilename = name =>
@@ -28,9 +16,16 @@ const encodeFilename = name =>
  * Renders one version of a deck and stores it as `<slug>.pdf` beside the version's files, so the deck's own route,
  * password and takedown apply to it. Safe to repeat: an existing PDF, rendered or uploaded by the author, is kept.
  */
-export async function handler({ slug, vid, customer, entry = 'index.html', title = slug }) {
-  if (!NAME.test(slug) || !VERSION.test(vid) || (customer !== undefined && !NAME.test(customer))) {
-    throw new Error('invalid event');
+export async function handler({ slug, vid, customer, entry = 'index.html', title = slug, credentials }) {
+  const s3 = new S3Client({ credentials }); // from start.mjs: this version's folder only
+  async function read(Command, Key) {
+    try {
+      return await s3.send(new Command({ Bucket: process.env.BUCKET, Key }));
+    } catch (error) {
+      // S3 answers 403 for a missing object, because these credentials cannot list the bucket.
+      if ([403, 404].includes(error.$metadata?.httpStatusCode)) return null;
+      throw error;
+    }
   }
   const prefix = `decks/${slug}/${vid}/`;
   const key = `${prefix}${slug}.pdf`;
@@ -39,10 +34,9 @@ export async function handler({ slug, vid, customer, entry = 'index.html', title
   const started = Date.now();
   const base = `/${customer ? `${customer}/` : ''}${slug}/`;
   const first = await read(HeadObjectCommand, prefix + entry);
-  if (!first) throw new Error(`missing ${prefix}${entry}`);
+  if (!first) throw new Error(`cannot read ${prefix}${entry}`);
   const browser = await chromium.launch({
     args: ['--no-zygote', '--disable-gpu', '--font-render-hinting=none'],
-    // Deck scripts run in this browser; the function's credentials stay out of its environment.
     env: { PATH: process.env.PATH, HOME: '/tmp', LANG: 'C.UTF-8' },
   });
   try {
@@ -51,7 +45,7 @@ export async function handler({ slug, vid, customer, entry = 'index.html', title
       load: async pathname => {
         if (!pathname.startsWith(base)) return loadPublic(process.env.BASE_URL, pathname);
         const path = pathname.slice(base.length);
-        if (isPrivatePath(path)) return null;
+        if (!isReadable(path)) return null;
         const object = await read(GetObjectCommand, prefix + path);
         return object && { body: Buffer.from(await object.Body.transformToByteArray()), contentType: object.ContentType };
       },

@@ -561,9 +561,11 @@ viewer ─▶ CloudFront /relay/, /relay/ws ─▶ VPC origin ─▶ internal AL
   about 30 s from creation to serving, so expect the same order.
   **The limit that matters:** the Mac app gives up after 10 failed reconnects in a
   row, 96 to 172 seconds after the drop, and then *deletes the room*: the phones
-  see the talk end and need a new QR code. Any edit under `api/src`, and any change
-  to `package.json`, `package-lock.json` or `tsconfig.json`, rebuilds the image and
-  so replaces the task. Deploy outside talks.
+  see the talk end and need a new QR code. A deploy
+  replaces the task when the relay's bundle (`relay-main.ts` and everything it
+  imports, npm code included), `relay/Dockerfile` or the task's settings change.
+  Other API edits leave it running. `cdk diff` shows a replacement as a change to
+  the relay's `Task`: deploy those outside talks.
 - **Alarms.** `NoHealthyTarget`, `UnhealthyTarget`, `NoRunningTask`, `Target5xx`,
   `Alb5xx`, `ConnectFailures`, `Faults` and `Memory`, from `parallel` on. They
   send ALARM and OK to the SNS topic `remarp-relay-alarms` (`RELAY_ALARM_TOPIC` in
@@ -586,7 +588,9 @@ viewer ─▶ CloudFront /relay/, /relay/ws ─▶ VPC origin ─▶ internal AL
   (within the default quotas), deregistration delay 5 s, health check every 5 s (2 healthy, 3 unhealthy), SIGTERM grace 10 s of the
   30-second stop timeout.
 - **Deploying.** Docker must be running (the image is a CDK asset built from
-  `relay/Dockerfile`), and synthesis needs credentials for the VPC and group
+  `relay/Dockerfile` and the bundle that `lib/relay-image.ts` makes during
+  synthesis). Run `npm ci` first: synthesis stops when a bundled package differs
+  from `package-lock.json`. It also needs credentials for the VPC and group
   lookups. Keep `cdk.context.json` out of git (it is ignored).
 
 The step lives in `cdk.json` as `remoteRelayBackend` and needs

@@ -47,6 +47,7 @@ Context values (`-c key=value`):
 | `publisherGroup` | no | when set, only members of this Cognito group may create or publish decks |
 | `passwordViewDeny` | no | comma-separated emails and Cognito subs that may never view customer passwords, or `none`; defaults to the shared demo account, by email `demo@atomai.click` and by its production-pool sub. Emails are compared case-insensitively with the `email` claim of the signature-verified ID token and subs with its `sub` claim; nothing the client sends takes part. A blank Lambda `PASSWORD_VIEW_DENY` counts as unset and keeps the default. List a sub for every account: the app clients in the shared pool let users write their own email, which would leave an email-only entry, and synth warns about a list with emails but no sub |
 | `translationDeny` | no | same format and default as `passwordViewDeny`: accounts that may not use live translation, which costs money per minute. The shared demo account is refused by default because its password is published. `none` allows everyone |
+| `pptxImport` | in `cdk.json` | `"true"` adds [PPTX upload and conversion](#pptx-upload-and-conversion-off-by-default); `"false"` adds nothing |
 | `productionCertificateArn` | production only | existing us-east-1 ACM certificate covering presentation.atomai.click. Include on every production synth, diff and deploy to retain the CloudFront alias. DNS is managed separately. |
 
 Check the template first (no AWS changes), then deploy with the output in a log and the exit code checked:
@@ -789,6 +790,33 @@ Checks after the first deployment:
 - Bedrock model invocation logging must not deliver text, because it would store captions: `aws bedrock get-model-invocation-logging-configuration --region ap-northeast-2` shows `textDataDeliveryEnabled` false, or no configuration.
 - One session with the app: Korean and English captions appear, and the API log shows `translation` lines with `engine: 'model'`. `AccessDeniedException` as the `reason` means that the Bedrock grant is wrong.
 - One 55-minute session: the signing credentials last an hour. Whether Transcribe ends a stream when they expire is untested; the session limit stays below it.
+
+### PPTX upload and conversion (off by default)
+
+A signed-in publisher uploads a PPTX on the dashboard, compares every converted slide with the original, may show single slides as the original's picture, and publishes. No AI takes part. The converter is `pptx/` (see `pptx/README.md`), the API `api/src/pptx/`, the infrastructure `lib/pptx-import.ts`.
+
+The switch is `pptxImport` in `cdk.json`. While it is `"false"` the synthesized template is the one without this feature.
+
+1. The API takes the file in 4 MiB pieces (`/api/v1/pptx/jobs`, its own Lambda function behind CloudFront with IAM auth and OAC) and starts the converter, a container-image function of 5120 MB that runs for up to 15 minutes.
+2. The converter runs in `fsi-demo-vpc`'s two isolated subnets, looked up by Name tag. They have no route to the internet, and its security group opens nothing but S3 through the gateway endpoint. Its role can only write logs; each call brings one-hour credentials for one job's folder, and Lambda tenant isolation gives every job its own environment.
+3. Publishing checks the converted page and its SVG files again (`verify.ts` accepts only what the converter writes), compares the framework files with the pinned copy, and then uses the same code as every other deck. Password, quality score, PDF, phone remote, versions and deletion are therefore the existing ones.
+
+Access: everyone who may publish, except accounts on `passwordViewDeny`, because several people share the demo account and would see each other's originals. A job exists for its owner only; for administrators it does not.
+
+Retention: a job stops answering three days after its upload, and an hourly function deletes it with its files. Deleting the job deletes them at once; deleting the published deck does within about a minute, through the `Decks` table's stream. An S3 lifecycle rule of three days catches what those missed.
+
+Limits: 96 MB per file, 300 slides, 40 uploads, 20 conversions and 100 builds per user and day, two running conversions per user and three in total. The last one is reserved concurrency and is taken from the account's quota.
+
+Cost: nothing runs while idle. A conversion took 13 to 123 seconds for decks of 21 to 178 slides, below one US cent each. The image is 1.6 GB in ECR, about $0.15 a month.
+
+To turn it on:
+
+1. Docker with `linux/arm64` has to work on the deploying machine; the first build downloads about 1 GB. The deploying identity needs the CDK lookup role for the VPC and the S3 prefix list.
+2. Check that the account has three concurrent executions to spare: `aws lambda get-account-settings --query AccountLimit.UnreservedConcurrentExecutions` must stay at 100 or more after them.
+3. Set `"pptxImport": "true"` in `cdk.json`, then follow [Deploy](#deploy) with the usual context. Expect only additions in the diff, except the distribution and the Lambda permissions of its origins: the new behavior comes before `/api/*`, so CDK numbers that origin anew.
+4. Convert one small deck. If the log of `PptxConverterName` says that the socket filter was refused, Lambda's kernel does not allow the sandbox: every job fails, nothing runs without it. Turn the switch off again.
+
+Turning it off removes the functions, the network interfaces (Lambda can take 20 minutes) and the jobs table. The private bucket stays, and its lifecycle rule empties it. Published decks are not affected.
 
 ### Public topic folders
 

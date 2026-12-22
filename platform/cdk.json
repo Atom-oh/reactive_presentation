@@ -1,7 +1,7 @@
 {
   "app": "npx tsx bin/platform.ts",
   "context": {
-    "remoteRelayStage": "urls",
-    "remoteRelayBackend": "parallel"
+    "remoteRelayStage": "enforce",
+    "remoteRelayBackend": "alb-only"
   }
 }

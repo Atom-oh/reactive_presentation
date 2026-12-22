@@ -45,9 +45,14 @@ export type RemoteOptions = {
   backend: RelayBackend;
   /** Secrets Manager VersionId CloudFront sends. Unset: the version current at first deploy. */
   edgeSecretVersion?: string;
-  /** SNS topic for the relay alarms. Unset: the alarms only show their state. */
-  alarmTopicArn?: string;
 };
+
+/**
+ * SNS topic for the relay alarms, in the stack's own account and region. It is created once
+ * outside this stack (README, Alarms), because its subscriber's address must not be in this
+ * public repository. A constant, not a flag: no deploy can leave the alarm actions out.
+ */
+export const RELAY_ALARM_TOPIC = 'remarp-relay-alarms';
 
 export function addRemote(stack: Stack, api: NodejsFunction, options: RemoteOptions) {
   if (!RELAY_STAGES.includes(options.stage)) throw new Error(`remoteRelayStage must be one of ${RELAY_STAGES.join(', ')}`);
@@ -90,7 +95,7 @@ export function addRemote(stack: Stack, api: NodejsFunction, options: RemoteOpti
   }
   const service = options.backend === 'gateway' ? undefined : new RelayService(stack, 'RemoteRelayService', {
     table, edgeSecret, socketUrl: edgeSocket, allowedOrigins: base.origin,
-    alarmTopicArn: options.alarmTopicArn,
+    alarmTopicArn: stack.formatArn({ service: 'sns', resource: RELAY_ALARM_TOPIC }),
   });
 
   /** Adds /relay/ and /relay/ws to the platform distribution. */

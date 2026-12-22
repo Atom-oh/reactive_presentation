@@ -536,8 +536,16 @@ viewer ─▶ CloudFront /relay/, /relay/ws ─▶ VPC origin ─▶ internal AL
   so replaces the task. Deploy outside talks.
 - **Alarms.** `NoHealthyTarget`, `UnhealthyTarget`, `NoRunningTask`, `Target5xx`,
   `Alb5xx`, `ConnectFailures`, `Faults` and `Memory`, from `parallel` on. They
-  notify only when `-c remoteRelayAlarmTopicArn=…` (or the same key in `cdk.json`)
-  names an SNS topic; without it they only show their state in CloudWatch. A
+  send ALARM and OK to the SNS topic `remarp-relay-alarms` (`RELAY_ALARM_TOPIC` in
+  `lib/remote.ts`) in the stack's account and region. The topic and its email
+  subscription are not in the stack, because this repository is public: never commit
+  the address. The topic policy lets only this account and its own CloudWatch alarms
+  publish. It is not encrypted, as alarm texts hold no secrets; to encrypt it, use a
+  customer managed key that `cloudwatch.amazonaws.com` may use, because alarms cannot
+  publish through `alias/aws/sns`. If the topic is missing or the subscription is
+  still `PendingConfirmation`, nobody is notified and no deploy fails. Check it with
+  `aws sns list-subscriptions-by-topic --query 'Subscriptions[].[Protocol,SubscriptionArn]'`,
+  which leaves the address out. A
   `Fault` log line has the failed step (`Where`) and the error name.
 - **Accepted risks.** The edge header crosses the CloudFront→ALB hop over HTTP,
   inside AWS. The task's security group allows HTTPS *out* to any address (AWS

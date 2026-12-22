@@ -234,7 +234,7 @@ describe('relay on the internal ALB', () => {
     expect(routes(alb).filter(id => routes(parallel).includes(id))).toEqual([]);
   });
 
-  it('alarms on a missing task or target, 5xx, refused sockets, faults and memory, to a topic when one is given', () => {
+  it('alarms on a missing task or target, 5xx, refused sockets, faults and memory, and sends ALARM and OK to the fixed topic', () => {
     const alarms = Object.fromEntries(of(parallel, 'AWS::CloudWatch::Alarm').map(([, r]) =>
       [r.Properties.MetricName + '/' + (r.Properties.Statistic ?? r.Properties.ExtendedStatistic), r.Properties]));
     expect(Object.keys(alarms).sort()).toEqual(['CPUUtilization/SampleCount', 'ConnectFailed/Sum', 'Fault/Sum', 'HTTPCode_ELB_5XX_Count/Sum',
@@ -243,10 +243,18 @@ describe('relay on the internal ALB', () => {
       expect(alarms[name]).toMatchObject({ TreatMissingData: 'breaching', ComparisonOperator: 'LessThanThreshold', Threshold: 1 });
     }
     expect(alarms['ConnectFailed/Sum'].Dimensions).toEqual([{ Name: 'Stack', Value: 'Test' }]);
-    expect(alarms['Fault/Sum'].AlarmActions).toBeUndefined();
-    const topic = 'arn:aws:sns:ap-northeast-2:111111111111:ops';
-    const wired = synth({ remoteRelayBackend: 'alb-only', remoteRelayAlarmTopicArn: topic });
-    for (const [, r] of of(wired, 'AWS::CloudWatch::Alarm')) expect(r.Properties).toMatchObject({ AlarmActions: [topic], OKActions: [topic] });
+    const topic = { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, `:sns:${REGION}:${ACCOUNT}:remarp-relay-alarms`]] };
+    for (const t of [parallel, alb, only]) {
+      const made = of(t, 'AWS::CloudWatch::Alarm');
+      expect(made).toHaveLength(8);
+      for (const [, r] of made) {
+        // The account and region come from the stack; no context value is needed or can drop them.
+        expect(r.Properties).toMatchObject({ AlarmActions: [topic], OKActions: [topic] });
+      }
+      // The topic and its subscriber stay out of the stack and this public repository.
+      expect(of(t, 'AWS::SNS::Topic')).toHaveLength(0);
+      expect(of(t, 'AWS::SNS::Subscription')).toHaveLength(0);
+    }
   });
 
   it('refuses every URI but the exact relay paths at the edge, without rewriting them', () => {

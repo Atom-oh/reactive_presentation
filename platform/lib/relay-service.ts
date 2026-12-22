@@ -40,7 +40,7 @@ export type RelayServiceProps = {
   socketUrl: string;
   /** Browser origins allowed to open a socket (REMOTE_ORIGINS). */
   allowedOrigins: string;
-  /** SNS topic for the alarms. Unset: they only show their state. */
+  /** SNS topic for ALARM and OK. Unset (the temporary test stack): the alarms only show their state. */
   alarmTopicArn?: string;
   /** DESTROY for the temporary test stack. */
   removalPolicy?: RemovalPolicy;

@@ -372,6 +372,9 @@ All messages are JSON text. All binary values use unpadded base64url.
    reconnect token and sends `{op:"phone",sid,device,invite,token}`. Only the
    first token can redeem an invite. Reconnect with the same token, omitting
    invite. Keys and counters live in memory. A page reload needs a fresh QR.
+   A phone may open the next QR in the same tab. Only the fragment differs, so
+   the browser does not load the page again. The page handles `hashchange`: it
+   reloads for a new pairing and ignores the live pairing's own code.
 3. On phone `ready` or host `online`, send encrypted `{type:"hello",agent}`.
    Mac receives `joined` and best-effort `left` with device IDs. Re-send state on hello.
    Ping every 45 seconds. Reconnect after network loss or the gateway's
@@ -426,8 +429,9 @@ Moving the page onto the platform domain gives up the separate page origin. Any
 published deck now passes the `Origin` check, so the relay depends on its
 pairing secrets alone, as native clients always did. The page keeps keys only in
 memory, clears the fragment at once (`history.replaceState` to `/relay/`), sends
-`frame-ancestors 'none'` and pins its script by hash. A QR scan opens a new
-top-level page, so no deck holds a reference to it.
+`frame-ancestors 'none'` and pins its script by hash. A QR scan opens a
+top-level page, in a new tab or an existing relay tab, so no deck holds a
+reference to it.
 
 #### Moving the relay behind CloudFront
 

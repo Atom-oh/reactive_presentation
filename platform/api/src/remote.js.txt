@@ -2,9 +2,13 @@
 (function () {
   'use strict';
   const $ = id => document.getElementById(id);
-  const qr = new URLSearchParams(location.hash.slice(1));
+  const pairing = () => new URLSearchParams(location.hash.slice(1));
   // Drop the secrets from the address bar but stay on the relay page (/relay/ on the platform domain).
-  history.replaceState(null, '', location.pathname);
+  const clearAddress = () => history.replaceState(null, '', location.pathname);
+  const usable = q => ['sid', 'device'].every(k => /^[\w-]{22}$/.test(q.get(k))) &&
+    ['invite', 'key'].every(k => /^[\w-]{43}$/.test(q.get(k)));
+  const qr = pairing(), scanned = usable(qr);
+  clearAddress();
   const sid = qr.get('sid'), device = qr.get('device');
   let invite = qr.get('invite'), rawKey = qr.get('key');
   qr.delete('invite');
@@ -22,6 +26,15 @@
   let state = null, baseElapsed = 0, receivedAt = 0;
   let pressedButton = null;
   const seen = new Set(), images = new Map();
+
+  // A phone may open the next QR code in this tab. Every code has the same address up to the
+  // fragment, so the browser keeps this document, with the old room and its ended message.
+  // Load the page again for a new pairing. The live pairing's own code changes nothing.
+  addEventListener('hashchange', () => {
+    const next = pairing(), own = next.get('sid') === sid && next.get('device') === device;
+    if (usable(next) && (finished || !own)) location.reload();
+    else clearAddress();
+  });
 
   function status(text, terminal = false) {
     connected = !text;
@@ -364,8 +377,7 @@
   }
   document.addEventListener('click', requestWake, { once: true });
   status('연결 중…');
-  if (![sid, device].every(s => /^[\w-]{22}$/.test(s)) ||
-      ![invite, rawKey].every(s => /^[\w-]{43}$/.test(s))) {
+  if (!scanned) {
     end('Mac에서 새 QR 코드를 스캔하세요.');
     return;
   }

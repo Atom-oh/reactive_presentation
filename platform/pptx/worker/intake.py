@@ -40,6 +40,14 @@ def check_xml(raw):
         raise Refused("unsafe_xml", "허용하지 않는 XML 선언이 든 파일입니다. PowerPoint에서 다시 저장해서 올려 주세요.")
 
 
+def is_xml(name, raw):
+    """By content too: what a part is follows from its declared type, not from its file name. SVG pictures are media,
+    and drawing programs write a DOCTYPE into them; the converter cleans those itself."""
+    if name.lower().endswith((".xml", ".rels", ".vml")):
+        return True
+    return not name.lower().endswith(".svg") and raw[:256].lstrip(b"\xef\xbb\xbf\xff\xfe\0 \t\r\n").startswith(b"<")
+
+
 def local(raw):
     """Relationships without those that load something from outside the file. A hyperlink loads nothing by itself."""
     root = ET.fromstring(raw)
@@ -99,7 +107,7 @@ def main(request):
                 raw = read(archive, info, left)
                 left -= len(raw)
                 drawn = raw
-                if name.lower().endswith((".xml", ".rels", ".vml")):
+                if is_xml(name, raw):
                     check_xml(raw)
                     if name.endswith(".rels"):
                         drawn, removed = local(raw)

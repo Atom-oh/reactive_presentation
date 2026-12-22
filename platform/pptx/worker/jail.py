@@ -6,6 +6,7 @@ inside: LibreOffice, poppler, Chromium and the converter cannot use even those.
 import ctypes
 import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -131,9 +132,12 @@ def step(name, request, *, timeout, memory_mb):
             raise RuntimeError(f"{name} stopped with code {code}")
         result = json.loads(reply.read_text(encoding="utf-8"))
     if "refused" in result:
-        raise Refused(result["refused"]["code"], result["refused"]["message"])
+        code = str(result["refused"]["code"])
+        raise Refused(code if re.fullmatch(r"\w{1,40}", code) else "refused", str(result["refused"]["message"])[:300])
     if "failed" in result:
-        raise RuntimeError(f"{name}: {result['failed']}")
+        # `where` in common.py. The step read the document, so anything else it may say stays out of the log.
+        place = result["failed"] if re.fullmatch(r"\w{1,60} at \w{1,40}\.py:\d{1,6}", str(result["failed"])) else "unknown error"
+        raise RuntimeError(f"{name}: {place}")
     return result
 
 

@@ -46,6 +46,10 @@ class Intake(Case):
         slide = "ppt/slides/slide1.xml"
         self.refused("unsafe_xml", **{slide: '<!DOCTYPE x [<!ENTITY a "b">]><p:sld/>'})
         self.refused("unsafe_xml", **{slide: '<?xml version="1.0" encoding="UTF-16"?><x/>'.encode("utf-16")})
+        for name in ("ppt/charts/chart1.bin", "ppt/theme/theme9"):  # the declared type can still make it a chart
+            self.refused("unsafe_xml", **{name: '\n<!DOCTYPE x [<!ENTITY a SYSTEM "file:///etc/passwd">]><c:chart/>'})
+            self.refused("unsafe_xml", **{name: "<x/>".encode("utf-16")})
+        self.intake(**{"ppt/media/logo.svg": '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x"><svg/>'})
         self.refused("macros", **{"ppt/vbaProject.bin": b"x"})
         self.refused("not_pptx", **{"ppt/presentation.xml": "<broken"})
         self.refused("not_pptx", **{"../evil": b"x"})

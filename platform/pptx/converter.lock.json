@@ -1,0 +1,21 @@
+{
+  "repository": "https://github.com/Atom-oh/oh-my-cloud-skills",
+  "commit": "2a1aebeb9e56ee0e575160a8e2d795f2031c6a22",
+  "files": {
+    "LICENSE": "0ae938abd52e36526902727e1a058b6f6dfbc8ad281197798de1cd7d56487634",
+    "_fw/4.0/contract.json": "36f10a74685d7bf084aea3eddf2fc380b2ad3e21357f4d9b0935db1390561e92",
+    "_fw/4.0/export-utils.js": "5c3c063d4be35a9b72c32fb6e35927761d2a45162506c31df1a15682efd1eb54",
+    "_fw/4.0/parts.html": "6514fb645fbcc6366f50d3b23bb277326c1b784dbd03cbdb30b6039b07cd6f80",
+    "_fw/4.0/remarp.js": "95f8f6eb23842df48aabd546316f245e62a3080e28f4b09b6bf04455ce00c57c",
+    "_fw/4.0/slide-renderer.js": "0432334b9baf0c0b0607cef1416797322961f44db87c3a47a0252d001b6b0741",
+    "_fw/4.0/theme.css": "69a85bda7bc065bc1aee726917fcf6f43a04fd8607cbce38ad5fb0eb99f0a26e",
+    "app/compile.py": "71396b265887bc031a3299d76dd6f8616ed866b76f9a618ad164020c39a28df3",
+    "app/document_html.py": "2f73d34f2a98aaaa5f859b1b80da0c9d202bcb13e39136f0804e3ca0896a2655",
+    "app/pptx_chart.py": "8d08e9b4f16d31c2c6bb14b69d566ce397bf3362c33ad3afad5d5d42a2689a4e",
+    "app/pptx_shapes.py": "c1f5b58ef1a1f95e8b2d590abe8cd41eaf325a80f67e110c5d269b661b684bd5",
+    "app/publish_check.py": "30a5df21828b20b12e581eba752b61f6d56f6eed27899152eaf3555bb1d8c75b",
+    "app/rebuild.py": "82872d5e57f7ac8f559707e6fce37af7480d2cc9ec37480917f46f583fdfcef4",
+    "app/svg_clean.py": "32929cc1f0708ba5b0a93ed983360579dda41c70041b1a474223fed72b42ab45",
+    "vendor/remarp/scripts/rp_html.py": "d13498e5f6bbac3bcaaa23e342d9a351edbd668c1bc7274ab98ddb93d0590645"
+  }
+}

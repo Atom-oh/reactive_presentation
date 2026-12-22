@@ -1,0 +1,356 @@
+import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
+import { AssumeRoleCommand, STSClient } from '@aws-sdk/client-sts';
+import { TranslateClient, TranslateTextCommand } from '@aws-sdk/client-translate';
+import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
+import { mockClient } from 'aws-sdk-client-mock';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHandler } from '../api/src/handler.js';
+import { plausible } from '../api/src/translate-text.js';
+
+const db = mockClient(DynamoDBDocumentClient);
+const sts = mockClient(STSClient);
+const bedrock = mockClient(BedrockRuntimeClient);
+const translate = mockClient(TranslateClient);
+const rows = new Map<string, Record<string, any>>();
+
+// 2026-12-22 12:00 in Seoul.
+const NOON = Date.UTC(2026, 11, 22, 3) / 1000;
+const MIDNIGHT = NOON + 12 * 3600;
+const DEMO_SUB = 'd4a80dfc-5071-7081-26ba-fa037d655bdd';
+const UNKNOWN = '00000000-0000-4000-8000-000000000000';
+const at = (time: number) => vi.setSystemTime(time * 1000);
+const failure = (name: string, message = '') => Object.assign(new Error(message), { name });
+
+const handler = createHandler({
+  verifier: { verify: async (sub) => ({ sub, email: sub === 'demo' ? 'demo@atomai.click' : `${sub}@x.io`, 'cognito:groups': sub === 'member' ? ['publishers'] : [] }) },
+});
+async function call(method: string, path: string, body?: unknown, sub: string | undefined = 'alice') {
+  const r = await handler({
+    rawPath: '/api/v1/translation' + path, headers: { 'x-remarp-token': sub || undefined },
+    body: body === undefined ? undefined : JSON.stringify(body), requestContext: { http: { method } },
+  });
+  return { status: r.statusCode, json: r.body ? JSON.parse(r.body) : undefined };
+}
+const start = (sub?: string, body: unknown = { source: 'auto', target: 'auto' }) => call('POST', '/sessions', body, sub);
+const say = (id: string, more: Record<string, unknown> = {}, sub?: string) =>
+  call('POST', `/sessions/${id}/translate`, { text: '총 삼 개월이 걸렸습니다.', source: 'ko', target: 'en', ...more }, sub);
+const end = (id: string, sub?: string) => call('DELETE', `/sessions/${id}`, undefined, sub);
+const answer = (text: string, stopReason = 'end_turn') => ({ stopReason, output: { message: { role: 'assistant', content: [{ text }] } } }) as any;
+
+let logged: ReturnType<typeof vi.spyOn>[];
+const logs = () => JSON.stringify(logged.flatMap((spy) => spy.mock.calls));
+
+beforeEach(() => {
+  // Only the clock: the retry delay must really pass.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  at(NOON);
+  vi.stubEnv('AWS_REGION', 'ap-northeast-2');
+  vi.stubEnv('TRANSLATION_TABLE', 'usage');
+  vi.stubEnv('TRANSLATION_ROLE', 'arn:aws:iam::111122223333:role/stream');
+  vi.stubEnv('TRANSLATION_MODEL', 'global.model');
+  logged = [vi.spyOn(console, 'log'), vi.spyOn(console, 'error')].map((spy) => spy.mockImplementation(() => {}));
+  rows.clear();
+  for (const mock of [db, sts, bedrock, translate]) mock.reset();
+  db.on(GetCommand).callsFake(({ Key }) => ({ Item: structuredClone(rows.get(Key.id)) }));
+  db.on(TransactWriteCommand).callsFake(({ TransactItems }) => {
+    for (const { Put } of TransactItems) {
+      const version = rows.get(Put.Item.id)?.version;
+      if (version !== undefined && version !== Put.ExpressionAttributeValues[':version']) throw failure('TransactionCanceledException');
+    }
+    for (const { Put } of TransactItems) rows.set(Put.Item.id, structuredClone(Put.Item));
+    return {};
+  });
+  sts.on(AssumeRoleCommand).resolves({
+    Credentials: { AccessKeyId: 'AKIDEXAMPLE', SecretAccessKey: 'secret-key', SessionToken: 'session/token+=', Expiration: new Date() },
+  });
+  bedrock.on(ConverseCommand).resolves(answer('It took three months in total.'));
+  translate.on(TranslateTextCommand).resolves({ TranslatedText: 'A total of three months.' });
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+describe('who may translate', () => {
+  it('needs a sign-in', async () => {
+    expect((await call('GET', '', undefined, '')).json.code).toBe('missing_token');
+  });
+
+  it('refuses the shared demo account by email and by sub, before anything is called', async () => {
+    for (const sub of ['demo', DEMO_SUB]) {
+      for (const r of [await call('GET', '', undefined, sub), await start(sub), await say(UNKNOWN, {}, sub)]) {
+        expect(r).toMatchObject({ status: 403, json: { code: 'forbidden' } });
+      }
+    }
+    expect(sts.calls()).toHaveLength(0);
+    expect(db.calls()).toHaveLength(0);
+    vi.stubEnv('TRANSLATION_DENY', 'none');
+    expect((await start('demo')).status).toBe(201);
+  });
+
+  it('follows the publisher group and fails closed on an unreadable deny list', async () => {
+    vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+    expect((await start('alice')).status).toBe(403);
+    expect((await start('member')).status).toBe(201);
+    vi.stubEnv('TRANSLATION_DENY', 'nonsense');
+    expect((await start('member')).status).toBe(403);
+  });
+});
+
+describe('starting a session', () => {
+  it('returns a 30-second URL for two-way Korean and English, signed by the stream role', async () => {
+    const { status, json } = await start();
+    expect(status).toBe(201);
+    expect(json).toMatchObject({
+      connectBy: NOON + 30, startedAt: NOON, endsAt: NOON + 3300, maxSeconds: 3300, source: 'auto', target: 'auto',
+    });
+    const url = new URL(json.url);
+    expect(url.origin + url.pathname).toBe('wss://transcribestreaming.ap-northeast-2.amazonaws.com:8443/stream-transcription-websocket');
+    const query = Object.fromEntries(url.searchParams);
+    expect(query).toMatchObject({
+      'X-Amz-Expires': '30', 'X-Amz-SignedHeaders': 'host', 'X-Amz-Security-Token': 'session/token+=', 'X-Amz-Date': '20261222T030000Z',
+      'X-Amz-Credential': 'AKIDEXAMPLE/20261222/ap-northeast-2/transcribe/aws4_request',
+      'media-encoding': 'pcm', 'sample-rate': '16000', 'session-id': json.id,
+      'identify-multiple-languages': 'true', 'language-options': 'ko-KR,en-US',
+    });
+    expect(query['X-Amz-Signature']).toMatch(/^[0-9a-f]{64}$/);
+    expect(query).not.toHaveProperty('language-code');
+    expect(sts.commandCalls(AssumeRoleCommand)[0].args[0].input).toEqual({
+      RoleArn: 'arn:aws:iam::111122223333:role/stream', RoleSessionName: 'alice', DurationSeconds: 3600,
+    });
+    expect(JSON.stringify([...rows]) + logs()).not.toMatch(/X-Amz|AKIDEXAMPLE|secret-key|session\/token/);
+  });
+
+  it.each([['ko', 'ko-KR'], ['en', 'en-US'], ['ja', 'ja-JP'], ['zh', 'zh-CN']])('signs the fixed language %s as %s', async (source, code) => {
+    const { json } = await start('alice', { source, target: source === 'ko' ? 'en' : 'ko' });
+    const query = new URL(json.url).searchParams;
+    expect(query.get('language-code')).toBe(code);
+    expect(query.has('identify-multiple-languages')).toBe(false);
+  });
+
+  it.each([
+    [{ source: 'auto', target: 'en' }, 'unsupported_language_pair'], [{ source: 'ko', target: 'auto' }, 'unsupported_language_pair'],
+    [{ source: 'ko', target: 'ko' }, 'unsupported_language_pair'], [{ source: 'fr', target: 'ko' }, 'unsupported_language_pair'],
+    [{ source: 'ko' }, 'bad_request'], [[], 'bad_request'], [undefined, 'bad_request'],
+  ])('refuses %j', async (body, code) => {
+    // Not `start`: its default would replace an undefined body.
+    expect(await call('POST', '/sessions', body)).toMatchObject({ status: 400, json: { code } });
+    expect(sts.calls()).toHaveLength(0);
+  });
+
+  it('reserves nothing and hides the reason when signing fails', async () => {
+    sts.on(AssumeRoleCommand).rejects(failure('AccessDenied', 'not authorized: arn:aws:iam::111122223333:role/stream'));
+    expect(await start()).toEqual({ status: 503, json: { code: 'temporarily_unavailable', error: 'temporarily unavailable', retryAfter: 10 } });
+    expect(rows.size).toBe(0);
+    expect(logs()).toContain('AccessDenied');
+    expect(logs()).not.toContain('111122223333');
+  });
+});
+
+describe('limits', () => {
+  it('allows two open sessions, says when the first ends, and frees a place on DELETE', async () => {
+    const first = (await start()).json;
+    at(NOON + 60);
+    const second = (await start()).json;
+    const refused = await start();
+    expect(refused).toMatchObject({ status: 409, json: { code: 'too_many_sessions', retryAt: NOON + 3300 } });
+    expect(refused.json.open.map((s: { id: string }) => s.id)).toEqual([first.id, second.id]);
+    expect((await end(first.id)).status).toBe(204);
+    expect((await start()).status).toBe(201);
+  });
+
+  it('frees the place by itself when a session is over', async () => {
+    await start(); await start();
+    at(NOON + 3300);
+    expect((await start()).status).toBe(201);
+  });
+
+  it('counts 15 starts a day, also when each is closed at once', async () => {
+    for (let i = 0; i < 15; i++) await end((await start()).json.id);
+    expect(await start()).toMatchObject({ status: 429, json: { code: 'limit_reached', limit: 'sessions', scope: 'user', resetsAt: MIDNIGHT } });
+    expect((await start('bob')).status).toBe(201);
+    at(MIDNIGHT);
+    expect((await start()).status).toBe(201);
+  });
+
+  it('charges the time used, shortens the last session and then refuses', async () => {
+    let now = NOON;
+    const maxSeconds: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      const { json } = await start();
+      maxSeconds.push(json.maxSeconds);
+      at(now += json.maxSeconds);
+      await end(json.id);
+    }
+    expect(maxSeconds).toEqual([3300, 3300, 3300, 3300, 3300, 3300, 1800]);
+    expect(await start()).toMatchObject({ status: 429, json: { limit: 'audio', scope: 'user' } });
+    expect((await call('GET', '')).json.used).toEqual({ sessions: 7, audioSeconds: 21_600, characters: 0 });
+  });
+
+  it('refunds nothing for a session of the day before', async () => {
+    at(MIDNIGHT - 100);
+    const { id } = (await start()).json;
+    at(MIDNIGHT + 100);
+    await start();
+    await end(id);
+    expect(rows.get('user#alice')).toMatchObject({ starts: 1, seconds: 3300 });
+  });
+
+  it('bounds all users together', async () => {
+    const day = Math.floor((NOON + 9 * 3600) / 86_400);
+    const service = { id: 'service', day, starts: 0, seconds: 0, chars: 0, open: {}, version: 1 };
+    rows.set('service', { ...service, starts: 40 });
+    expect(await start()).toMatchObject({ status: 429, json: { limit: 'sessions', scope: 'service' } });
+    const open = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`s${i}`, { startedAt: NOON, endsAt: NOON + 3300 }]));
+    rows.set('service', { ...service, open });
+    expect(await start()).toMatchObject({ status: 503, json: { code: 'temporarily_unavailable', retryAfter: 30 } });
+    rows.set('service', service);
+    const { id } = (await start()).json;
+    rows.get('service')!.chars = 1_000_000 - 19;
+    expect(await say(id)).toMatchObject({ status: 429, json: { limit: 'characters', scope: 'service', resetsAt: MIDNIGHT } });
+    expect(bedrock.calls()).toHaveLength(0);
+  });
+
+  it('lets concurrent starts through only up to the limit', async () => {
+    const results = await Promise.all(Array.from({ length: 4 }, () => start()));
+    expect(results.map((r) => r.status).sort()).toEqual([201, 201, 409, 409]);
+    expect(rows.get('user#alice')).toMatchObject({ starts: 2, seconds: 6600 });
+    expect(rows.get('service')).toMatchObject({ starts: 2, seconds: 6600 });
+  });
+
+  it('answers 503 when the counters cannot be read or keep changing', async () => {
+    db.on(TransactWriteCommand).rejects(failure('TransactionCanceledException'));
+    expect(await start()).toMatchObject({ status: 503, json: { retryAfter: 2 } });
+    expect(db.commandCalls(TransactWriteCommand)).toHaveLength(6);
+    db.on(GetCommand).rejects(failure('ProvisionedThroughputExceededException'));
+    expect((await call('GET', '')).status).toBe(503);
+    expect((await start()).status).toBe(503);
+  });
+});
+
+describe('GET', () => {
+  it('reports the limits, what is used so far and the open sessions', async () => {
+    const { id } = (await start()).json;
+    at(NOON + 540);
+    await say(id);
+    expect(await call('GET', '')).toEqual({
+      status: 200,
+      json: {
+        languages: ['ko', 'en', 'ja', 'zh'], auto: ['ko', 'en'],
+        limits: { maxSessionSeconds: 3300, openSessions: 2, sessionsPerDay: 15, audioSecondsPerDay: 21_600, charactersPerDay: 200_000, charactersPerRequest: 1000 },
+        used: { sessions: 1, audioSeconds: 540, characters: 20 },
+        resetsAt: MIDNIGHT,
+        open: [{ id, startedAt: NOON, endsAt: NOON + 3300 }],
+      },
+    });
+    expect((await call('GET', '', undefined, 'bob')).json).toMatchObject({ used: { sessions: 0 }, open: [] });
+  });
+});
+
+describe('translating', () => {
+  let id: string;
+  beforeEach(async () => { id = (await start()).json.id; });
+
+  it('asks the model without thinking and passes the context as data', async () => {
+    expect(await say(id, { text: '  총 삼 개월이 걸렸습니다. ', previous: ['이전을 시작했습니다.'] }))
+      .toEqual({ status: 200, json: { text: 'It took three months in total.', engine: 'model' } });
+    const { input } = bedrock.commandCalls(ConverseCommand)[0].args[0];
+    expect(input).toMatchObject({ modelId: 'global.model', additionalModelRequestFields: { thinking: { type: 'disabled' } } });
+    expect(input.system![0].text).toContain('from Korean into English');
+    expect(JSON.parse(input.messages![0].content![0].text!)).toEqual({ previous: ['이전을 시작했습니다.'], text: '총 삼 개월이 걸렸습니다.' });
+    expect(translate.calls()).toHaveLength(0);
+  });
+
+  it.each([
+    ['an error', () => bedrock.on(ConverseCommand).rejects(failure('ThrottlingException', '총 삼'))],
+    ['a refusal', () => bedrock.on(ConverseCommand).resolves(answer('I cannot help.', 'content_filtered'))],
+    ['a cut answer', () => bedrock.on(ConverseCommand).resolves(answer('It took', 'max_tokens'))],
+    ['an empty answer', () => bedrock.on(ConverseCommand).resolves(answer(' '))],
+    ['the wrong language', () => bedrock.on(ConverseCommand).resolves(answer('총 세 달이 걸렸습니다.'))],
+  ])('falls back to Amazon Translate after %s', async (_, arrange) => {
+    arrange();
+    expect(await say(id)).toEqual({ status: 200, json: { text: 'A total of three months.', engine: 'translate' } });
+    expect(translate.commandCalls(TranslateTextCommand)[0].args[0].input).toEqual({
+      Text: '총 삼 개월이 걸렸습니다.', SourceLanguageCode: 'ko', TargetLanguageCode: 'en',
+    });
+  });
+
+  it('answers 503 when both fail, and still charges', async () => {
+    bedrock.on(ConverseCommand).rejects(failure('ServiceUnavailableException'));
+    translate.on(TranslateTextCommand).rejects(failure('ThrottlingException'));
+    expect(await say(id)).toMatchObject({ status: 503, json: { code: 'temporarily_unavailable', retryAfter: 5 } });
+    expect(rows.get('user#alice')!.chars).toBe(20);
+  });
+
+  it('never logs or stores the text', async () => {
+    await say(id, { previous: ['이전을 시작했습니다.'] });
+    bedrock.on(ConverseCommand).rejects(failure('ValidationException', 'bad input: 총 삼 개월이 걸렸습니다.'));
+    translate.on(TranslateTextCommand).rejects(failure('InvalidRequestException', 'bad input: 총 삼 개월이 걸렸습니다.'));
+    await say(id);
+    expect(logs()).toContain('ValidationException');
+    expect(logs() + JSON.stringify([...rows])).not.toMatch(/개월|시작|three months/);
+  });
+
+  it('charges code points, 20 at least, and stops at the daily limit', async () => {
+    await say(id, { text: '😀'.repeat(1000) });
+    expect(rows.get('user#alice')!.chars).toBe(1000);
+    rows.get('user#alice')!.chars = 200_000 - 20;
+    expect((await say(id)).status).toBe(200);
+    expect(await say(id)).toMatchObject({ status: 429, json: { limit: 'characters', scope: 'user' } });
+    expect(bedrock.calls()).toHaveLength(2);
+  });
+
+  it.each([
+    [{ text: '가'.repeat(1001) }, { code: 'text_too_long', max: 1000 }],
+    [{ text: '   ' }, { code: 'bad_request' }], [{ text: 5 }, { code: 'bad_request' }],
+    [{ source: 'auto', target: 'auto' }, { code: 'unsupported_language_pair' }],
+    [{ previous: ['a', 'b', 'c'] }, { code: 'bad_request' }], [{ previous: ['a'.repeat(301)] }, { code: 'bad_request' }],
+    [{ previous: 'a' }, { code: 'bad_request' }],
+  ])('refuses %j without a charge', async (more, json) => {
+    expect(await say(id, more)).toMatchObject({ status: 400, json });
+    expect(rows.get('user#alice')!.chars).toBe(0);
+  });
+
+  it('works until 60 s after the end, only in the caller\'s own session, and not after DELETE', async () => {
+    const ended = { status: 409, json: { code: 'session_ended' } };
+    expect(await say(id, {}, 'bob')).toMatchObject(ended);
+    for (const other of [UNKNOWN, 'constructor', '__proto__']) expect(await say(other)).toMatchObject(ended);
+    at(NOON + 3300 + 59);
+    expect((await say(id)).status).toBe(200);
+    at(NOON + 3300 + 60);
+    expect(await say(id)).toMatchObject(ended);
+    const next = (await start()).json.id;
+    await end(next);
+    expect(await say(next)).toMatchObject(ended);
+  });
+});
+
+describe('DELETE', () => {
+  it('is repeatable, gives unused time back once and ignores sessions of others', async () => {
+    const { id } = (await start()).json;
+    at(NOON + 600);
+    for (const other of [UNKNOWN, 'constructor']) expect((await end(other)).status).toBe(204);
+    expect((await end(id, 'bob')).status).toBe(204);
+    expect(rows.get('user#alice')).toMatchObject({ seconds: 3300 });
+    expect((await end(id)).status).toBe(204);
+    expect((await end(id)).status).toBe(204);
+    for (const row of ['user#alice', 'service']) expect(rows.get(row)).toMatchObject({ starts: 1, seconds: 600, open: {} });
+  });
+});
+
+describe('plausible', () => {
+  const sentence = (text: string, target: 'ko' | 'en' | 'ja' | 'zh') => ({ text, target, source: target === 'ko' ? 'en' as const : 'ko' as const, previous: [] });
+  it.each([
+    ['쿠버네티스를 씁니다.', 'en', 'We use Kubernetes.', true],
+    ['AWS Lambda', 'ko', 'AWS Lambda', true],
+    ['We use Amazon EKS.', 'ko', 'Amazon EKS를 씁니다.', true],
+    ['We use Amazon EKS.', 'ko', 'We are using Amazon EKS.', false],
+    ['네.', 'en', '네, 알겠습니다. OK', false],
+    ['네.', 'ja', 'はい。', true],
+    ['네.', 'zh', '是。', true],
+    ['네.', 'en', 'Yes. '.repeat(60), false],
+  ] as const)('%s to %s: %s is %s', (text, target, output, expected) => {
+    expect(plausible(sentence(text, target), output)).toBe(expected);
+  });
+});

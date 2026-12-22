@@ -435,8 +435,69 @@ describe('PlatformStack', () => {
     });
   });
 
+  describe('live translation', () => {
+    const statementsOf = (roleId: string): Statement[] => ofType('AWS::IAM::Policy')
+      .filter(([, p]) => JSON.stringify(p.Properties.Roles) === JSON.stringify([{ Ref: roleId }]))
+      .flatMap(([, p]) => p.Properties.PolicyDocument.Statement);
+    const apiFunction = () => {
+      const [, url] = onlyOne('AWS::Lambda::Url');
+      return resources[url.Properties.TargetFunctionArn['Fn::GetAtt'][0]].Properties;
+    };
+    const apiRole = (): string => apiFunction().Role['Fn::GetAtt'][0];
+
+    it('signs stream URLs with a role that can only start a stream and that only the API can assume', () => {
+      const [id, role] = resource('AWS::IAM::Role', 'TranslationStream');
+      expect(role.Properties.AssumeRolePolicyDocument.Statement).toEqual([
+        { Effect: 'Allow', Action: 'sts:AssumeRole', Principal: { AWS: { 'Fn::GetAtt': [apiRole(), 'Arn'] } } },
+      ]);
+      expect(role.Properties.ManagedPolicyArns).toBeUndefined();
+      expect(statementsOf(id)).toEqual([{ Effect: 'Allow', Action: 'transcribe:StartStreamTranscriptionWebSocket', Resource: '*' }]);
+      const own = statementsOf(apiRole());
+      expect(own.flatMap(actionsOf).filter((a) => a.startsWith('transcribe:'))).toEqual([]);
+      expect(own.filter((s) => actionsOf(s).includes('sts:AssumeRole')).map((s) => s.Resource)).toEqual([{ 'Fn::GetAtt': [id, 'Arn'] }]);
+      expect(apiFunction().Environment.Variables.TRANSLATION_ROLE).toEqual({ 'Fn::GetAtt': [id, 'Arn'] });
+    });
+
+    it('lets the API invoke one model, only through its global profile', () => {
+      const bedrock = statementsOf(apiRole()).filter((s) => actionsOf(s).some((a) => a.startsWith('bedrock:')));
+      expect(bedrock.map((s) => s.Action)).toEqual(Array(3).fill('bedrock:InvokeModel'));
+      const [profile, regional, global] = bedrock;
+      const text = (v: unknown) => JSON.stringify(v);
+      expect(text(profile.Resource)).toContain(':inference-profile/global.anthropic.claude-haiku-5-5');
+      expect(profile.Condition).toBeUndefined();
+      expect(text(regional.Resource)).toContain(':bedrock:ap-northeast-2::foundation-model/anthropic.claude-haiku-5-5');
+      expect(regional.Condition).toEqual({ StringEquals: { 'bedrock:InferenceProfileArn': profile.Resource } });
+      expect(text(global.Resource)).toContain(':bedrock:::foundation-model/anthropic.claude-haiku-5-5');
+      expect(global.Condition).toEqual({ StringEquals: { 'bedrock:InferenceProfileArn': profile.Resource, 'aws:RequestedRegion': 'unspecified' } });
+      expect(apiFunction().Environment.Variables.TRANSLATION_MODEL).toBe('global.anthropic.claude-haiku-5-5');
+    });
+
+    it('keeps only expiring counters', () => {
+      const [id, table] = resource('AWS::DynamoDB::Table', 'TranslationUsage');
+      expect(table.Properties).toMatchObject({
+        KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+        TimeToLiveSpecification: { AttributeName: 'expiresAt', Enabled: true },
+        SSESpecification: { SSEEnabled: true },
+        BillingMode: 'PAY_PER_REQUEST',
+      });
+      expect((table as Resource & { DeletionPolicy?: string }).DeletionPolicy).toBe('Delete');
+      const grants = statementsOf(apiRole()).filter((s) => JSON.stringify(s.Resource).includes(`"${id}"`));
+      expect(grants.flatMap(actionsOf).sort()).toEqual(['dynamodb:GetItem', 'dynamodb:PutItem']);
+    });
+
+    it('takes the deny list from context and refuses a malformed one', () => {
+      const set = synth({ ...CONTEXT, translationDeny: 'guest@x.io' });
+      set.template.hasResourceProperties('AWS::Lambda::Function', {
+        Environment: { Variables: Match.objectLike({ TRANSLATION_DENY: 'guest@x.io' }) },
+      });
+      Annotations.fromStack(set.stack).hasWarning('*', Match.stringLikeRegexp('translationDeny .*no Cognito sub'));
+      expect(() => synth({ ...CONTEXT, translationDeny: 'demo' })).toThrow(/translation deny entry is neither/);
+    }, 180_000);
+  });
+
   it('creates encrypted, PITR-enabled, retained tables with the keys the API uses', () => {
-    const tables = ofType('AWS::DynamoDB::Table');
+    // The translation counters expire by themselves and are checked above.
+    const tables = ofType('AWS::DynamoDB::Table').filter(([id]) => !id.startsWith('TranslationUsage'));
     expect(tables).toHaveLength(4);
     for (const [, t] of tables) {
       expect((t as Resource & { DeletionPolicy?: string }).DeletionPolicy).toBe('Retain');
@@ -472,11 +533,13 @@ describe('PlatformStack', () => {
     const env = p.Environment.Variables;
     expect(Object.keys(env).sort()).toEqual(
       ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'WEB_CLIENT_ID', 'TABLE_DRAFTS', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID',
-        'TABLE_CUSTOMER_SECRETS', 'CUSTOMER_KEY_ID', 'PASSWORD_VIEW_DENY'].sort(),
+        'TABLE_CUSTOMER_SECRETS', 'CUSTOMER_KEY_ID', 'PASSWORD_VIEW_DENY',
+        'TRANSLATION_TABLE', 'TRANSLATION_ROLE', 'TRANSLATION_MODEL', 'TRANSLATION_DENY'].sort(),
     );
     expect(env.USER_POOL_ID).toBe('ap-northeast-2_TEST');
     expect(env.BASE_URL).toBe('https://presentation.atomai.click');
     expect(env.PASSWORD_VIEW_DENY).toBe('demo@atomai.click,d4a80dfc-5071-7081-26ba-fa037d655bdd');
+    expect(env.TRANSLATION_DENY).toBe(env.PASSWORD_VIEW_DENY);
     // A distribution reference here would be a dependency cycle (R6).
     expect(JSON.stringify(env)).not.toContain('Distribution');
   });
@@ -545,7 +608,8 @@ describe('PlatformStack', () => {
     expect(onSecrets.flatMap(actionsOf).sort()).toEqual(['dynamodb:DeleteItem', 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Scan']);
     const listUsers = statements.find((s) => actionsOf(s).includes('cognito-idp:ListUsers'));
     expect(JSON.stringify(listUsers!.Resource)).toContain('userpool/ap-northeast-2_TEST');
-    expect(statements.filter((s) => s.Resource === '*')).toEqual([]);
+    // TranslateText has no resource to name.
+    expect(statements.filter((s) => s.Resource === '*').flatMap(actionsOf)).toEqual(['translate:TranslateText']);
   });
 
   it('publishes the client bootstrap through SSM, outputs and meta/config.json', () => {

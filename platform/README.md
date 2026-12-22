@@ -46,6 +46,7 @@ Context values (`-c key=value`):
 | `baseUrl` | no | public base URL used in the generated `sitemap.xml` (`robots.txt` is copied from the repository as is); defaults to `https://presentation.atomai.click` |
 | `publisherGroup` | no | when set, only members of this Cognito group may create or publish decks |
 | `passwordViewDeny` | no | comma-separated emails and Cognito subs that may never view customer passwords, or `none`; defaults to the shared demo account, by email `demo@atomai.click` and by its production-pool sub. Emails are compared case-insensitively with the `email` claim of the signature-verified ID token and subs with its `sub` claim; nothing the client sends takes part. A blank Lambda `PASSWORD_VIEW_DENY` counts as unset and keeps the default. List a sub for every account: the app clients in the shared pool let users write their own email, which would leave an email-only entry, and synth warns about a list with emails but no sub |
+| `translationDeny` | no | same format and default as `passwordViewDeny`: accounts that may not use live translation, which costs money per minute. The shared demo account is refused by default because its password is published. `none` allows everyone |
 | `productionCertificateArn` | production only | existing us-east-1 ACM certificate covering presentation.atomai.click. Include on every production synth, diff and deploy to retain the CloudFront alias. DNS is managed separately. |
 
 Check the template first (no AWS changes), then deploy with the output in a log and the exit code checked:
@@ -761,6 +762,33 @@ For example, 16 Mac data frames, four disconnects, four resumes and 16 phone
 data frames (including hello) consume 40 writes. ACKs and heartbeats consume
 none. Additional controls need the next window. The shared gateway and Lambda
 can throttle earlier, including under unauthenticated connection floods.
+
+### Live translation for Remarp for Mac
+
+The Mac app shows live translated captions while presenting. The backend is `api/src/translation.ts` and `lib/live-translate.ts`; no other app or backend takes part.
+
+1. `POST /api/v1/translation/sessions` with `{"source":"auto","target":"auto"}` (Korean and English, both ways) or two different languages of `ko`, `en`, `ja`, `zh` returns a signed `wss://` URL for Amazon Transcribe Streaming. The URL opens one stream within 30 seconds. The app sends 16 kHz PCM straight to Transcribe on port 8443, so audio never passes the API.
+2. `POST /api/v1/translation/sessions/{id}/translate` translates each finished sentence with Claude Haiku 5.5 on Amazon Bedrock, or with Amazon Translate when the model fails or takes over 3 seconds.
+3. `DELETE /api/v1/translation/sessions/{id}` ends the session and gives the unused time back. `GET /api/v1/translation` returns the languages, limits and today's use.
+
+Access: every call needs the usual sign-in, membership in `publisherGroup` when that is set, and an account outside `translationDeny`. The URL is signed with one-hour credentials of the `TranslationStream` role, which can only start a Transcribe stream and only the API can assume. The app receives no AWS keys.
+
+| Limit | per user | all users |
+| --- | --- | --- |
+| open sessions | 2 | 10 |
+| sessions per day (each up to 55 minutes) | 15 | 40 |
+| audio per day | 6 hours | |
+| characters per day | 200,000 | 1,000,000 |
+
+Days start at 00:00 Korean time. The numbers are in `api/src/translation-usage.ts`. The server reserves the whole session at the start because it can neither see nor stop the audio stream: a changed client could keep streaming after its session, up to the 8 hours Transcribe allows. At $0.60 per hour that is at most $4.80 per URL, $72 per user and day and $192 per day in total. Normal use costs about $0.63 per hour of speech. The account's quota of concurrent Transcribe streams is shared with everything else in the Region.
+
+Privacy: the API stores and logs no audio, text or URL. The `TranslationUsage` table holds account IDs, counters and session times, and DynamoDB expires them after three days. Audio stays in the stack's Region; the global model profile can process caption text in another Region. Transcribe and Translate may use content to improve the service unless the organization has an [AI services opt-out policy](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_ai-opt-out.html).
+
+Checks after the first deployment:
+
+- Bedrock model invocation logging must not deliver text, because it would store captions: `aws bedrock get-model-invocation-logging-configuration --region ap-northeast-2` shows `textDataDeliveryEnabled` false, or no configuration.
+- One session with the app: Korean and English captions appear, and the API log shows `translation` lines with `engine: 'model'`. `AccessDeniedException` as the `reason` means that the Bedrock grant is wrong.
+- One 55-minute session: the signing credentials last an hour. Whether Transcribe ends a stream when they expire is untested; the session limit stays below it.
 
 ### Public topic folders
 

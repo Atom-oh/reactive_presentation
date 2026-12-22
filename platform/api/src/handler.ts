@@ -18,6 +18,7 @@ import { customerLibrary } from './customer-library.js';
 import { edgeMap } from './edge-map.js';
 import { HttpError } from './http-error.js';
 import type { Deps, Route } from './route.js';
+import { endTranslation, getTranslation, startTranslation, translateSentence } from './translation.js';
 import { commitVersion, publishStatic, requestAdminUploads, requestUploads } from './versions.js';
 
 /** The Function URL (payload v2) fields the API reads. */
@@ -68,6 +69,10 @@ export const routes: Route[] = [
   { method: 'GET', path: '/api/v1/customers', run: getCustomers },
   { method: 'GET', path: '/api/v1/customers/{customer}/catalog', run: getCustomerCatalog },
   { method: 'GET', path: '/api/v1/customers/{customer}/password', run: getCustomerPassword },
+  { method: 'GET', path: '/api/v1/translation', run: getTranslation },
+  { method: 'POST', path: '/api/v1/translation/sessions', run: startTranslation },
+  { method: 'POST', path: '/api/v1/translation/sessions/{id}/translate', run: translateSentence },
+  { method: 'DELETE', path: '/api/v1/translation/sessions/{id}', run: endTranslation },
 ];
 
 const HEADERS = { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' };

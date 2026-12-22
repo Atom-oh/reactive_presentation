@@ -1,7 +1,37 @@
-// Render only the same viewer URLs as the catalog, including the customer prefix.
+// A deck's PDF is stored next to its files as <slug>.pdf, behind the same route and password as the deck.
+// `entry` is /<slug>/... for a public deck and /<customer>/<slug>/... for a customer deck.
+async function findDeckPDF(entry) {
+  const { origin, pathname } = new URL(entry, location.href);
+  if (origin !== location.origin) return null;
+  const folders = pathname.split('/').slice(1, -1).slice(0, 2);
+  for (; folders.length; folders.pop()) {
+    const url = '/' + folders.join('/') + '/' + folders.at(-1) + '.pdf';
+    const response = await fetch(url, { method: 'HEAD', cache: 'no-store' }).catch(() => null);
+    // The password page also answers 200, as HTML.
+    if (response?.ok && response.headers.get('content-type')?.startsWith('application/pdf')) return url;
+  }
+  return null;
+}
+
 window.sharePDF = async function sharePDF(entry) {
+  // Browsers only allow a new window during the click itself, so open it before looking for the file.
   const preview = window.open('about:blank', '_blank');
+  const file = await findDeckPDF(entry);
+  if (!file) return printDeck(entry, preview);
+  preview?.close();
+  const link = document.createElement('a');
+  link.href = file;
+  link.download = '';
+  document.body.append(link);
+  link.click();
+  link.remove();
+};
+
+// For decks without a stored PDF: open the browser's print dialog.
+// Render only the same viewer URLs as the catalog, including the customer prefix.
+async function printDeck(entry, preview) {
   if (!preview) return alert('팝업을 허용한 후 다시 시도해 주세요.');
+  if (preview.closed) return;
   const output = preview.document;
   output.documentElement.lang = 'ko';
   output.title = '발표자료';
@@ -219,4 +249,4 @@ window.sharePDF = async function sharePDF(entry) {
   } finally {
     source.remove();
   }
-};
+}

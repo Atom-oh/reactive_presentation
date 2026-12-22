@@ -9,6 +9,7 @@ fix it there, then refresh. `converter/` is never edited here, and `--check` (al
 fails when a file differs from `converter.lock.json`, is missing or was added.
 """
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -22,16 +23,10 @@ COPY = HERE / "converter"
 LOCK = HERE / "converter.lock.json"
 REPOSITORY = "https://github.com/Atom-oh/oh-my-cloud-skills"
 SKILL = "plugins/aws-content-plugin/skills/reactive-presentation"
-# Path in the copy -> path in the source. `app/` and `vendor/remarp/` sit as they do in the Mac app's
-# bundle, which is how compile.py finds rp_html.py.
-FILES = {
-    "LICENSE": "LICENSE",
-    **{f"app/{name}.py": f"tools/remarp-mac/app/{name}.py" for name in (
-        "compile", "document_html", "pptx_chart", "pptx_shapes", "publish_check", "rebuild", "svg_clean")},
-    "vendor/remarp/scripts/rp_html.py": f"{SKILL}/scripts/rp_html.py",
-    **{f"_fw/4.0/{name}": f"{SKILL}/framework/4.0/{name}" for name in (
-        "contract.json", "export-utils.js", "parts.html", "remarp.js", "slide-renderer.js", "theme.css")},
-}
+APP = "tools/remarp-mac/app"
+RUNTIME = f"{SKILL}/framework/4.0"
+# What this platform calls. The modules of `app/` that these import are copied with them.
+ENTRIES = ("compile", "publish_check")
 
 
 def problems(copy=COPY, lock=LOCK):
@@ -44,14 +39,35 @@ def problems(copy=COPY, lock=LOCK):
             + [f"edited: {name}" for name in sorted(want.keys() & have.keys()) if want[name] != have[name]])
 
 
+def read(clone, commit):
+    """Path in the copy -> content. `app/` and `vendor/remarp/` sit as they do in the Mac app's bundle, which is how
+    compile.py finds rp_html.py. New modules and runtime files of a later commit come along by themselves."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(clone), *args], check=True, capture_output=True).stdout
+
+    def names(folder):
+        return git("ls-tree", "--name-only", f"{commit}:{folder}").decode().splitlines()
+
+    files = {"LICENSE": "LICENSE", "vendor/remarp/scripts/rp_html.py": f"{SKILL}/scripts/rp_html.py",
+             **{f"_fw/4.0/{name}": f"{RUNTIME}/{name}" for name in names(RUNTIME)}}
+    contents = {name: git("show", f"{commit}:{source}") for name, source in files.items()}
+    modules, waiting = set(names(APP)), list(ENTRIES)
+    while waiting:
+        name = f"{waiting.pop()}.py"
+        if f"app/{name}" in contents:
+            continue
+        data = contents[f"app/{name}"] = git("show", f"{commit}:{APP}/{name}")
+        for node in ast.walk(ast.parse(data)):
+            found = [alias.name for alias in node.names] if isinstance(node, ast.Import) else \
+                [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            waiting += [module for module in found if f"{module}.py" in modules]
+    return contents
+
+
 def refresh(clone, commit):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise SystemExit("give the full 40-character commit")
-
-    def show(path):
-        return subprocess.run(["git", "-C", str(clone), "show", f"{commit}:{path}"], check=True, capture_output=True).stdout
-    # Read everything first, so a missing file or commit leaves the current copy as it is.
-    contents = {name: show(source) for name, source in FILES.items()}
+    contents = read(clone, commit)  # all of it first, so a missing file or commit leaves the current copy as it is
     shutil.rmtree(COPY, ignore_errors=True)
     for name, data in contents.items():
         target = COPY / name

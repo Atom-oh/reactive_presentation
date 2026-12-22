@@ -13,6 +13,8 @@ python3 platform/pptx/refresh-converter.py --from <clone of oh-my-cloud-skills> 
 python3 platform/pptx/refresh-converter.py --check
 ```
 
+The refresh follows the imports from `compile.py` and `publish_check.py` and takes the whole runtime folder, so files that a later commit adds come along.
+
 The tests run the same check, on every pull request that touches this folder (`.github/workflows/pptx.yml`), and fail when a file was edited, added or removed by hand:
 
 ```bash

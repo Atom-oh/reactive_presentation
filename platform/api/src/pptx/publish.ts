@@ -10,7 +10,7 @@ import type { RouteContext, RouteResult } from '../route.js';
 import { getDeck } from '../store.js';
 import { commitVersion } from '../versions.js';
 import lock from '../../../pptx/converter.lock.json' with { type: 'json' };
-import { folder, jobBucket, patchJob, readObject, readReport, type Job } from './jobs.js';
+import { folder, jobBucket, readObject, readReport, recordPublished, type Job } from './jobs.js';
 import { checkPage, checkSvg, isImagePath } from './verify.js';
 
 const PAGE_LIMIT = 32 * 1024 * 1024;
@@ -99,6 +99,6 @@ export async function publishBuild(ctx: RouteContext, job: Job, buildId: string)
   // requestId = the build: a repeated request finds the version it made instead of making another.
   const result = await commitVersion({ ...ctx, params: { slug }, body: { baseRev, requestId: buildId, files } });
   const { rev, vid } = result.body as { rev: number; vid: string };
-  await patchJob(job, { published: { rev, vid, buildId }, publishedSlug: slug }, 'build');
+  await recordPublished(job, { rev, vid, buildId });
   return { status: 200, body: { slug, customer: job.customer, rev, path: `/${job.customer ? `${job.customer}/` : ''}${slug}/` } };
 }

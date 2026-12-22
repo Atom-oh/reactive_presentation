@@ -368,6 +368,20 @@ describe('build and publish', () => {
     expect(deck.created).toHaveLength(1);
   });
 
+  it('remembers what it published although a new build started meanwhile', async () => {
+    framework();
+    const id = await converted();
+    const first = await built(id);
+    s3.on(CopyObjectCommand).callsFakeOnce(async () => {
+      jobs().find(row => row.jobId === id)!.build = { id: 'newer', pictures: [], startedAt: now() };
+      put(id, 'build/newer/status.json', { state: 'ready', at: now() });
+      return {};
+    });
+    expect((await call('ana', 'POST', `${JOBS}/${id}/publish`, { buildId: first })).status).toBe(200);
+    const next = await built(id, '', []);
+    expect((await call('ana', 'POST', `${JOBS}/${id}/publish`, { buildId: next })).json.rev).toBe(2);
+  });
+
   it('does not overwrite a deck that someone else made or changed meanwhile', async () => {
     framework();
     const id = await converted();

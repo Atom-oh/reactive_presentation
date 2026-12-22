@@ -71,6 +71,19 @@ export async function listJobs(ownerSub: string): Promise<Job[]> {
   return jobs.filter(job => job.expiresAt > seconds()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+/** Remembers what is live now. Never in question: the deck exists already, whatever happened to the job meanwhile. */
+export async function recordPublished(job: Job, published: NonNullable<Job['published']>): Promise<void> {
+  try {
+    await dynamo().send(new UpdateCommand({
+      TableName: table(), Key: { ownerSub: job.ownerSub, jobId: job.jobId },
+      UpdateExpression: 'SET published = :published, publishedSlug = :slug', ConditionExpression: 'attribute_exists(jobId)',
+      ExpressionAttributeValues: { ':published': published, ':slug': job.slug },
+    }));
+  } catch (error) {
+    if (!isCondition(error)) throw error; // the job was deleted: nothing to remember
+  }
+}
+
 /** Sets fields only while `unchanged` still has the value this request read. */
 export async function patchJob(job: Job, patch: Partial<Job>, unchanged: 'startedAt' | 'build'): Promise<void> {
   const fields = Object.entries(patch);

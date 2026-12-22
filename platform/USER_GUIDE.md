@@ -51,7 +51,7 @@ curl -fsSL https://presentation.atomai.click/mac/install.sh | sh
 - 이 빌드는 개인 채널 빌드입니다. Remarp Personal 인증서로 서명했고 Apple 공증(notarization)은 받지 않았습니다.
 - Markdown 덱을 열려면 `python3`(Xcode Command Line Tools 또는 Homebrew)가 필요합니다. 빌드된 HTML 덱과 URL은 없어도 열립니다.
 - **업데이트**: remarp ▸ **업데이트 확인…**. **업데이트 자동 설치**를 켜면 내려받아 두었다가 앱을 종료할 때 설치합니다. 초안과 노트를 저장하고 게시와 발표를 끝낸 뒤 진행하세요.
-- 설치 위치와 다시 설치하는 방법은 [remarp for Mac 문서](https://github.com/Atom-oh/oh-my-cloud-skills/blob/main/tools/remarp-mac/README.md)를 보세요. 릴리스 노트는 [GitHub Releases](https://github.com/Atom-oh/oh-my-cloud-skills/releases)에 있습니다.
+- 설치 위치와 동작은 [remarp for Mac 문서의 Personal channel](https://github.com/Atom-oh/oh-my-cloud-skills/blob/main/tools/remarp-mac/README.md#personal-channel-no-apple-developer-account)을 보세요. 릴리스 노트는 [GitHub Releases](https://github.com/Atom-oh/oh-my-cloud-skills/releases)에 있습니다.
 
 덱을 만드는 Claude 스킬과 Remarp 문법은 [oh-my-cloud-skills](https://github.com/Atom-oh/oh-my-cloud-skills)에 있습니다.
 
@@ -162,7 +162,7 @@ remarp editors my-deck --remove <sub>
 
 ### 웹 브라우저
 
-덱 주소를 열고 사용합니다. 슬라이드 덱에서 동작하며, 덱에 따라 지원하는 키가 다를 수 있습니다.
+덱 주소를 열고 사용합니다. 일부 이전 덱(예: EKS Auto Mode & Karpenter 운영)은 ↑ ↓, O, S를 지원하지 않습니다.
 
 | 키 | 동작 |
 | --- | --- |
@@ -195,14 +195,14 @@ Mac 앱 전용입니다. 슬라이드를 넘기고 발표자 노트를 휴대폰
 
 ## PDF로 저장
 
-**PDF로 저장** 버튼은 홈의 공개 발표자료 카드, 고객 자료 목록의 카드, 그리고 덱 화면 오른쪽 위에 있습니다. 덱 화면의 버튼은 최근에 게시한 덱에만 보이고 전체 화면에서는 숨습니다. 잠시 뒤 흐려지면 마우스를 위쪽으로 움직이세요.
+**PDF로 저장** 버튼은 홈의 공개 발표자료 카드, 고객 자료 목록의 카드, 그리고 슬라이드 덱 화면 오른쪽 위에 있습니다. 덱 화면의 버튼은 전체 화면에서는 숨고, 잠시 뒤 사라지면 마우스를 위쪽으로 움직이면 다시 나타납니다. 덱 화면에 버튼이 없으면 목록의 버튼을 쓰세요.
 
 | 덱 상태 | 누르면 |
 | --- | --- |
 | 저장된 PDF가 있음 | PDF 파일을 바로 내려받습니다. 덱의 일부 블록 화면에서 눌러도 **전체 덱**입니다 |
 | 저장된 PDF가 없음 | 새 창에서 슬라이드를 준비한 뒤 인쇄 창을 엽니다. 대상에서 **PDF로 저장**을 고르세요. 팝업을 허용해야 합니다 |
 
-- 저장된 PDF는 일부 덱에만 있습니다. 새 버전을 게시하면 PDF가 없는 상태로 시작합니다.
+- 저장된 PDF는 덱의 버전마다 따로 있습니다. 새 버전을 게시한 직후나 일부 덱에는 없을 수 있습니다.
 - 저장된 PDF가 없을 때 블록 화면의 버튼은 그 블록만 인쇄합니다. 전체 덱은 목록의 버튼을 쓰세요.
 - PDF에는 덱 주소와 같은 접근 제한이 적용됩니다. 고객 전용 덱은 비밀번호가 필요합니다.
 

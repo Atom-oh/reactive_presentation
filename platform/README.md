@@ -214,7 +214,7 @@ Import records the rev it left each deck at in `import-state.json`, next to the 
 
 ### Temporary domain versus production
 
-`<base>` is the CloudFront host while testing. `sitemap.xml` (generated from the `baseUrl` context) and `robots.txt` (copied from the repository as is) still carry the production URLs, which is intended. Point the CLI at production only after the cutover, when `presentation.atomai.click` serves the platform.
+`<base>` is the CloudFront host while testing. `sitemap.xml` (generated from the `baseUrl` context) and `robots.txt` (copied from the repository as is) still carry the production URLs, which is intended. `presentation.atomai.click` now serves the platform, so the CLI default is production.
 
 ## Customer decks
 
@@ -366,7 +366,7 @@ A normal CLI publish with identical content skips the commit, so a change to `co
 
 ## Rollback
 
-`cd platform && npx cdk destroy -c userPoolId="$POOL" -c authDomain="$DOMAIN"` removes the distribution, Lambda, key-value store, the `remarp-app` client, its branding and the SSM parameters. GitHub Pages is untouched and keeps serving until the DNS cutover, so nothing public changes.
+`cd platform && npx cdk destroy -c userPoolId="$POOL" -c authDomain="$DOMAIN"` removes the distribution, Lambda, key-value store, the `remarp-app` client, its branding and the SSM parameters. `presentation.atomai.click` now points at this distribution, so destroying the stack takes the public site offline.
 
 Deploying an older commit is different. Before deploying any commit from before customer decks while customer decks exist, take down every customer deck (or delete it). Code from before customer decks does not know about them: its `reconcileRoute` writes `d:<vid>` for a customer deck on its next commit or restore, which serves it at the public `/<slug>/` with no password, and its listings put every live deck, customer decks included, in the public `catalog.json` and `sitemap.xml`. A takedown removes the deck's key-value store entry, and the older listings skip taken-down decks. Restore the decks only after deploying this code again, because a restore under the older code is itself one of those writes.
 

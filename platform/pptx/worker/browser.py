@@ -54,9 +54,9 @@ def main(request):
     def answer(route):
         url = urlsplit(route.request.url)
         name = unquote(url.path).lstrip("/")
-        root = CONVERTER if name.startswith(RUNTIME + "/") else site
-        path = (root / name).resolve()
-        if f"{url.scheme}://{url.netloc}" != ORIGIN or not path.is_relative_to(root) or not path.is_file():
+        home, allowed = (CONVERTER, CONVERTER / RUNTIME) if name.startswith(RUNTIME + "/") else (site, site)
+        path = (home / name).resolve()
+        if f"{url.scheme}://{url.netloc}" != ORIGIN or not path.is_relative_to(allowed) or not path.is_file():
             blocked.add("outside" if url.netloc != "deck.invalid" else "missing")
             return route.abort()
         return route.fulfill(body=path.read_bytes(), content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")

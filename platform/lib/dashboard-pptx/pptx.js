@@ -9,7 +9,7 @@ const messages = {
   too_large: '파일이 96 MB보다 큽니다. 그림을 압축하거나 슬라이드를 나눠서 올려 주세요.',
   slug_taken: '같은 주소의 발표자료가 이미 있습니다. 다른 이름을 입력해 다시 올려 주세요.',
   daily_limit: '오늘 사용할 수 있는 횟수를 모두 썼습니다. 내일 다시 시도하세요.',
-  too_many_running: '다른 파일을 변환하는 중이라 시작하지 못했습니다. 올린 파일은 목록에 남아 있으니, 끝난 뒤 열어서 변환을 시작하세요.',
+  too_many_running: '다른 파일을 처리하는 중이라 시작하지 못했습니다. 끝난 뒤 다시 시도하세요. 올린 파일은 목록에 남아 있습니다.',
   already_started: '이미 변환을 시작한 파일입니다.',
   not_uploaded: '파일이 끝까지 올라가지 않았습니다. 이 파일은 삭제하고 다시 올려 주세요.',
   not_started: '변환을 시작하지 못했습니다. 잠시 후 다시 시도하세요.',
@@ -29,6 +29,7 @@ let baseUrl;
 let job; // the job on screen, as the API last described it
 let turn = 0; // changes with every view, so an answer for an earlier one is dropped
 let uploading;
+let sending = Promise.resolve(); // the upload's request under way
 
 function message(text = '', error = false) {
   $('status').textContent = text;
@@ -168,14 +169,16 @@ const base64 = blob => new Promise((done, fail) => {
   reader.readAsDataURL(blob);
 });
 
-async function sendPiece(path, blob) {
+/** One piece, tried again after a lost connection for as long as its view is open. */
+async function sendPiece(path, blob, now) {
   const data = await base64(blob);
   for (let attempt = 1; ; attempt++) {
     try {
       return await api(path, 'PUT', { data });
     } catch (error) {
-      if (attempt === 4 || !(error instanceof TypeError || error.status >= 500 || error.status === 429)) throw error;
+      if (attempt === 4 || now !== turn || !(error instanceof TypeError || error.status >= 500 || error.status === 429)) throw error;
       await wait(1000 * 2 ** attempt);
+      if (now !== turn) throw error;
     }
   }
 }
@@ -217,15 +220,18 @@ $('upload').addEventListener('submit', event => {
       for (const [name, file] of [['pptx', pptx], ...(pdf ? [['pdf', pdf]] : [])]) {
         for (let n = 0; n * created.pieceBytes < file.size; n++) {
           const piece = file.slice(n * created.pieceBytes, (n + 1) * created.pieceBytes);
-          await sendPiece(JOBS + '/' + created.id + '/parts/' + name + '/' + n, piece);
+          await (sending = sendPiece(JOBS + '/' + created.id + '/parts/' + name + '/' + n, piece, now));
           if (now !== turn) return;
           sent += piece.size;
           showStep('upload', size(sent) + ' / ' + size(total), sent / total);
         }
       }
-      job = await api(JOBS + '/' + created.id + '/start', 'POST');
+      const started = await (sending = api(JOBS + '/' + created.id + '/start', 'POST'));
+      if (now !== turn) return;
+      job = started;
     } catch (error) {
-      if (now === turn) await openStart().catch(() => {});
+      if (now !== turn) return; // cancelled
+      await openStart().catch(() => {});
       throw error;
     } finally {
       uploading = false;
@@ -241,8 +247,14 @@ window.addEventListener('beforeunload', event => { if (uploading) event.preventD
 click('cancelUpload', async () => {
   const { id } = job;
   await openStart();
-  await api(JOBS + '/' + id, 'DELETE').catch(() => {});
-  await openStart();
+  await sending.catch(() => {}); // a piece that arrives after the deletion would stay behind
+  try {
+    await removeJob(id);
+  } catch (error) {
+    throw new Error('올리기를 멈췄지만 파일이 목록에 남았습니다. 목록에서 삭제하세요. ' + explain(error));
+  } finally {
+    await openStart();
+  }
   message('올리기를 취소했습니다.');
 });
 
@@ -307,11 +319,22 @@ click('retry', async () => {
   await follow();
 });
 
+/** The shared client gives no code for a refused deletion. The API has two: the job is gone, or it is being worked on. */
+async function removeJob(id) {
+  try {
+    await api(JOBS + '/' + id, 'DELETE');
+  } catch (error) {
+    if (error.status || error.lostResponse || !hasSession()) throw error;
+    const left = await api(JOBS + '/' + id).catch(gone => { if (gone.status !== 404) throw gone; });
+    if (left) throw Object.assign(new Error(messages.busy), { code: 'busy' });
+  }
+}
+
 async function remove() {
   $('questionText').textContent = job.title + '의 원본 파일과 변환 결과를 삭제할까요? ' +
     (job.published ? '게시한 발표자료는 그대로 남습니다.' : '아직 게시하지 않았습니다.');
   if (await ask('question') !== 'ok') return;
-  await api(JOBS + '/' + job.id, 'DELETE');
+  await removeJob(job.id);
   await openStart();
   message('파일을 삭제했습니다.');
 }

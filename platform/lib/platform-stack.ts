@@ -220,7 +220,6 @@ export class PlatformStack extends Stack {
         stage: this.requiredContext('remoteRelayStage', 'the relay rollout step, committed in cdk.json') as RelayStage,
         backend: this.requiredContext('remoteRelayBackend', 'the relay backend step, committed in cdk.json') as RelayBackend,
         edgeSecretVersion: this.optionalContext('remoteRelayEdgeSecretVersion'),
-        alarmTopicArn: this.optionalContext('remoteRelayAlarmTopicArn'),
       })
       : undefined;
     bucket.grantRead(api);

@@ -65,6 +65,7 @@ export async function translateSentence({ caller, params, body }: RouteContext):
     throw badRequest(`previous must be up to ${PREVIOUS.count} strings of up to ${PREVIOUS.characters} characters`);
   }
   if (!SESSION_ID.test(params.id)) throw sessionEnded();
+  // `previous` is not charged: it only adds model input, at most 600 characters a call ($0.10 per million tokens).
   await chargeCharacters(caller.sub, params.id, length(text));
   return { status: 200, body: await translateText({ text, source, target, previous }) };
 }

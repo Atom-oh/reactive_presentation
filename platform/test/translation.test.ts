@@ -222,7 +222,7 @@ describe('limits', () => {
   it('answers 503 when the counters cannot be read or keep changing', async () => {
     db.on(TransactWriteCommand).rejects(failure('TransactionCanceledException'));
     expect(await start()).toMatchObject({ status: 503, json: { retryAfter: 2 } });
-    expect(db.commandCalls(TransactWriteCommand)).toHaveLength(6);
+    expect(db.commandCalls(TransactWriteCommand)).toHaveLength(12);
     db.on(GetCommand).rejects(failure('ProvisionedThroughputExceededException'));
     expect((await call('GET', '')).status).toBe(503);
     expect((await start()).status).toBe(503);
@@ -348,6 +348,7 @@ describe('plausible', () => {
     ['We use Amazon EKS.', 'ko', 'We are using Amazon EKS.', false],
     ['네.', 'en', '네, 알겠습니다. OK', false],
     ['네.', 'ja', 'はい。', true],
+    ['네.', 'ja', '是的，我们开始部署。', false],
     ['네.', 'zh', '是。', true],
     ['네.', 'en', 'Yes. '.repeat(60), false],
   ] as const)('%s to %s: %s is %s', (text, target, output, expected) => {

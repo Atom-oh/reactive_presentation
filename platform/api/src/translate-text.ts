@@ -18,7 +18,8 @@ const count = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 
 const SCRIPT: Record<Language, RegExp> = {
   ko: /\p{sc=Hangul}/gu,
   en: /\p{sc=Latin}/gu,
-  ja: /[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Han}]/gu,
+  // Kana, not Han: Chinese would pass too. A caption of only Han goes to Amazon Translate.
+  ja: /[\p{sc=Hiragana}\p{sc=Katakana}]/gu,
   zh: /\p{sc=Han}/gu,
 };
 const CJK = /[\p{sc=Hangul}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Han}]/gu;

@@ -22,7 +22,8 @@ const TRANSLATE_GRACE_SECONDS = 60;
 const DAY = 86_400;
 const KST = 9 * 3600;
 const KEEP_SECONDS = 3 * DAY;
-const ATTEMPTS = 6;
+/** Every sentence of every user updates the service's item. 20 calls at the same instant got through with this. */
+const ATTEMPTS = 12;
 
 type OpenSession = { startedAt: number; endsAt: number };
 /** Counters only, for one user or for the service: no text, language or URL. */

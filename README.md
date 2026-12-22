@@ -7,16 +7,15 @@ PPT 대신 HTML/CSS/JS로 16:9 슬라이드를 구성하며, Canvas 애니메이
 
 ---
 
+## 사용 가이드
+
+로그인, Mac 앱 설치, 게시, 고객 공유, 발표, 휴대폰 리모컨, PDF 저장은 **[사용 가이드](platform/USER_GUIDE.md)** 를 보세요.
+
 ## Presentations
 
-| 슬라이드 | 주제 | 시간 | 슬라이드 수 | 인터랙티브 |
-|---------|------|------|-----------|-----------|
-| [EKS Auto Mode & Karpenter 운영](eks-observability-ops/) | Auto Mode와 직접 설치 Karpenter 비교, 노드 라이프사이클, Grafana 상관분석, VPA와 KEDA 최적화 | 2h | 62장 | 10 Canvas, 9 퀴즈 |
-| [EKS 워크로드 IAM 이전](eks-workload-identity/) | 노드 역할의 앱 권한을 IRSA와 EKS Pod Identity로 이전, 자격 증명 체인, 단계별 동작 비교, 운영 이전 순서, 라이브 데모 | 50분 | 35장 | 3 Canvas, 6 퀴즈 |
+발표자료 목록은 [presentation.atomai.click](https://presentation.atomai.click/)에서 봅니다.
 
 EKS Auto Mode·Karpenter [버전 검토 및 공식 출처](eks-observability-ops/version-update.md) (2026-10-15): EKS **1.37**, 직접 설치한 Karpenter **v1.15.0** (Kubernetes 1.37은 공식 호환성 표 기준 **1.15.x** 필요, Auto Mode는 AWS가 관리해 버전을 지정하지 않음). Auto Mode의 관리형 업데이트와 직접 설치한 Karpenter의 호환성·업그레이드 절차를 구분합니다.
-
-> 새로운 프레젠테이션이 추가되면 위 표와 `index.html` 허브 페이지에 카드를 추가합니다.
 
 ---
 
@@ -26,34 +25,27 @@ EKS Auto Mode·Karpenter [버전 검토 및 공식 출처](eks-observability-ops
 
 ```
 reactive_presentation/
-├── README.md                              # This file
-├── index.html                             # Hub — 모든 프레젠테이션 목록
-├── common/                                # Shared framework (모든 슬라이드가 공유)
-│   ├── theme.css                          #   Dark theme, 16:9 layout, CSS variables
-│   ├── slide-framework.js                 #   키보드/터치 내비게이션, 프레젠터 뷰
-│   ├── presenter-view.js                  #   듀얼 윈도우 프레젠터 모드 (P 키)
-│   ├── animation-utils.js                 #   Canvas 드로잉 프리미티브
-│   └── quiz-component.js                  #   퀴즈 자동 채점
-│
-└── eks-observability-ops/                 # 프레젠테이션: EKS Auto Mode & Karpenter 운영
-    ├── index.html                         #   목차 페이지 (블록별 타임라인)
-    ├── 01-architecture.html               #   Block 1: 내부 아키텍처 (35분, 15 slides)
-    ├── 02-node-lifecycle.html             #   Block 2: 노드 라이프사이클 (25분, 10 slides)
-    ├── 03-observability-correlation.html   #   Block 3: 관측성 상관분석 (35분, 14 slides)
-    └── 04-resource-optimization.html      #   Block 4: VPA & 최적화 (20분, 9 slides)
+├── index.html                  # Hub 페이지
+├── common/                     # Hub 페이지가 쓰는 프레임워크
+├── platform/                   # 호스팅 플랫폼 (CDK, API, remarp CLI, 사용 가이드)
+└── {slug}/                     # 발표자료 하나가 폴더 하나
+    ├── common/                 #   발표자료별 프레임워크 사본
+    ├── index.html              #   목차 페이지
+    └── 01-block-name.html      #   블록 파일
 ```
+
+발표자료마다 `common/` 사본을 두므로, 한 발표의 프레임워크를 바꿔도 다른 발표는 그대로입니다.
 
 ### 새 프레젠테이션 추가 방법
 
 ```
-1. 폴더 생성:  {slug}/
+1. 폴더 생성:  {slug}/ 와 {slug}/common/
 2. 목차 작성:  {slug}/index.html
 3. 블록 작성:  {slug}/01-block-name.html, 02-...
-4. 허브 등록:  index.html에 카드 추가
-5. README 표에 행 추가
+4. 게시:       platform/cli/remarp publish ./{slug} --slug {slug}
 ```
 
-공통 프레임워크(`common/`)를 그대로 참조하므로 별도 빌드 없이 HTML만 작성하면 됩니다.
+별도 빌드 없이 HTML만 작성하면 됩니다. 게시한 공개 덱은 허브 목록에 자동으로 나타납니다.
 
 ---
 
@@ -77,11 +69,11 @@ reactive_presentation/
   </div>
 </div>
 
-<script src="../common/slide-framework.js"></script>
+<script src="common/slide-framework.js"></script>
 <script>
   const deck = new SlideFramework({
     footer: 'Company Name',
-    logoSrc: '../common/pptx-theme/images/logo_1.png',
+    logoSrc: 'common/pptx-theme/images/logo_1.png',
     presenterNotes: { 1: '첫 슬라이드 노트', 2: '...' }
   });
 </script>
@@ -101,14 +93,7 @@ reactive_presentation/
 
 ## Keyboard Shortcuts
 
-| 키 | 동작 |
-|-----|--------|
-| ← → | 이전 / 다음 슬라이드 |
-| Space | 다음 슬라이드 |
-| F | 전체 화면 토글 |
-| P | 프레젠터 뷰 (별도 창: 타이머, 노트, 다음 슬라이드 미리보기) |
-| Esc | 전체 화면 해제 |
-| Home / End | 처음 / 마지막 슬라이드 |
+발표 키와 화면 구성별 발표 방법은 [사용 가이드의 발표](platform/USER_GUIDE.md#발표)를 보세요.
 
 ---
 
@@ -118,7 +103,7 @@ reactive_presentation/
 
 ```bash
 # PPTX 테마 추출
-python3 scripts/extract_pptx_theme.py template.pptx -o common/pptx-theme/
+python3 ~/.claude/skills/reactive-presentation/scripts/extract_pptx_theme.py template.pptx -o common/pptx-theme/
 
 # 결과물
 # common/pptx-theme/
@@ -141,9 +126,4 @@ open http://localhost:8080
 
 ## Deploy
 
-```bash
-git add .
-git commit -m "feat: add new presentation"
-git push origin main
-# GitHub Settings → Pages → main branch / root
-```
+presentation.atomai.click은 플랫폼(CloudFront, S3)이 서비스합니다. 덱 폴더를 `git push`해도 사이트는 바뀌지 않습니다. 덱은 `remarp publish`로 게시합니다. 플랫폼 배포와 운영은 [platform/README.md](platform/README.md)를 보세요.

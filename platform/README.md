@@ -1,6 +1,6 @@
 # Remarp platform
 
-Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. Web login returns to the initiating hub URL. The signed-in header links to customer materials and the publishing dashboard.
+Hosts the presentation decks at presentation.atomai.click and lets signed-in users publish new versions with the web dashboard, the Mac app or the `remarp` CLI. The end-user guide (Korean) is [USER_GUIDE.md](USER_GUIDE.md). Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. Web login returns to the initiating hub URL. The signed-in header links to customer materials and the publishing dashboard.
 
 How it fits together:
 
@@ -214,7 +214,7 @@ Import records the rev it left each deck at in `import-state.json`, next to the 
 
 ### Temporary domain versus production
 
-`<base>` is the CloudFront host while testing. `sitemap.xml` (generated from the `baseUrl` context) and `robots.txt` (copied from the repository as is) still carry the production URLs, which is intended. Point the CLI at production only after the cutover, when `presentation.atomai.click` serves the platform.
+`<base>` is the CloudFront host while testing. `sitemap.xml` (generated from the `baseUrl` context) and `robots.txt` (copied from the repository as is) still carry the production URLs, which is intended. `presentation.atomai.click` now serves the platform, so the CLI default is production.
 
 ## Customer decks
 
@@ -366,7 +366,7 @@ A normal CLI publish with identical content skips the commit, so a change to `co
 
 ## Rollback
 
-`cd platform && npx cdk destroy -c userPoolId="$POOL" -c authDomain="$DOMAIN"` removes the distribution, Lambda, key-value store, the `remarp-app` client, its branding and the SSM parameters. GitHub Pages is untouched and keeps serving until the DNS cutover, so nothing public changes.
+`cd platform && npx cdk destroy -c userPoolId="$POOL" -c authDomain="$DOMAIN"` removes the distribution, Lambda, key-value store, the `remarp-app` client, its branding and the SSM parameters. `presentation.atomai.click` now points at this distribution, so destroying the stack takes the public site offline.
 
 Deploying an older commit is different. Before deploying any commit from before customer decks while customer decks exist, take down every customer deck (or delete it). Code from before customer decks does not know about them: its `reconcileRoute` writes `d:<vid>` for a customer deck on its next commit or restore, which serves it at the public `/<slug>/` with no password, and its listings put every live deck, customer decks included, in the public `catalog.json` and `sitemap.xml`. A takedown removes the deck's key-value store entry, and the older listings skip taken-down decks. Restore the decks only after deploying this code again, because a restore under the older code is itself one of those writes.
 

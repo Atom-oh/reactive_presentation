@@ -1,4 +1,5 @@
 import { addDeckPdf } from './deck-pdf.js';
+import { addLiveTranslate } from './live-translate.js';
 import { addMacInstaller } from './mac-installer.js';
 import { addRemote, type RelayBackend, type RelayStage } from './remote.js';
 import { DEFAULT_PASSWORD_VIEW_DENY, parseDenyList } from '../api/src/password-view.js';
@@ -252,6 +253,7 @@ export class PlatformStack extends Stack {
     );
     api.addToRolePolicy(new iam.PolicyStatement({ actions: ['cognito-idp:ListUsers'], resources: [pool.userPoolArn] }));
     addDeckPdf(this, bucket, decks, baseUrl);
+    addLiveTranslate(this, api, this.optionalContext('translationDeny'));
     const apiUrl = api.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
 
     const routerSource = readFileSync(file('./edge/router.js'), 'utf8');

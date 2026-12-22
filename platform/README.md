@@ -282,7 +282,7 @@ poster and display name together through the admin API again.
 
 ## Shared PDF rollout
 
-The **PDF로 저장** buttons (hub, customer list, decks with the direct-link viewer) all call `common/share-pdf.js`. It downloads the deck's stored PDF when there is one and opens the browser's print dialog otherwise. A deck's PDF is the object `decks/<slug>/<headVid>/<slug>.pdf`, so it is served at `/<slug>/<slug>.pdf` or `/<customer>/<slug>/<slug>.pdf` behind the deck's own route and password. A new version of the deck starts without one. The stored PDF is always the full deck, also from a block's own button.
+The **PDF로 저장** buttons (hub, customer list, decks with the direct-link viewer) all call `common/share-pdf.js`. It downloads the deck's stored PDF when there is one and opens the browser's print dialog otherwise. A deck's PDF is the object `decks/<slug>/<headVid>/<slug>.pdf`, so it is served at `/<slug>/<slug>.pdf` or `/<customer>/<slug>/<slug>.pdf` behind the deck's own route and password. Every publish and restore queues a new one, which is ready within a few minutes; until then the button prints. The stored PDF is always the full deck, also from a block's own button.
 
 To update only the button behaviour, publish the script; no stack deployment is needed. Browsers and CloudFront pick it up within 10 minutes:
 
@@ -291,7 +291,26 @@ aws s3 cp common/share-pdf.js "s3://${BUCKET:?}/static/common/share-pdf.js" --re
   --content-type 'application/javascript; charset=utf-8' --cache-control 'public, max-age=300'   # BUCKET: stack output BucketName
 ```
 
-First-time rollout of the feature:
+### Generated PDFs
+
+The Decks table's stream reports each new live version to `DeckPdfStart`, which starts `DeckPdf` (`platform/pdf`, a container image with Chromium and Korean fonts). `DeckPdf` opens the version's own files, shows each slide with its fragments and canvas steps played, and writes one page per slide. Tabs, quizzes, steppers and canvases started with a Play button are printed in their opening state. Content that scrolls inside a slide is cut at the slide's edge. A page without slides, such as a document, is printed in full.
+
+- The PDF belongs to the version: a new version gets its own, a takedown or delete removes its route, and a password deck's PDF stays behind the password. A deck that ships its own `<slug>.pdf` keeps that file. The file name carries the title the deck had when the version went live.
+- A failed render never fails a publish. It is retried once; then the button keeps printing. The log of `DeckPdf` has the error, and the backfill script lists every deck without a PDF.
+- Deck scripts run in this browser. They reach the deck's own files, the public site and a few font and library CDNs (`CDN_HOSTS` in `render.mjs`). In case a deck breaks out of the browser, `DeckPdf` has no access of its own: `DeckPdfStart` hands it credentials for that one version's folder, and tenant isolation gives every deck its own execution environment.
+
+After the first deployment, and whenever a PDF is missing, run the backfill. The values are stack outputs:
+
+```bash
+cd platform
+export AWS_REGION=ap-northeast-2 BUCKET=<BucketName> TABLE_DECKS=<DecksTableName> PDF_FUNCTION=<PdfFunctionName>
+npx tsx scripts/backfill-pdfs.ts --dry-run   # lists each live deck's PDF link: ready or missing
+npx tsx scripts/backfill-pdfs.ts             # queues the missing ones, five at a time
+```
+
+Queued decks wait with credentials that last an hour, so with more than about a hundred missing PDFs, run the backfill again for the rest. To render a PDF again, delete the object and run the backfill. To try the renderer on a local folder, run `npm ci` in `platform/pdf`, then `node local.mjs <output folder> <deck folder>`; `node --test` runs the tests. Both use `CHROMIUM` as the browser's path when it is set. The deployment builds the image, so it needs Docker.
+
+First-time rollout of the button:
 
 1. Request the upload for `common/share-pdf.js` with `POST /api/v1/admin/uploads`, upload the blob if requested, then publish that file with `POST /api/v1/admin/static` (target `static`). Check that CloudFront returns HTTP 200 and JavaScript at `/common/share-pdf.js`. The repository import above uploads static assets first, processes all 12 decks with the common-file and revision guards, then writes the hub. Use that command only when the full import is intended.
 2. Deploy the platform stack. CDK's `CustomerPages` writes the hub and customer HTML, and the versions API supplies the direct-link viewer. If the script is unavailable, the pages keep their deck links and omit the PDF buttons. Reload after the script is available.

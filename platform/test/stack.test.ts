@@ -393,6 +393,48 @@ describe('PlatformStack', () => {
     });
   });
 
+  describe('deck PDFs', () => {
+    const refersTo = (value: unknown, logicalId: string) => JSON.stringify(value).includes(`"${logicalId}"`);
+    const roleOf = (fn: Resource) => fn.Properties.Role['Fn::GetAtt'][0];
+    const statementsOf = (role: string): Statement[] =>
+      ofType('AWS::IAM::Policy').filter(([, p]) => refersTo(p.Properties.Roles, role)).flatMap(([, p]) => p.Properties.PolicyDocument.Statement);
+    const renderer = () => resource('AWS::Lambda::Function', 'DeckPdfBD3FEE25');
+    const starter = () => resource('AWS::Lambda::Function', 'DeckPdfStart');
+
+    it('renders in isolated environments without a URL, a VPC or any access of its own', () => {
+      const [id, fn] = renderer();
+      expect(fn.Properties).toMatchObject({
+        PackageType: 'Image', Architectures: ['arm64'], Timeout: 600, ReservedConcurrentExecutions: 5, TenancyConfig: { TenantIsolationMode: 'PER_TENANT' },
+      });
+      expect(fn.Properties.VpcConfig).toBeUndefined();
+      expect(statementsOf(roleOf(fn))).toEqual([]);
+      const urls = ofType('AWS::Lambda::Url').map(([, url]) => url.Properties.TargetFunctionArn);
+      expect(urls.some((target) => refersTo(target, id) || refersTo(target, starter()[0]))).toBe(false);
+    });
+
+    it('lets only the starter assume a role for deck files, and starts from the Decks stream', () => {
+      const [id, fn] = starter();
+      const [bucketId] = resource('AWS::S3::Bucket', 'Content');
+      const [accessId, access] = resource('AWS::IAM::Role', 'DeckPdfAccess');
+      expect(access.Properties.AssumeRolePolicyDocument.Statement).toEqual([
+        { Effect: 'Allow', Action: 'sts:AssumeRole', Principal: { AWS: { 'Fn::GetAtt': [roleOf(fn), 'Arn'] } } },
+      ]);
+      const objects = (path: string) => ({ 'Fn::Join': ['', [{ 'Fn::GetAtt': [bucketId, 'Arn'] }, path]] });
+      expect(statementsOf(accessId)).toEqual([
+        { Effect: 'Allow', Action: 's3:GetObject', Resource: objects('/decks/*') },
+        { Effect: 'Allow', Action: 's3:PutObject', Resource: objects('/decks/*.pdf') },
+      ]);
+      expect(statementsOf(roleOf(fn)).flatMap(actionsOf).filter((action) => action.startsWith('s3:'))).toEqual([]);
+
+      const [decksId, decks] = resource('AWS::DynamoDB::Table', 'Decks');
+      expect(decks.Properties.StreamSpecification).toEqual({ StreamViewType: 'NEW_AND_OLD_IMAGES' });
+      const [, mapping] = onlyOne('AWS::Lambda::EventSourceMapping');
+      expect(mapping.Properties).toMatchObject({
+        EventSourceArn: { 'Fn::GetAtt': [decksId, 'StreamArn'] }, FunctionName: { Ref: id }, MaximumRetryAttempts: 3,
+      });
+    });
+  });
+
   it('creates encrypted, PITR-enabled, retained tables with the keys the API uses', () => {
     const tables = ofType('AWS::DynamoDB::Table');
     expect(tables).toHaveLength(4);

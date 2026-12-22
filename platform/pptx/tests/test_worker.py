@@ -49,6 +49,11 @@ class Intake(Case):
         for name in ("ppt/charts/chart1.bin", "ppt/theme/theme9"):  # the declared type can still make it a chart
             self.refused("unsafe_xml", **{name: '\n<!DOCTYPE x [<!ENTITY a SYSTEM "file:///etc/passwd">]><c:chart/>'})
             self.refused("unsafe_xml", **{name: "<x/>".encode("utf-16")})
+            self.refused("unsafe_xml", **{name: " " * 300 + "<!DOCTYPE x><c:chart/>"})
+            self.refused("unsafe_xml", **{name: '<?xml version="1.0" encoding="UTF-7"?>+ADw-!DOCTYPE x+AD4-<x/>'})
+            self.refused("unsafe_xml", **{name: '<?xml version="1>0"\nencoding = "utf-7" ?><x/>'})
+            self.refused("unsafe_xml", **{name: '<?xml version="1.0"?><!DOCTYPE x><x/>'.encode("cp037")})
+        self.intake(**{"ppt/charts/chart1.xml": "\ufeff<?xml version='1.0' encoding='utf-8' standalone='yes'?><c:chart/>"})
         self.intake(**{"ppt/media/logo.svg": '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x"><svg/>'})
         with zipfile.ZipFile(self.folder / "reference.pptx") as archive:
             self.assertNotIn(b"DOCTYPE", archive.read("ppt/media/logo.svg"))

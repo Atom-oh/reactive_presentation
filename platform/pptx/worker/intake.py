@@ -33,10 +33,18 @@ def read(archive, info, limit):
     return bytes(out)
 
 
+BLANK = b"\xef\xbb\xbf\xff\xfe\0 \t\r\n"
+EBCDIC = b"\x4c\x6f\xa7\x94"  # `<?xm` there; some parsers recognize it
+
+
 def check_xml(raw):
+    """Refuses a DTD, and every encoding that could hide one from this search. PowerPoint writes UTF-8."""
     if len(raw) > XML_LIMIT:
         raise TOO_BIG
-    if b"\0" in raw or re.search(rb"<!\s*(DOCTYPE|ENTITY)", raw, re.I):
+    start = raw.lstrip(BLANK)
+    encoding = re.match(rb"""<\?xml\b(?:(?!\?>).)*?\bencoding\s*=\s*["']([^"']*)""", start, re.S)
+    if (b"\0" in raw or start[:1] not in (b"", b"<") or (encoding and encoding[1].lower() not in (b"utf-8", b"us-ascii"))
+            or re.search(rb"<!\s*(DOCTYPE|ENTITY)", raw, re.I)):
         raise Refused("unsafe_xml", "허용하지 않는 XML 선언이 든 파일입니다. PowerPoint에서 다시 저장해서 올려 주세요.")
 
 
@@ -45,7 +53,7 @@ def is_xml(name, raw):
     and drawing programs write a DOCTYPE into them: LibreOffice gets them without it, the converter cleans its own."""
     if name.lower().endswith((".xml", ".rels", ".vml")):
         return True
-    return not name.lower().endswith(".svg") and raw[:256].lstrip(b"\xef\xbb\xbf\xff\xfe\0 \t\r\n").startswith(b"<")
+    return not name.lower().endswith(".svg") and raw.lstrip(BLANK).startswith((b"<", EBCDIC))
 
 
 def plain_svg(raw):

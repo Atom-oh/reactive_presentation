@@ -121,14 +121,15 @@ def run(args, *, timeout, memory_mb, stdin=b"", env=None):
 
 
 def step(name, request, *, timeout, memory_mb):
-    """Runs worker/<name>.py sandboxed and returns its reply. Raises Refused with a message for the user."""
+    """Runs worker/<name>.py sandboxed and returns its reply. Raises Refused with a message for the user.
+    A link in place of the reply could name a file that only this process may read."""
     with tempfile.TemporaryDirectory() as folder:
         reply = Path(folder, "reply.json")
         code = run([sys.executable, "-s", "-B", "-m", f"worker.{name}", str(reply)], timeout=timeout, memory_mb=memory_mb,
                    stdin=json.dumps(request).encode(), env={"PYTHONPATH": str(HOME)})
         if code == -1:
             raise Refused("too_big", "파일이 너무 크거나 복잡해서 시간 안에 처리하지 못했습니다. 슬라이드를 나눠서 올려 주세요.")
-        if not reply.is_file() or reply.stat().st_size > 64 * MB:
+        if reply.is_symlink() or not reply.is_file() or reply.stat().st_size > 64 * MB:
             raise RuntimeError(f"{name} stopped with code {code}")
         result = json.loads(reply.read_text(encoding="utf-8"))
     if "refused" in result:

@@ -27,7 +27,7 @@ python3 -B -m unittest discover -s platform/pptx/tests
 
 `convert` reads the upload (`in/pptx.000`, ... and optionally `in/pdf.000`, ...) and writes `status.json` as it goes, then `work/`:
 
-1. `intake.py` checks the file and repacks it with its true sizes. It refuses password-protected files, macros, ActiveX, DTDs and entities, and files over the limits in `common.py`. Links that load something from outside are removed from the copy LibreOffice opens.
+1. `intake.py` checks the file and repacks it with its true sizes. It refuses password-protected files, macros, ActiveX, DTDs and entities, and files over the limits in `common.py`. Links that load something from outside are removed from the copy LibreOffice opens. SVG pictures may have a DOCTYPE, which drawing programs write: LibreOffice gets them parsed and written again without it, and no entity can name a file.
 2. `convert.py` runs the converter. Speaker notes leave the page here: `work/notes.txt` is for the owner, and no published file has them.
 3. The originals are drawn from the uploaded PDF when its pages match the slides, else from LibreOffice's PDF. Fonts are never taken out of the PPTX.
 4. `browser.py` opens the converted deck with its own runtime and takes a picture of every slide.

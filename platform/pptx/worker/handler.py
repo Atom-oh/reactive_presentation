@@ -126,6 +126,8 @@ def output(args, timeout=60):
         path = Path(folder, "out")
         code = jail.run(["/bin/sh", "-c", 'out=$1; shift; exec "$@" > "$out"', "sh", str(path), *args],
                         timeout=timeout, memory_mb=1024)
+        if path.is_symlink():  # as in `own`
+            raise RuntimeError("unexpected file")
         return code, path.read_text(encoding="utf-8", errors="replace")[:4 * MB]
 
 

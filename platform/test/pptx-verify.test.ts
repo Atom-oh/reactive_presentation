@@ -49,6 +49,9 @@ describe('converted deck', () => {
     ['a style that loads', '<p style="background:url(https://example.com/x)">x</p>'],
     ['a style that hides a load in an entity', '<p style="background:&#117;rl(https://example.com/x)">x</p>'],
     ['a style that hides a load in an escape', '<p style="background:\\75rl(https://example.com/x)">x</p>'],
+    ['a fill that loads', '<svg><path fill="url(https://example.com/x)"></path></svg>'],
+    ['a fill that hides a load in an entity', '<svg><path fill="&#117;rl(https://example.com/x)"></path></svg>'],
+    ['a fill that hides a load in an escape', '<svg><path fill="\\75rl(https://example.com/x)"></path></svg>'],
     ['speaker notes', '<aside class="notes">x</aside>'],
     ['speaker notes under another tag', '<div class="notes">x</div>'],
     ['an attribute the runtime could read', '<div data-src="x"></div>'],
@@ -68,7 +71,8 @@ describe('converted deck', () => {
     const svg = (inner: string) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1">${inner}</svg>`;
     checkSvg(svg('<style>.a{fill:#fff}</style><defs><linearGradient id="g"></linearGradient></defs><path class="a" d="M0 0" fill="url(#g)"></path>'));
     for (const inner of ['<script>1</script>', '<path onload="1"></path>', '<style>@import "x"</style>', '<style>a{fill:url(http://x)}</style>',
-      '<a href="https://example.com"></a>', '<image href="x"></image>', '<path fill="url(http://x)"></path>']) {
+      '<a href="https://example.com"></a>', '<image href="x"></image>', '<path fill="url(http://x)"></path>',
+      '<path fill="&#117;rl(http://x)"></path>', '<path fill="\\75rl(http://x)"></path>', '<path clip-path="&#x75;rl(http://x)"></path>']) {
       expect(() => checkSvg(svg(inner)), inner).toThrow(/refused/);
     }
     expect(() => checkSvg('<html></html>')).toThrow(/refused/);

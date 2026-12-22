@@ -57,7 +57,8 @@ function checkAttribute(name: string, value: string, allowed: Set<string>): void
   if (name === 'style') checkCss(decode(value));
   else if (name === 'href' && !LOCAL.test(value)) throw refuse('link');
   else if (name === 'xmlns' && value !== 'http://www.w3.org/2000/svg') throw refuse('namespace');
-  else if (allowed === SVG_ATTRIBUTES && name !== 'aria-label' && /url/i.test(value)) checkCss(decode(value));
+  // Presentation attributes are CSS too. Decoded first, so an entity cannot hide a url().
+  else if (allowed === SVG_ATTRIBUTES && name !== 'aria-label') checkCss(decode(value));
 }
 
 /** An SVG picture as svg_clean.py writes it: no script, no event handler, no outside reference. */

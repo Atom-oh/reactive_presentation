@@ -169,26 +169,35 @@ export async function chargeCharacters(sub: string, sid: string, characters: num
 
 /**
  * The session's turn for Whisper: how many other users asked before, and since when this one waits. With `take` the
- * session gets its user's only place; it moves there from the user's other session and keeps its turn. The place ends
- * with the session.
+ * session gets its user's only place; it moves there from the user's other session and keeps its turn (`moved`). The
+ * place ends with whisperLeave or with the session.
  */
-export async function whisperPlace(sub: string, sid: string, take: boolean): Promise<{ ahead: number; since: number }> {
+export async function whisperPlace(sub: string, sid: string, take: boolean): Promise<{ ahead: number; since: number; moved: boolean }> {
   const now = seconds();
-  let place = { ahead: 0, since: now };
+  let place = { ahead: 0, since: now, moved: false };
   await change(sub, now, (user, service) => {
     const session = user.open[sid];
     if (!session || session.endsAt <= now) throw sessionEnded();
-    const since = Math.min(now, ...Object.values(user.open).flatMap((s) => s.whisperAt ?? []));
+    const places = Object.values(user.open).flatMap((s) => s.whisperAt ?? []);
+    const since = Math.min(now, ...places);
     const ahead = Object.entries(service.open).filter(([id, { endsAt, whisperAt }]) =>
       !user.open[id] && endsAt > now && whisperAt !== undefined && (whisperAt < since || (whisperAt === since && id < sid))).length;
-    place = { ahead, since };
-    if (!take || session.whisperAt !== undefined) return false;
+    const takes = take && session.whisperAt === undefined;
+    place = { ahead, since, moved: takes && places.length > 0 };
+    if (!takes) return false;
     for (const { open } of [user, service]) {
       for (const id of Object.keys(user.open)) if (open[id]) delete open[id].whisperAt;
       if (open[sid]) open[sid].whisperAt = since;
     }
   });
   return place;
+}
+
+export async function whisperLeave(sub: string, sid: string): Promise<void> {
+  await change(sub, seconds(), (user, service) => {
+    if (user.open[sid]?.whisperAt === undefined) return false;
+    for (const { open } of [user, service]) if (open[sid]) delete open[sid].whisperAt;
+  });
 }
 
 /** Gives the unused seconds back. The start stays counted: its URL may have been used. */

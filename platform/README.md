@@ -796,19 +796,19 @@ Checks after the first deployment:
 
 Captions always start on Amazon Transcribe. When Korean is heard, the app asks for Whisper on the GPU hosts TTOBAK runs for its own live captions, and moves to it once a host is ready. English, and any failure, takes the captions back to Transcribe, which runs during the whole talk. The user chooses nothing. The code is `api/src/whisper-pool.ts` and `lib/live-whisper.ts`.
 
-- `POST /api/v1/translation/sessions/{id}/whisper` takes the user's place and starts a host when none has room. `GET` on the same path only looks. Both need an open translation session and answer `ready` with the socket URL, or `starting`, `asleep`, `busy` or `unavailable` with `retryAfter`. `GET /api/v1/translation` has a `whisper` field only while this is switched on.
+- `POST /api/v1/translation/sessions/{id}/whisper` takes the user's place and starts a host when none has room. `GET` on the same path only looks, and `DELETE` frees the place when the talk goes on without Whisper. The first two need an open translation session and answer `ready` with the socket URL, or `starting`, `asleep`, `busy` or `unavailable` with `retryAfter`. `GET /api/v1/translation` has a `whisper` field only while this is switched on.
 - The app connects to `wss://presentation.atomai.click/live-stt/ws`: CloudFront, Remarp's own VPC origin, TTOBAK's internal load balancer, a host. Remarp creates no VPC, load balancer or security group. The load balancer is found during synthesis by its stack, `TtobakLiveSttStack`; none or several stop the synthesis.
 - TTOBAK owns the hosts, their scaling and the server. Remarp may only read the group and its target health, and run the group's scaling policies.
 
-Limits: one place per user, and one Remarp user per running host, so that TTOBAK keeps the rest. The API orders the users by who asked first and answers `ready` accordingly, but anybody with a token can open the socket without asking the API. **TTOBAK's server is what enforces both limits**, and it checks the Cognito ID token in the first message. It does not know `translationDeny` or the translation session: a denied account of the shared pool can still use a free place on a host that already runs, but cannot start one through this API.
+Limits: one place per user, and one Remarp user per running host, so that TTOBAK keeps the rest. The API answers `ready` when more hosts have room than users asked before. It cannot see which hosts have a Remarp user, so it can start a host too many, within TTOBAK's maximum of three. But anybody with a token can open the socket without asking the API. **TTOBAK's server is what enforces both limits**, and it checks the Cognito ID token in the first message. It does not know `translationDeny` or the translation session, so TTOBAK has to refuse the same accounts for the Remarp client. Otherwise the shared demo account, whose password is published, could hold the only Remarp place on a running host. It cannot start a host through this API.
 
 Whisper counts neither as a session nor as audio time. A host costs about $0.99 an hour while it runs, including about 15 idle minutes at the end.
 
 Switching on, in this order:
 
 1. Deploy with `liveWhisper` unset. This creates the secret `/remarp/live-stt/origin-verify` and the output `LiveWhisperProofArn`.
-2. TTOBAK deploys its side: the listener rule for that secret, the app client ID, the Remarp limits, and fresh hosts.
-3. Commit `"liveWhisper": "true"` in `cdk.json` and deploy.
+2. TTOBAK deploys its side: the listener rule for that secret, the app client ID, the accounts to refuse, the Remarp limits, and fresh hosts.
+3. Check that all of step 2 is live, and that no deck or customer has the slug `live-stt`. The slug is not reserved: the path takes only `/live-stt/ws`, and the list of reserved slugs is part of the relay image, so a new entry would replace the relay task. Then commit `"liveWhisper": "true"` in `cdk.json` and deploy.
 4. Check one Korean and one mixed talk with the app, and pull the network once while Whisper gives the captions. An answer of 403 on the socket means that the header value differs from TTOBAK's rule.
 
 To switch off, set it back to `false` and deploy. The captions stay on Transcribe.

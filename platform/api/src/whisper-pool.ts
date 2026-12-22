@@ -24,8 +24,9 @@ let balancing: ElasticLoadBalancingV2Client | undefined;
 
 /**
  * Reads the pool the way TTOBAK's own API does: a host that is up answers its health check with 200 while it has
- * room and with 503 when it is full. Each host takes one Remarp user, so the caller's turn comes when fewer users
- * asked `ahead` than hosts are up. This only avoids useless attempts; the host itself enforces the limits.
+ * room and with 503 when it is full. Each host takes one Remarp user, and nothing tells which hosts have one. So the
+ * caller's turn comes when more hosts have room than users asked `ahead`: that can start a host too many, but never
+ * sends the caller again and again to a host that refuses. The host itself enforces the limits.
  *
  * With `start`, one more host is started when no host has room and none is on its way.
  */
@@ -48,7 +49,7 @@ export async function poolState({ group: name, policy }: Pool, ahead: number, st
       else if (health?.State === 'unhealthy' && health.Reason === 'Target.ResponseCodeMismatch') full++;
     }
   }
-  if (room > 0 && ahead < room + full) return 'ready';
+  if (ahead < room) return 'ready';
   if (room + full !== desired) return 'starting';
   if (max === 0) return 'unavailable';
   if (desired >= max) return 'busy';

@@ -6,7 +6,7 @@ import { DEFAULT_TRANSLATION_DENY, isAllowed } from './password-view.js';
 import { badRequest, isStringArray, objectBody, type RouteContext, type RouteResult } from './route.js';
 import { CONNECT_SECONDS, transcribeUrl } from './transcribe-url.js';
 import { LANGUAGES, translateText, type Language } from './translate-text.js';
-import { chargeCharacters, closeSession, errorName, openSession, seconds, sessionEnded, unavailable, usageOf, USER_LIMITS, whisperPlace } from './translation-usage.js';
+import { chargeCharacters, closeSession, errorName, openSession, seconds, sessionEnded, unavailable, usageOf, USER_LIMITS, whisperLeave, whisperPlace } from './translation-usage.js';
 import { poolState, whisperPool, type PoolState } from './whisper-pool.js';
 
 const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -88,8 +88,9 @@ async function whisper({ caller, params }: RouteContext, wake: boolean): Promise
   if (!SESSION_ID.test(params.id)) throw sessionEnded();
   const pool = whisperPool();
   if (!pool) return { status: 200, body: { state: 'unavailable', retryAfter: WHISPER_RETRY.unavailable } };
-  const { ahead, since } = await whisperPlace(caller.sub, params.id, wake);
-  const state = await poolState(pool, ahead, wake).catch((e: unknown) => {
+  const { ahead, since, moved } = await whisperPlace(caller.sub, params.id, wake);
+  // A place that only moves to the next session usually belongs to a user who is connected and needs no other host.
+  const state = await poolState(pool, ahead, wake && !moved).catch((e: unknown) => {
     console.error('whisper pool failed', { error: errorName(e) });
     throw unavailable(30);
   });
@@ -102,6 +103,12 @@ async function whisper({ caller, params }: RouteContext, wake: boolean): Promise
 export const wakeWhisper = (context: RouteContext) => whisper(context, true);
 /** Only looks: takes no place and starts nothing. */
 export const readyWhisper = (context: RouteContext) => whisper(context, false);
+
+/** Frees the place while the translation session goes on. 204 also without a place; it only frees the caller's own. */
+export async function leaveWhisper({ caller, params }: RouteContext): Promise<RouteResult> {
+  if (SESSION_ID.test(params.id)) await whisperLeave(caller.sub, params.id);
+  return { status: 204 };
+}
 
 /** 204 for an unknown session too, so the app can repeat it. Open to everybody: it only frees the caller's own. */
 export async function endTranslation({ caller, params }: RouteContext): Promise<RouteResult> {

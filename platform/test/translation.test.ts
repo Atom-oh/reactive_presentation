@@ -485,6 +485,47 @@ describe('Whisper on the GPU pool', () => {
     expect(states.sort()).toEqual(['busy', 'ready']);
   });
 
+  it('starts a host instead of pointing to one that may already have its Remarp user', async () => {
+    const [a, b] = [await open('alice'), await open('bob')];
+    hosts(2, ['room', 'full']);
+    await wake(a, 'alice');
+    at(NOON + 1);
+    expect((await wake(b, 'bob')).json.state).toBe('starting');
+    expect(started()).toHaveLength(1);
+    hosts(3, ['room', 'full', 'room']);
+    expect((await look(b, 'bob')).json).toEqual(URL_READY);
+  });
+
+  it('frees the place on request and keeps the session', async () => {
+    const leave = (id: string, sub?: string) => call('DELETE', `/sessions/${id}/whisper`, undefined, sub);
+    const [a, b] = [await open('alice'), await open('bob')];
+    hosts(1, ['room']);
+    await wake(a, 'alice');
+    at(NOON + 1);
+    expect((await leave(a, 'bob')).status).toBe(204);
+    expect((await look(b, 'bob')).json.state).toBe('busy');
+    for (const id of [a, a, UNKNOWN, 'nonsense']) expect((await leave(id, 'alice')).status).toBe(204);
+    expect((await leave(a, '')).status).toBe(401);
+    expect((await wake(b, 'bob')).json).toEqual(URL_READY);
+    at(NOON + 2);
+    expect((await look(a, 'alice')).json.state).toBe('busy');
+    expect((await say(a, undefined, 'alice')).status).toBe(200);
+    expect(started()).toHaveLength(0);
+  });
+
+  it('starts no host for a user whose place only moves to the next session', async () => {
+    const first = await open();
+    hosts(1, ['room']);
+    await wake(first);
+    hosts(1, ['full']);
+    const second = await open();
+    expect((await wake(second)).json.state).toBe('busy');
+    expect(started()).toHaveLength(0);
+    // Asking again means that the user is not connected.
+    expect((await wake(second)).json.state).toBe('starting');
+    expect(started()).toHaveLength(1);
+  });
+
   it('keeps one place per user and moves it, with its turn, to the next session', async () => {
     hosts(1, ['room']);
     const first = await open('alice');

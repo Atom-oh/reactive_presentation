@@ -14,8 +14,11 @@ async function findDeckPDF(entry) {
 }
 
 window.sharePDF = async function sharePDF(entry) {
+  // Browsers only allow a new window during the click itself, so open it before looking for the file.
+  const preview = window.open('about:blank', '_blank');
   const file = await findDeckPDF(entry);
-  if (!file) return printDeck(entry);
+  if (!file) return printDeck(entry, preview);
+  preview?.close();
   const link = document.createElement('a');
   link.href = file;
   link.download = '';
@@ -26,9 +29,9 @@ window.sharePDF = async function sharePDF(entry) {
 
 // For decks without a stored PDF: open the browser's print dialog.
 // Render only the same viewer URLs as the catalog, including the customer prefix.
-async function printDeck(entry) {
-  const preview = window.open('about:blank', '_blank');
+async function printDeck(entry, preview) {
   if (!preview) return alert('팝업을 허용한 후 다시 시도해 주세요.');
+  if (preview.closed) return;
   const output = preview.document;
   output.documentElement.lang = 'ko';
   output.title = '발표자료';

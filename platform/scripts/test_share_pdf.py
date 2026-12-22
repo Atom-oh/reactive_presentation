@@ -117,22 +117,37 @@ class SharePDFTest(unittest.TestCase):
         self.page.keyboard.press('Enter')
         self.assertFalse(self.page.evaluate('window.reopened'))
 
-    def test_stored_pdf_downloads_without_print_window(self):
-        self.page.evaluate("() => { window.open = () => { window.opened = true } }")
+    def test_stored_pdf_downloads_and_closes_the_window(self):
         for path, body in [('/ready/', b'%PDF-public'), ('/ready/docs/index.html', b'%PDF-public'),
                            ('/customer/ready/', b'%PDF-customer')]:
             with self.subTest(path=path), self.page.expect_download() as download:
                 self.page.evaluate('path => sharePDF(path)', path)
             self.assertEqual(download.value.suggested_filename, 'ready.pdf')
             self.assertEqual(Path(download.value.path()).read_bytes(), body)
-        self.page.goto(self.base + '/customer/')
-        self.page.evaluate("() => { window.open = () => { window.opened = true } }")
+            self.assertEqual(self.context.pages, [self.page])
         self.page.route('**/catalog.json', lambda route: route.fulfill(json=[{'slug': 'ready', 'entry': 'index.html'}]))
-        self.page.reload()
+        self.page.goto(self.base + '/customer/')
         with self.page.expect_download() as download:
             self.page.get_by_text('PDF로 저장', exact=True).click()
         self.assertEqual(Path(download.value.path()).read_bytes(), b'%PDF-customer')
-        self.assertFalse(self.page.evaluate('window.opened'))
+        self.assertEqual(self.context.pages, [self.page])
+
+    def test_stored_pdf_downloads_with_popups_blocked(self):
+        self.page.evaluate("() => { window.open = () => null }")
+        with self.page.expect_download() as download:
+            self.page.evaluate("() => { sharePDF('/ready/') }")
+        self.assertEqual(Path(download.value.path()).read_bytes(), b'%PDF-public')
+
+    def test_print_window_opens_before_the_lookup_answers(self):
+        lookups = []
+        self.page.route('**/deck.pdf', lambda route: lookups.append(route))
+        with self.page.expect_popup() as opened:
+            self.page.locator('.rp-save-pdf').click()
+        self.page.wait_for_timeout(100)
+        self.assertEqual(len(lookups), 1)
+        lookups[0].fulfill(status=404)
+        opened.value.wait_for_function('window.printed')
+        opened.value.close()
 
     def test_password_page_is_never_saved_as_a_pdf(self):
         self.page.route('**/ready.pdf', lambda route: route.fulfill(path=CUSTOMER / 'customer-gate.html'))

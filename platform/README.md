@@ -282,7 +282,7 @@ poster and display name together through the admin API again.
 
 ## Shared PDF rollout
 
-The **PDF로 저장** buttons (hub, customer list, decks with the direct-link viewer) all call `common/share-pdf.js`. It downloads the deck's stored PDF when there is one and opens the browser's print dialog otherwise. A deck's PDF is the object `decks/<slug>/<headVid>/<slug>.pdf`, so it is served at `/<slug>/<slug>.pdf` or `/<customer>/<slug>/<slug>.pdf` behind the deck's own route and password. A new version of the deck starts without one.
+The **PDF로 저장** buttons (hub, customer list, decks with the direct-link viewer) all call `common/share-pdf.js`. It downloads the deck's stored PDF when there is one and opens the browser's print dialog otherwise. A deck's PDF is the object `decks/<slug>/<headVid>/<slug>.pdf`, so it is served at `/<slug>/<slug>.pdf` or `/<customer>/<slug>/<slug>.pdf` behind the deck's own route and password. A new version of the deck starts without one. The stored PDF is always the full deck, also from a block's own button.
 
 To update only the button behaviour, publish the script; no stack deployment is needed. Browsers and CloudFront pick it up within 10 minutes:
 
@@ -295,7 +295,7 @@ First-time rollout of the feature:
 
 1. Request the upload for `common/share-pdf.js` with `POST /api/v1/admin/uploads`, upload the blob if requested, then publish that file with `POST /api/v1/admin/static` (target `static`). Check that CloudFront returns HTTP 200 and JavaScript at `/common/share-pdf.js`. The repository import above uploads static assets first, processes all 12 decks with the common-file and revision guards, then writes the hub. Use that command only when the full import is intended.
 2. Deploy the platform stack. CDK's `CustomerPages` writes the hub and customer HTML, and the versions API supplies the direct-link viewer. If the script is unavailable, the pages keep their deck links and omit the PDF buttons. Reload after the script is available.
-3. Once the API is live, follow the viewer refresh procedure below for direct links. Existing decks can already be exported from the public and customer lists. A block's own button exports that block. Use the list to export the full presentation.
+3. Once the API is live, follow the viewer refresh procedure below for direct links. Existing decks can already be exported from the public and customer lists. Without a stored PDF, a block's own button prints only that block; use the list to print the full presentation.
 
 For the local browser regression tests, install Python packages `playwright` and `PyMuPDF`, run `python3 -m playwright install chromium`, then run `python3 platform/scripts/test_share_pdf.py` from the repository root. The tests serve local fixtures, download a stored PDF, and inspect the printed one, including link annotations.
 

@@ -337,6 +337,16 @@ describe('conversion', () => {
 });
 
 describe('build and publish', () => {
+  it('counts builds and conversions of a user together', async () => {
+    const [first, second] = [await converted('ana', 'p1'), await converted('ana', 'p2')];
+    await started('ana', 'p3');
+    expect((await call('ana', 'POST', `${JOBS}/${first}/build`, { pictures: [] })).status).toBe(202);
+    expect(await call('ana', 'POST', `${JOBS}/${second}/build`, { pictures: [] })).toMatchObject({ status: 429, json: { code: 'too_many_running' } });
+    const { json: { id } } = await create('ana', 'p4');
+    await upload(id);
+    expect((await call('ana', 'POST', `${JOBS}/${id}/start`)).json.code).toBe('too_many_running');
+  });
+
   it('builds with the chosen pictures only from slides that have one', async () => {
     const id = await converted();
     for (const pictures of [[4], [0], ['1'], [1, 1], 'all']) expect((await call('ana', 'POST', `${JOBS}/${id}/build`, { pictures })).status).toBe(400);

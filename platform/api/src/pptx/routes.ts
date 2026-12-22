@@ -107,13 +107,19 @@ async function uploaded(job: Job): Promise<boolean> {
   });
 }
 
+/** Conversions and builds share the converter's few places. Two requests at once can both pass; the reserved concurrency still holds. */
+async function checkPlace(job: Job): Promise<void> {
+  const others = (await listJobs(job.ownerSub)).filter(other => other.jobId !== job.jobId);
+  const running = await Promise.all(others.map(async other => busy(await conversion(other)) || busy(await building(other))));
+  if (running.filter(Boolean).length >= MAX_RUNNING) throw new HttpError(429, 'too_many_running');
+}
+
 async function start(ctx: RouteContext): Promise<RouteResult> {
   const job = await own(ctx);
   const progress = await conversion(job);
   if (progress && progress.state !== 'failed') throw new HttpError(409, 'already_started');
   if (!(await uploaded(job))) throw new HttpError(409, 'not_uploaded');
-  const others = await Promise.all((await listJobs(ctx.caller.sub)).filter(other => other.jobId !== job.jobId).map(conversion));
-  if (others.filter(busy).length >= MAX_RUNNING) throw new HttpError(429, 'too_many_running');
+  await checkPlace(job);
   await countUse(ctx.caller.sub, 'conversions');
   await s3().send(new DeleteObjectCommand({ Bucket: jobBucket(), Key: statusKey(job) }));
   await patchJob(job, { startedAt: seconds() }, 'startedAt');
@@ -196,6 +202,7 @@ async function build(ctx: RouteContext): Promise<RouteResult> {
     throw badRequest('unknown slide');
   }
   if (pictures.some(n => !slides[n - 1].original)) throw new HttpError(400, 'no_original');
+  await checkPlace(job);
   await countUse(ctx.caller.sub, 'builds');
   const next = { id: randomUUID(), pictures: pictures as number[], startedAt: seconds() };
   await patchJob(job, { build: next }, 'build');

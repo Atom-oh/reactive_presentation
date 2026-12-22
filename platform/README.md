@@ -793,19 +793,19 @@ Checks after the first deployment:
 
 ### PPTX upload and conversion (off by default)
 
-A signed-in publisher uploads a PPTX on the dashboard, compares every converted slide with the original, may show single slides as the original's picture, and publishes. No AI takes part. The converter is `pptx/` (see `pptx/README.md`), the API `api/src/pptx/`, the infrastructure `lib/pptx-import.ts`.
+A signed-in publisher uploads a PPTX on the dashboard, compares every converted slide with the original, may show single slides as the original's picture, and publishes. No AI takes part. The page itself comes with the pull request after this one; leave the switch off until then. The converter is `pptx/` (see `pptx/README.md`), the API `api/src/pptx/`, the infrastructure `lib/pptx-import.ts`.
 
 The switch is `pptxImport` in `cdk.json`. While it is `"false"` the synthesized template is the one without this feature.
 
 1. The API takes the file in 4 MiB pieces (`/api/v1/pptx/jobs`, its own Lambda function behind CloudFront with IAM auth and OAC) and starts the converter, a container-image function of 5120 MB that runs for up to 15 minutes.
-2. The converter runs in `fsi-demo-vpc`'s two isolated subnets, looked up by Name tag. They have no route to the internet, and its security group opens nothing but S3 through the gateway endpoint. Its role can only write logs; each call brings one-hour credentials for one job's folder, and Lambda tenant isolation gives every job its own environment.
+2. The converter runs in `fsi-demo-vpc`'s two isolated subnets, looked up by Name tag. They have no route to the internet, and its security group opens nothing but S3 through the gateway endpoint. That endpoint is shared and has no policy for this feature, so code that broke out of the sandbox could still send its own job's files to a bucket of another account. Its role can only write logs; each call brings one-hour credentials for one job's folder, and Lambda tenant isolation gives every job its own environment.
 3. Publishing checks the converted page and its SVG files again (`verify.ts` accepts only what the converter writes), compares the framework files with the pinned copy, and then uses the same code as every other deck. Password, quality score, PDF, phone remote, versions and deletion are therefore the existing ones.
 
 Access: everyone who may publish, except accounts on `passwordViewDeny`, because several people share the demo account and would see each other's originals. A job exists for its owner only; for administrators it does not.
 
 Retention: a job stops answering three days after its upload, and an hourly function deletes it with its files. Deleting the job deletes them at once; deleting the published deck does within about a minute, through the `Decks` table's stream. An S3 lifecycle rule of three days catches what those missed.
 
-Limits: 96 MB per file, 300 slides, 40 uploads, 20 conversions and 100 builds per user and day, two running conversions per user and three in total. The last one is reserved concurrency and is taken from the account's quota.
+Limits: 96 MB per file, 300 slides, 40 uploads, 20 conversions and 100 builds per user and day, two running conversions or builds per user and three in total. The last one is reserved concurrency and is taken from the account's quota.
 
 Cost: nothing runs while idle. A conversion took 13 to 123 seconds for decks of 21 to 178 slides, below one US cent each. The image is 1.6 GB in ECR, about $0.15 a month.
 

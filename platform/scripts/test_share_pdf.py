@@ -53,6 +53,12 @@ class SharePDFTest(unittest.TestCase):
         shutil.copy(CUSTOMER / 'customer.html', root / 'customer/index.html')
         shutil.copy(root / 'catalog.json', root / 'customer')
         shutil.copy(CUSTOMER / 'customer-gate.html', root / 'gate.html')
+        # A public deck, a nested entry page, and a customer deck with stored PDFs.
+        for folder in ['ready', 'ready/docs', 'customer/ready']:
+            (root / folder).mkdir()
+            (root / folder / 'index.html').write_text(DECK, encoding='utf-8')
+        (root / 'ready/ready.pdf').write_bytes(b'%PDF-public')
+        (root / 'customer/ready/ready.pdf').write_bytes(b'%PDF-customer')
         (root / 'toc.html').write_text(
             '<a class="block-link" href="deck/index.html">1</a><a class="block-link" href="gate.html">2</a>')
         handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=root)
@@ -110,6 +116,30 @@ class SharePDFTest(unittest.TestCase):
         self.page.evaluate("() => { window.open = () => { window.reopened = true }; }")
         self.page.keyboard.press('Enter')
         self.assertFalse(self.page.evaluate('window.reopened'))
+
+    def test_stored_pdf_downloads_without_print_window(self):
+        self.page.evaluate("() => { window.open = () => { window.opened = true } }")
+        for path, body in [('/ready/', b'%PDF-public'), ('/ready/docs/index.html', b'%PDF-public'),
+                           ('/customer/ready/', b'%PDF-customer')]:
+            with self.subTest(path=path), self.page.expect_download() as download:
+                self.page.evaluate('path => sharePDF(path)', path)
+            self.assertEqual(download.value.suggested_filename, 'ready.pdf')
+            self.assertEqual(Path(download.value.path()).read_bytes(), body)
+        self.page.goto(self.base + '/customer/')
+        self.page.evaluate("() => { window.open = () => { window.opened = true } }")
+        self.page.route('**/catalog.json', lambda route: route.fulfill(json=[{'slug': 'ready', 'entry': 'index.html'}]))
+        self.page.reload()
+        with self.page.expect_download() as download:
+            self.page.get_by_text('PDF로 저장', exact=True).click()
+        self.assertEqual(Path(download.value.path()).read_bytes(), b'%PDF-customer')
+        self.assertFalse(self.page.evaluate('window.opened'))
+
+    def test_password_page_is_never_saved_as_a_pdf(self):
+        self.page.route('**/ready.pdf', lambda route: route.fulfill(path=CUSTOMER / 'customer-gate.html'))
+        with self.page.expect_popup() as opened:
+            self.page.evaluate("() => { sharePDF('/customer/ready/') }")
+        opened.value.wait_for_function('window.printed')
+        opened.value.close()
 
     def test_gate_discards_completed_blocks_without_printing(self):
         for path in ['/gate.html', '/toc.html']:

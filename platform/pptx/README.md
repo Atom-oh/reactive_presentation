@@ -20,3 +20,48 @@ The tests run the same check, on every pull request that touches this folder (`.
 ```bash
 python3 -B -m unittest discover -s platform/pptx/tests
 ```
+
+## The worker
+
+`Dockerfile` and `worker/` are a container-image Lambda function: Debian with LibreOffice, poppler, Chromium and Python. Each call does one thing for one job and answers through files in the job's S3 folder (`jobs/<job>/`).
+
+`convert` reads the upload (`in/pptx.000`, ... and optionally `in/pdf.000`, ...) and writes `status.json` as it goes, then `work/`:
+
+1. `intake.py` checks the file and repacks it with its true sizes. It refuses password-protected files, macros, ActiveX, DTDs and entities, and files over the limits in `common.py`. Links that load something from outside are removed from the copy LibreOffice opens.
+2. `convert.py` runs the converter. Speaker notes leave the page here: `work/notes.txt` is for the owner, and no published file has them.
+3. The originals are drawn from the uploaded PDF when its pages match the slides, else from LibreOffice's PDF. Fonts are never taken out of the PPTX.
+4. `browser.py` opens the converted deck with its own runtime and takes a picture of every slide.
+5. `compare.py` gives every slide a difference from 0 to 100, which only decides the order on the page.
+
+`build` replaces the slides the user chose with the original's picture and writes the files to publish, a manifest with their SHA-256 and the quality score of `publish_check.py` to `build/<build>/`. The text of such a slide stays under its picture, so search, screen readers and the PDF still have it; it has no `data-rp-id`, so nothing on it can be edited.
+
+The check skips a page over 4 MB (`SCAN_FILE_LIMIT`), secrets included, because the Mac app runs it while someone waits. The worker raises that to the largest page it can make (32 MB) and gives the search 90 seconds; the copy itself is unchanged.
+
+### Untrusted files
+
+LibreOffice, poppler, Chromium and the converter each run in `jail.py`: no internet sockets, no credentials, a clean environment, their own temporary home, and a time and memory limit that ends the whole process tree. If the kernel refuses the socket filter the job fails. Only the Python parent talks to S3, with credentials that come with the call and open that job's folder. Logs carry counts, times and error types, never text from the file.
+
+### Fonts
+
+| Package | Fonts | Licence (the package's `copyright` file) |
+| --- | --- | --- |
+| `fonts-noto-cjk` | Noto Sans and Serif CJK | SIL OFL 1.1 |
+| `fonts-nanum` | Nanum Gothic, Myeongjo, Square and others | SIL OFL 1.1 |
+| `fonts-crosextra-carlito` | Carlito, same widths as Calibri | SIL OFL 1.1 |
+| `fonts-liberation` | Liberation, same widths as Arial, Times New Roman and Courier New | SIL OFL 1.1 |
+| `fonts-noto-color-emoji` | Noto Color Emoji | SIL OFL 1.1 |
+| `fonts-dejavu-core`, `fonts-dejavu-mono` | DejaVu | Bitstream Vera licence |
+| `fonts-opensymbol` | OpenSymbol, comes with LibreOffice | MPL 2.0 |
+
+`fonts.conf` names a free font for the commercial ones Korean decks use, such as Malgun Gothic. The fonts only affect the pictures here; a published deck uses the fonts of the viewer's computer.
+
+### Tests
+
+The unit tests need Python only. `tests/test_container.py` runs the worker in its real image without a network:
+
+```bash
+docker build --platform linux/arm64 -t remarp-pptx platform/pptx
+PPTX_IMAGE=remarp-pptx python3 -B -m unittest discover -s platform/pptx/tests
+```
+
+Fixtures are synthetic (`tests/fixture.py`). Never add a real deck.

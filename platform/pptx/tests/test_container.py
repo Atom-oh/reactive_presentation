@@ -220,6 +220,25 @@ open(sys.argv[1], "w").write(repr(seen))
         self.assertLess(time.monotonic() - started, 15)
         self.assertEqual(jail.processes(), before)
 
+    def test_a_process_that_looks_dead_is_ended_too(self):
+        import time
+        from worker import jail
+        with tempfile.TemporaryDirectory() as folder:
+            beat = Path(folder, "beat")
+            program = ("import ctypes, os, sys, threading, time\n"
+                       "if os.fork(): time.sleep(1); os._exit(0)\n"
+                       "os.setsid()\n"
+                       "def go():\n"
+                       "    while True: open(sys.argv[1], 'a').write('x'); time.sleep(0.05)\n"
+                       "threading.Thread(target=go).start()\n"
+                       "ctypes.CDLL(None).syscall(93, 0)\n")  # exit on arm64: this thread only
+            before = jail.processes()
+            self.assertEqual(jail.run([jail.PYTHON, "-c", program, str(beat)], timeout=20, memory_mb=500), 0)
+            size = beat.stat().st_size
+            time.sleep(0.5)
+            self.assertGreater(size, 5)
+            self.assertEqual((beat.stat().st_size, jail.processes()), (size, before))
+
 
 if __name__ == "__main__":
     sys.path[:0] = [str(TESTS), "/var/task"]

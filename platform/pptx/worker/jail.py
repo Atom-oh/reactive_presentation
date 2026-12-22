@@ -49,7 +49,8 @@ def processes():
                 ours = user in Path("/proc", entry, "status").read_text(errors="replace")
             except OSError:
                 continue
-            if ours and fields[0] not in "ZX":
+            # A process whose first thread has ended looks dead (Z) while its other threads go on: field 17 counts them.
+            if ours and (fields[0] not in "ZX" or int(fields[17]) > 1):
                 found.add((int(entry), fields[19]))
     return found
 

@@ -1,6 +1,6 @@
 # Remarp platform
 
-Hosts the presentation decks that GitHub Pages serves today, and lets signed-in users publish new versions with the `remarp` CLI. Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. Web login returns to the initiating hub URL. The signed-in header links to customer materials and the publishing dashboard.
+Hosts the presentation decks at presentation.atomai.click and lets signed-in users publish new versions with the web dashboard, the Mac app or the `remarp` CLI. The end-user guide (Korean) is [USER_GUIDE.md](USER_GUIDE.md). Phase 1 covers the AWS stack, the API, the edge router, the CLI and the one-time import of this repository. Web login returns to the initiating hub URL. The signed-in header links to customer materials and the publishing dashboard.
 
 How it fits together:
 

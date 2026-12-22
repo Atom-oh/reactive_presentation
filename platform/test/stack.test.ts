@@ -393,6 +393,30 @@ describe('PlatformStack', () => {
     });
   });
 
+  it('renders PDFs in a function without a URL, a VPC, or access beyond the deck files', () => {
+    const [id, renderer] = resource('AWS::Lambda::Function', 'DeckPdf');
+    expect(renderer.Properties).toMatchObject({
+      PackageType: 'Image', Architectures: ['arm64'], Timeout: 900, ReservedConcurrentExecutions: 3,
+    });
+    expect(renderer.Properties.VpcConfig).toBeUndefined();
+    const refersTo = (value: unknown, logicalId: string) => JSON.stringify(value).includes(`"${logicalId}"`);
+    expect(ofType('AWS::Lambda::Url').some(([, url]) => refersTo(url.Properties.TargetFunctionArn, id))).toBe(false);
+
+    const role = renderer.Properties.Role['Fn::GetAtt'][0];
+    const policies = ofType('AWS::IAM::Policy').filter(([, p]) => refersTo(p.Properties.Roles, role));
+    const statements: Statement[] = policies.flatMap(([, p]) => p.Properties.PolicyDocument.Statement);
+    const [bucketId] = resource('AWS::S3::Bucket', 'Content');
+    const objects = (path: string) => ({ 'Fn::Join': ['', [{ 'Fn::GetAtt': [bucketId, 'Arn'] }, path]] });
+    expect(statements).toEqual([
+      { Effect: 'Allow', Action: 's3:GetObject', Resource: objects('/decks/*') },
+      { Effect: 'Allow', Action: 's3:PutObject', Resource: objects('/decks/*.pdf') },
+      {
+        Effect: 'Allow', Action: 's3:ListBucket', Resource: { 'Fn::GetAtt': [bucketId, 'Arn'] },
+        Condition: { StringLike: { 's3:prefix': 'decks/*' } },
+      },
+    ]);
+  });
+
   it('creates encrypted, PITR-enabled, retained tables with the keys the API uses', () => {
     const tables = ofType('AWS::DynamoDB::Table');
     expect(tables).toHaveLength(4);
@@ -430,7 +454,7 @@ describe('PlatformStack', () => {
     const env = p.Environment.Variables;
     expect(Object.keys(env).sort()).toEqual(
       ['BASE_URL', 'BUCKET', 'CLIENT_ID', 'WEB_CLIENT_ID', 'TABLE_DRAFTS', 'KVS_ARN', 'TABLE_DECKS', 'TABLE_VERSIONS', 'USER_POOL_ID',
-        'TABLE_CUSTOMER_SECRETS', 'CUSTOMER_KEY_ID', 'PASSWORD_VIEW_DENY'].sort(),
+        'TABLE_CUSTOMER_SECRETS', 'CUSTOMER_KEY_ID', 'PASSWORD_VIEW_DENY', 'PDF_FUNCTION'].sort(),
     );
     expect(env.USER_POOL_ID).toBe('ap-northeast-2_TEST');
     expect(env.BASE_URL).toBe('https://presentation.atomai.click');

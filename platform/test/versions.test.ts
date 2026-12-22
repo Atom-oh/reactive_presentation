@@ -8,6 +8,7 @@ import {
   PutKeyCommand,
 } from '@aws-sdk/client-cloudfront-keyvaluestore';
 import { TransactionCanceledException } from '@aws-sdk/client-dynamodb';
+import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { CopyObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import {
   DynamoDBDocumentClient,
@@ -31,6 +32,7 @@ import { conditionHolds } from './fake-condition.js';
 const ddb = mockClient(DynamoDBDocumentClient);
 const s3 = mockClient(S3Client);
 const kvsClient = mockClient(CloudFrontKeyValueStoreClient);
+const lambda = mockClient(LambdaClient);
 
 const USERS: Record<string, Record<string, unknown>> = {
   owner: { sub: 'sub-owner', name: 'Owner', email: 'owner@x.io' },
@@ -274,7 +276,8 @@ beforeEach(() => {
   ddb.reset();
   s3.reset();
   kvsClient.reset();
-  for (const k of ['PUBLISHER_GROUP', 'MAX_FILES', 'MAX_FILE_BYTES', 'MAX_VERSION_BYTES', 'BASE_URL']) vi.stubEnv(k, '');
+  lambda.reset();
+  for (const k of ['PUBLISHER_GROUP', 'MAX_FILES', 'MAX_FILE_BYTES', 'MAX_VERSION_BYTES', 'BASE_URL', 'PDF_FUNCTION']) vi.stubEnv(k, '');
   decks = new Map();
   versions = [];
   objects = new Map();
@@ -414,6 +417,37 @@ describe('POST /api/v1/decks/{slug}/versions', () => {
     expect(runtime.match(/remarp mobile viewer sha256:/g)).toHaveLength(1);
     expect(runtime).toContain('--mobile-scale');
     expect(objects.get('blobs/' + sha(previous))?.body).toBe(previous);
+  });
+
+  describe('PDF', () => {
+    const queued = () => lambda.commandCalls(InvokeCommand).map((c) => c.args[0].input);
+
+    it('queues the PDF of the published version, again when the request is repeated', async () => {
+      vi.stubEnv('PDF_FUNCTION', 'pdf-fn');
+      vi.mocked(edgeMap.list).mockResolvedValue([{ key: 'acme', value: 'c:hash-a' }]);
+      seedDeck({ slug: 'deck-a', customer: 'acme' });
+      const request = { baseRev: 0, requestId: RID_A, files: deckFiles() };
+      const first = await commit(request);
+      expect(first.statusCode).toBe(201);
+      expect((await commit(request)).statusCode).toBe(200);
+      expect(queued()).toHaveLength(2);
+      for (const input of queued()) {
+        expect(input).toMatchObject({ FunctionName: 'pdf-fn', InvocationType: 'Event' });
+        expect(JSON.parse(String(input.Payload))).toEqual({
+          slug: 'deck-a', vid: first.json.vid, customer: 'acme', entry: 'index.html', title: decks.get('deck-a')!.title,
+        });
+      }
+    });
+
+    it('publishes the deck even when the PDF cannot be queued', async () => {
+      vi.stubEnv('PDF_FUNCTION', 'pdf-fn');
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      onTestFinished(() => error.mockRestore());
+      lambda.on(InvokeCommand).rejects(new Error('throttled'));
+      seedDeck({ slug: 'deck-a' });
+      expect((await commit({ baseRev: 0, requestId: RID_A, files: deckFiles() })).statusCode).toBe(201);
+      expect(error).toHaveBeenCalledWith('pdf not queued', expect.objectContaining({ slug: 'deck-a' }));
+    });
   });
 
   it('commits a version: copies, manifest, records, route, sitemap and catalog', async () => {

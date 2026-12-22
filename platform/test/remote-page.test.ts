@@ -11,7 +11,8 @@ const random = (size: number) => randomBytes(size).toString('base64url');
 // after close to exercise frames already queued in the browser.
 async function phone() {
   const sid = random(16), device = random(16), key = randomBytes(32);
-  const hash = new URLSearchParams({ sid, device, invite: random(32), key: key.toString('base64url') });
+  const pairing = (fields: object = {}) => '#' + new URLSearchParams({
+    sid, device, invite: random(32), key: key.toString('base64url'), ...fields });
   const sent: number[] = [], frames: { seq: number; box: string }[] = [];
   class Socket {
     readyState = 1;
@@ -56,9 +57,13 @@ async function phone() {
     scrollingElement: element('page'),
   };
   const vibrate = vi.fn();
-  const replaceState = vi.fn();
+  const location = { hash: pairing(), pathname: '/relay/', reload: vi.fn() };
+  const replaceState = vi.fn(() => { location.hash = ''; });
+  const page = new EventTarget();
+  // Open a link in this tab. Only the fragment differs, so the browser keeps the document.
+  const open = (hash: string) => { location.hash = hash; page.dispatchEvent(new Event('hashchange')); };
   runInNewContext(script, {
-    location: { hash: '#' + hash, pathname: '/relay/' }, history: { replaceState }, document,
+    location, history: { replaceState }, document, addEventListener: page.addEventListener.bind(page),
     navigator: { userAgent: 'Android', vibrate }, URLSearchParams, TextEncoder, TextDecoder,
     atob, btoa, crypto: webcrypto, setInterval: vi.fn(), setTimeout: vi.fn(), clearTimeout: vi.fn(),
     WebSocket: class { constructor() { return socket; } },
@@ -98,13 +103,38 @@ async function phone() {
     page.scrollTop += scroll;
     card.dispatchEvent(Object.assign(new Event('touchend'), { changedTouches: [{ clientX: 200 + dx, clientY: 300 + dy }] }));
   };
-  return { device, element, buttons, receive, sent, state, tap, commands, swipe, vibrate, replaceState };
+  return { device, element, buttons, receive, sent, state, tap, commands, swipe, vibrate, replaceState, location, pairing, open };
 }
 
 it('clears the pairing fragment without leaving the relay page path', async () => {
   const { replaceState } = await phone();
   expect(replaceState).toHaveBeenCalledTimes(1);
   expect(replaceState).toHaveBeenCalledWith(null, '', '/relay/');
+});
+
+it('loads the next QR code opened in the same tab after the show ended', async () => {
+  const { element, receive, location, pairing, open } = await phone();
+  receive({ op: 'ended' });
+  await vi.waitFor(() => expect(element('banner').textContent).toBe('발표가 끝났습니다.'));
+  const next = pairing({ sid: random(16), device: random(16) });
+  open(next);
+  expect(location.reload).toHaveBeenCalledTimes(1);
+  // The reload reads the new pairing from the address.
+  expect(location.hash).toBe(next);
+});
+
+it('moves a live phone to another QR code but keeps it for its own or an unusable one', async () => {
+  const { element, state, location, pairing, open } = await phone();
+  for (const hash of [pairing(), '#', '#notes', pairing({ sid: 'short' }), pairing({ device: random(16), key: 'short' })]) {
+    open(hash);
+    expect(location.reload).not.toHaveBeenCalled();
+    // Secrets never stay in the address bar.
+    expect(location.hash).toBe('');
+  }
+  state(2);
+  await vi.waitFor(() => expect(element('title').textContent).toBe('Slide 2'));
+  open(pairing({ device: random(16) }));
+  expect(location.reload).toHaveBeenCalledTimes(1);
 });
 
 it.each(['touch', 'mouse'])('rejects %s presses across waiting and reconnect without swallowing the next activation', async pointerType => {

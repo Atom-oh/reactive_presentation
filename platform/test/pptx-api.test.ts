@@ -420,6 +420,8 @@ describe('build and publish', () => {
     const id = await converted();
     const build = await built(id, body);
     expect(await call('ana', 'POST', `${JOBS}/${id}/publish`, { buildId: build })).toMatchObject({ status: 422, json: { code: 'unsafe_output' } });
+    s3.on(HeadObjectCommand).rejects(Object.assign(new Error('gone'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }));
+    expect(await call('ana', 'POST', `${JOBS}/${id}/publish`, { buildId: build })).toMatchObject({ status: 422, json: { code: 'unsafe_output' } });
     expect([deck.created, deck.committed]).toEqual([[], []]);
   });
 });

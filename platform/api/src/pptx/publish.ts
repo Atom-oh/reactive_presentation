@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { CopyObjectCommand, HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
-import { s3 } from '../aws-clients.js';
+import { CopyObjectCommand, HeadObjectCommand, PutObjectCommand, type HeadObjectCommandOutput } from '@aws-sdk/client-s3';
+import { httpStatus, s3 } from '../aws-clients.js';
 import { staleBase } from '../deck-access.js';
 import { createDeck } from '../decks.js';
 import { requiredEnv } from '../env.js';
@@ -33,7 +33,12 @@ async function store(path: string, body: Buffer): Promise<Stored> {
  */
 async function copy(from: string, path: string, expected?: string): Promise<Stored> {
   const source = { Bucket: jobBucket(), Key: from + path };
-  const head = await s3().send(new HeadObjectCommand({ ...source, ChecksumMode: 'ENABLED' }));
+  let head: HeadObjectCommandOutput;
+  try {
+    head = await s3().send(new HeadObjectCommand({ ...source, ChecksumMode: 'ENABLED' }));
+  } catch (error) {
+    throw error instanceof Error && httpStatus(error) === 404 ? unsafe('missing file') : error;
+  }
   const digest = Buffer.from(head.ChecksumSHA256 ?? '', 'base64');
   if (digest.length !== 32 || (head.ChecksumType && head.ChecksumType !== 'FULL_OBJECT')) throw unsafe('checksum');
   if ((head.ContentLength ?? Infinity) > FILE_LIMIT) throw unsafe('file size');

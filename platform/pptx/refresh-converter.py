@@ -46,7 +46,7 @@ def read(clone, commit):
         return subprocess.run(["git", "-C", str(clone), *args], check=True, capture_output=True).stdout
 
     def names(folder):
-        return git("ls-tree", "--name-only", f"{commit}:{folder}").decode().splitlines()
+        return git("ls-tree", "-r", "--name-only", f"{commit}:{folder}").decode().splitlines()
 
     files = {"LICENSE": "LICENSE", "vendor/remarp/scripts/rp_html.py": f"{SKILL}/scripts/rp_html.py",
              **{f"_fw/4.0/{name}": f"{RUNTIME}/{name}" for name in names(RUNTIME)}}

@@ -28,7 +28,7 @@ class ConverterCopy(unittest.TestCase):
 
     def test_a_refresh_brings_modules_and_runtime_files_that_are_new(self):
         with tempfile.TemporaryDirectory() as folder:
-            files = {"LICENSE": "x", f"{refresh.SKILL}/scripts/rp_html.py": "", f"{refresh.RUNTIME}/new.js": "",
+            files = {"LICENSE": "x", f"{refresh.SKILL}/scripts/rp_html.py": "", f"{refresh.RUNTIME}/fonts/new.js": "",
                      f"{refresh.APP}/compile.py": "import json\nimport document_html", f"{refresh.APP}/publish_check.py": "",
                      f"{refresh.APP}/document_html.py": "def draw():\n    from metafile import draw",
                      f"{refresh.APP}/metafile.py": "import compile", f"{refresh.APP}/assist_api.py": ""}
@@ -44,7 +44,7 @@ class ConverterCopy(unittest.TestCase):
             git("add", ".")
             git("commit", "-qm", "x")
             copied = refresh.read(folder, git("rev-parse", "HEAD").strip())
-        self.assertEqual(set(copied), {"LICENSE", "vendor/remarp/scripts/rp_html.py", "_fw/4.0/new.js", "app/compile.py",
+        self.assertEqual(set(copied), {"LICENSE", "vendor/remarp/scripts/rp_html.py", "_fw/4.0/fonts/new.js", "app/compile.py",
                                        "app/publish_check.py", "app/document_html.py", "app/metafile.py"})
 
 

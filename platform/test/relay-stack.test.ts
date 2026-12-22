@@ -287,7 +287,7 @@ describe('relay on the internal ALB', () => {
 
   it('takes the backend only from a known remoteRelayBackend, committed in cdk.json', () => {
     const committed = JSON.parse(readFileSync(new URL('../cdk.json', import.meta.url), 'utf8')).context;
-    expect(committed.remoteRelayBackend).toBe('alb');
+    expect(committed.remoteRelayBackend).toBe('alb-only');
     expect(() => synth({ remoteRelayBackend: undefined })).toThrow(/remoteRelayBackend/);
     expect(() => synth({ remoteRelayBackend: 'ecs' })).toThrow(/gateway, parallel, alb, alb-only/);
     expect(() => synth({ remoteRelayBackend: 'alb', remoteRelayStage: 'paths' })).toThrow(/requires remoteRelayStage urls or enforce/);

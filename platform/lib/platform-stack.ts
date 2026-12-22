@@ -1,5 +1,6 @@
 import { addDeckPdf } from './deck-pdf.js';
 import { addLiveTranslate } from './live-translate.js';
+import { addLiveWhisper } from './live-whisper.js';
 import { addMacInstaller } from './mac-installer.js';
 import { addRemote, type RelayBackend, type RelayStage } from './remote.js';
 import { DEFAULT_PASSWORD_VIEW_DENY, parseDenyList } from '../api/src/password-view.js';
@@ -254,6 +255,9 @@ export class PlatformStack extends Stack {
     api.addToRolePolicy(new iam.PolicyStatement({ actions: ['cognito-idp:ListUsers'], resources: [pool.userPoolArn] }));
     addDeckPdf(this, bucket, decks, baseUrl);
     addLiveTranslate(this, api, this.optionalContext('translationDeny'));
+    const attachWhisper = addLiveWhisper(this, api, {
+      baseUrl, enabled: this.optionalContext('liveWhisper'), secretVersion: this.optionalContext('liveWhisperSecretVersion'),
+    });
     const apiUrl = api.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
 
     const routerSource = readFileSync(file('./edge/router.js'), 'utf8');
@@ -367,6 +371,7 @@ export class PlatformStack extends Stack {
     addMacInstaller(this, distribution, this.optionalContext('macInstallerCommit'), this.optionalContext('macInstallerSha256'));
     // After the installer: CDK numbers origins in order, so existing origin IDs stay put.
     attachRelay?.(distribution);
+    attachWhisper?.(distribution);
 
     Annotations.of(distribution).acknowledgeWarning(
       '@aws-cdk/aws-cloudfront-origins:listBucketSecurityRisk',

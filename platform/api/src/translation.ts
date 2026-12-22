@@ -6,7 +6,8 @@ import { DEFAULT_TRANSLATION_DENY, isAllowed } from './password-view.js';
 import { badRequest, isStringArray, objectBody, type RouteContext, type RouteResult } from './route.js';
 import { CONNECT_SECONDS, transcribeUrl } from './transcribe-url.js';
 import { LANGUAGES, translateText, type Language } from './translate-text.js';
-import { chargeCharacters, closeSession, errorName, openSession, sessionEnded, unavailable, usageOf, USER_LIMITS } from './translation-usage.js';
+import { chargeCharacters, closeSession, errorName, openSession, seconds, sessionEnded, unavailable, usageOf, USER_LIMITS, whisperPlace } from './translation-usage.js';
+import { poolState, whisperPool, type PoolState } from './whisper-pool.js';
 
 const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const PREVIOUS = { count: 2, characters: 300 };
@@ -27,7 +28,14 @@ function fixedPair({ source, target }: Record<string, unknown>): { source: Langu
 
 export async function getTranslation({ caller }: RouteContext): Promise<RouteResult> {
   requireTranslator(caller);
-  return { status: 200, body: { languages: LANGUAGES, auto: ['ko', 'en'], limits: USER_LIMITS, ...(await usageOf(caller.sub)) } };
+  return {
+    status: 200,
+    body: {
+      languages: LANGUAGES, auto: ['ko', 'en'], limits: USER_LIMITS, ...(await usageOf(caller.sub)),
+      // The pool's model is fixed to Korean.
+      ...(whisperPool() ? { whisper: { languages: ['ko'] } } : {}),
+    },
+  };
 }
 
 export async function startTranslation({ caller, body }: RouteContext): Promise<RouteResult> {
@@ -69,6 +77,31 @@ export async function translateSentence({ caller, params, body }: RouteContext):
   await chargeCharacters(caller.sub, params.id, length(text));
   return { status: 200, body: await translateText({ text, source, target, previous }) };
 }
+
+/** Seconds until the app asks again. */
+const WHISPER_RETRY: Record<Exclude<PoolState, 'ready'>, number> = { starting: 5, asleep: 10, busy: 60, unavailable: 300 };
+/** The prepared host needs about 50 seconds, a further one about 9 minutes. */
+const LONG_START = { after: 120, retry: 30 };
+
+async function whisper({ caller, params }: RouteContext, wake: boolean): Promise<RouteResult> {
+  requireTranslator(caller);
+  if (!SESSION_ID.test(params.id)) throw sessionEnded();
+  const pool = whisperPool();
+  if (!pool) return { status: 200, body: { state: 'unavailable', retryAfter: WHISPER_RETRY.unavailable } };
+  const { ahead, since } = await whisperPlace(caller.sub, params.id, wake);
+  const state = await poolState(pool, ahead, wake).catch((e: unknown) => {
+    console.error('whisper pool failed', { error: errorName(e) });
+    throw unavailable(30);
+  });
+  if (state === 'ready') return { status: 200, body: { state, url: pool.url } };
+  const long = state === 'starting' && seconds() - since > LONG_START.after;
+  return { status: 200, body: { state, retryAfter: long ? LONG_START.retry : WHISPER_RETRY[state] } };
+}
+
+/** Takes the user's place and starts a GPU host when none has room. Safe to repeat. */
+export const wakeWhisper = (context: RouteContext) => whisper(context, true);
+/** Only looks: takes no place and starts nothing. */
+export const readyWhisper = (context: RouteContext) => whisper(context, false);
 
 /** 204 for an unknown session too, so the app can repeat it. Open to everybody: it only frees the caller's own. */
 export async function endTranslation({ caller, params }: RouteContext): Promise<RouteResult> {

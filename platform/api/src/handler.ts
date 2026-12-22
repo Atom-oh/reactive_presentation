@@ -18,7 +18,7 @@ import { customerLibrary } from './customer-library.js';
 import { edgeMap } from './edge-map.js';
 import { HttpError } from './http-error.js';
 import type { Deps, Route } from './route.js';
-import { endTranslation, getTranslation, startTranslation, translateSentence } from './translation.js';
+import { endTranslation, getTranslation, readyWhisper, startTranslation, translateSentence, wakeWhisper } from './translation.js';
 import { commitVersion, publishStatic, requestAdminUploads, requestUploads } from './versions.js';
 
 /** The Function URL (payload v2) fields the API reads. */
@@ -72,6 +72,8 @@ export const routes: Route[] = [
   { method: 'GET', path: '/api/v1/translation', run: getTranslation },
   { method: 'POST', path: '/api/v1/translation/sessions', run: startTranslation },
   { method: 'POST', path: '/api/v1/translation/sessions/{id}/translate', run: translateSentence },
+  { method: 'POST', path: '/api/v1/translation/sessions/{id}/whisper', run: wakeWhisper },
+  { method: 'GET', path: '/api/v1/translation/sessions/{id}/whisper', run: readyWhisper },
   { method: 'DELETE', path: '/api/v1/translation/sessions/{id}', run: endTranslation },
 ];
 

@@ -25,7 +25,8 @@ const KEEP_SECONDS = 3 * DAY;
 /** Every sentence of every user updates the service's item. 20 calls at the same instant got through with this. */
 const ATTEMPTS = 12;
 
-type OpenSession = { startedAt: number; endsAt: number };
+/** `whisperAt`: since when the session holds its user's Whisper place. */
+type OpenSession = { startedAt: number; endsAt: number; whisperAt?: number };
 /** Counters only, for one user or for the service: no text, language or URL. */
 type Usage = {
   id: string;
@@ -74,7 +75,7 @@ async function read(id: string, now: number): Promise<Usage> {
 const running = (usage: Usage, now: number) =>
   Object.entries(usage.open)
     .filter(([, s]) => s.endsAt > now)
-    .map(([id, s]) => ({ id, ...s }))
+    .map(([id, { startedAt, endsAt }]) => ({ id, startedAt, endsAt }))
     .sort((a, b) => a.startedAt - b.startedAt);
 
 /** What a session reserved today and has not used yet. */
@@ -164,6 +165,30 @@ export async function chargeCharacters(sub: string, sid: string, characters: num
     user.chars += charge;
     service.chars += charge;
   });
+}
+
+/**
+ * The session's turn for Whisper: how many other users asked before, and since when this one waits. With `take` the
+ * session gets its user's only place; it moves there from the user's other session and keeps its turn. The place ends
+ * with the session.
+ */
+export async function whisperPlace(sub: string, sid: string, take: boolean): Promise<{ ahead: number; since: number }> {
+  const now = seconds();
+  let place = { ahead: 0, since: now };
+  await change(sub, now, (user, service) => {
+    const session = user.open[sid];
+    if (!session || session.endsAt <= now) throw sessionEnded();
+    const since = Math.min(now, ...Object.values(user.open).flatMap((s) => s.whisperAt ?? []));
+    const ahead = Object.entries(service.open).filter(([id, { endsAt, whisperAt }]) =>
+      !user.open[id] && endsAt > now && whisperAt !== undefined && (whisperAt < since || (whisperAt === since && id < sid))).length;
+    place = { ahead, since };
+    if (!take || session.whisperAt !== undefined) return false;
+    for (const { open } of [user, service]) {
+      for (const id of Object.keys(user.open)) if (open[id]) delete open[id].whisperAt;
+      if (open[sid]) open[sid].whisperAt = since;
+    }
+  });
+  return place;
 }
 
 /** Gives the unused seconds back. The start stays counted: its URL may have been used. */

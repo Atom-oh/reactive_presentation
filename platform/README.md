@@ -793,9 +793,9 @@ Checks after the first deployment:
 
 ### PPTX upload and conversion (off by default)
 
-A signed-in publisher uploads a PPTX on the dashboard, compares every converted slide with the original, may show single slides as the original's picture, and publishes. No AI takes part. The page itself comes with the pull request after this one; leave the switch off until then. The converter is `pptx/` (see `pptx/README.md`), the API `api/src/pptx/`, the infrastructure `lib/pptx-import.ts`.
+A signed-in publisher uploads a PPTX on the dashboard, compares every converted slide with the original, may show single slides as the original's picture, and publishes. No AI takes part. The converter is `pptx/` (see `pptx/README.md`), the API `api/src/pptx/`, the page `lib/dashboard-pptx/`, the infrastructure `lib/pptx-import.ts`.
 
-The switch is `pptxImport` in `cdk.json`. While it is `"false"` the synthesized template is the one without this feature.
+The switch is `pptxImport` in `cdk.json`. While it is `"false"` the synthesized template is the one without this feature, and the dashboard has neither the page nor the link to it.
 
 1. The API takes the file in 4 MiB pieces (`/api/v1/pptx/jobs`, its own Lambda function behind CloudFront with IAM auth and OAC) and starts the converter, a container-image function of 5120 MB that runs for up to 15 minutes.
 2. The converter runs in `fsi-demo-vpc`'s two isolated subnets, looked up by Name tag. They have no route to the internet, and its security group opens nothing but S3 through the gateway endpoint. That endpoint is shared and has no policy for this feature, so code that broke out of the sandbox could still send its own job's files to a bucket of another account. Its role can only write logs; each call brings one-hour credentials for one job's folder, and Lambda tenant isolation gives every job its own environment.
@@ -807,14 +807,14 @@ Retention: a job stops answering three days after its upload, and an hourly func
 
 Limits: 96 MB per file, 300 slides, 40 uploads, 20 conversions and 100 builds per user and day, two running conversions or builds per user and three in total. The last one is reserved concurrency and is taken from the account's quota.
 
-Cost: nothing runs while idle. A conversion took 13 to 123 seconds for decks of 21 to 178 slides, below one US cent each. The image is 1.6 GB in ECR, about $0.15 a month.
+Cost: nothing runs while idle. In a container on a workstation with this function's memory and number of CPUs, real decks with 21 to 217 slides took 7 to 185 seconds; Lambda's CPUs may be slower. That is below 1.5 US cents each. The image is 1.6 GB in ECR, about $0.15 a month.
 
 To turn it on:
 
 1. Docker with `linux/arm64` has to work on the deploying machine; the first build downloads about 1 GB. The deploying identity needs the CDK lookup role for the VPC and the S3 prefix list.
 2. Check that the account has three concurrent executions to spare: `aws lambda get-account-settings --query AccountLimit.UnreservedConcurrentExecutions` must stay at 100 or more after them.
 3. Set `"pptxImport": "true"` in `cdk.json`, then follow [Deploy](#deploy) with the usual context. Expect only additions in the diff, except the distribution and the Lambda permissions of its origins: the new behavior comes before `/api/*`, so CDK numbers that origin anew.
-4. Convert one small deck. If the log of `PptxConverterName` says that the socket filter was refused, Lambda's kernel does not allow the sandbox: every job fails, nothing runs without it. Turn the switch off again.
+4. Convert, publish and delete one small deck: publishing also relies on the checksums S3 reports, which the tests only imitate. If the log of `PptxConverterName` says that the socket filter was refused, Lambda's kernel does not allow the sandbox: every job fails, nothing runs without it. Turn the switch off again.
 
 Turning it off removes the functions, the network interfaces (Lambda can take 20 minutes) and the jobs table. The private bucket stays, and its lifecycle rule empties it. Published decks are not affected.
 

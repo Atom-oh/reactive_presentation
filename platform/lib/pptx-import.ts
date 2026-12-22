@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CfnOutput, Duration, IgnoreMode, RemovalPolicy, Size, Stack } from 'aws-cdk-lib';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
@@ -12,6 +13,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { DynamoEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import { LogLevel, NodejsFunction, type NodejsFunctionProps } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 import type { Construct } from 'constructs';
 import { RELAY_VPC_NAME } from './relay-service.js';
 
@@ -24,6 +26,18 @@ export function pptxImportEnabled(value: string | undefined): boolean {
   if (value !== undefined && value !== 'true' && value !== 'false') throw new Error('CDK context "pptxImport" must be true or false');
   return value === 'true';
 }
+
+/** The dashboard's front page with a way to the upload page. */
+export function dashboardWithPptx(): string {
+  const before = '<button class="primary" id="create">';
+  const parts = readFileSync(file('./dashboard/index.html'), 'utf8').split(before);
+  if (parts.length !== 2) throw new Error('dashboard/index.html: no place for the PPTX link');
+  return parts.join('<a class="button" href="pptx.html">PPTX 올리기</a>\n          ' + before);
+}
+
+/** The page's files, for the deployment that holds the dashboard. A later source replaces a file of an earlier one. */
+export const pptxPage = (enabled: boolean): s3deploy.ISource[] => (enabled
+  ? [s3deploy.Source.asset(file('./dashboard-pptx')), s3deploy.Source.data('index.html', dashboardWithPptx())] : []);
 
 type Options = {
   bucket: s3.IBucket;

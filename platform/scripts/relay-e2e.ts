@@ -10,7 +10,9 @@
  *   next command, then waits for the task to be stopped (aws ecs stop-task, by hand) and checks
  *   both sockets reconnect and commands flow again. Then deletes the room and expects `ended`.
  * browser: plays only the Mac and prints the phone URL for a real browser. Sends the waiting
- *   state, then the live state 20 s later, and logs the decrypted commands.
+ *   state, then the live state 20 s later, and logs the decrypted commands. After `next` it ends
+ *   the room, then writes the URL of a second room: open that one in the SAME tab. The page must
+ *   load again and pair, and its `next` must arrive.
  * Prints no tokens, keys or headers; the phone URL is written only to RELAY_URL_FILE.
  */
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
@@ -39,8 +41,11 @@ const check = (name: string, ok: boolean, detail: Record<string, unknown> = {}) 
   if (!ok) process.exitCode = 1;
 };
 
-const sid = b64(randomBytes(16)), hostToken = b64(randomBytes(32));
-const device = b64(randomBytes(16)), invite = b64(randomBytes(32)), key = randomBytes(32);
+const secrets = () => ({
+  sid: b64(randomBytes(16)), hostToken: b64(randomBytes(32)),
+  device: b64(randomBytes(16)), invite: b64(randomBytes(32)), key: randomBytes(32),
+});
+let { sid, hostToken, device, invite, key } = secrets();
 const phoneToken = b64(randomBytes(32));
 const aad = (direction: 'p2m' | 'm2p', seq: number) => Buffer.from(['remarp1', sid, device, direction, seq].join('|'));
 function seal(direction: 'p2m' | 'm2p', seq: number, message: object) {
@@ -160,13 +165,17 @@ async function directAlb() {
   }
 }
 
-async function main() {
+async function seedRoom() {
   const second = Math.floor(Date.now() / 1000);
   await dynamo().send(new PutCommand({ TableName: table, Item: {
     id: sid, owner: 'relay-e2e', hostHash: digest(hostToken), devices: {}, expiresAt: second + 3600,
     version: 0, second, count: 0,
   } }));
   log('room seeded');
+}
+
+async function main() {
+  await seedRoom();
   await edgeChecks();
   await directAlb();
   if (mode === 'node') await viewerLimit();
@@ -189,8 +198,9 @@ async function main() {
   let phase = 'waiting';
 
   if (mode === 'browser') {
-    const url = `https://${domain}/relay/#sid=${sid}&device=${device}&invite=${invite}&key=${b64(key)}`;
-    writeFileSync(process.env.RELAY_URL_FILE ?? `${process.env.HOME}/.tmp/relay-alb/phone-url.txt`, url, { mode: 0o600 });
+    const writeUrl = () => writeFileSync(process.env.RELAY_URL_FILE ?? `${process.env.HOME}/.tmp/relay-alb/phone-url.txt`,
+      `https://${domain}/relay/#sid=${sid}&device=${device}&invite=${invite}&key=${b64(key)}`, { mode: 0o600 });
+    writeUrl();
     log('phone URL written; open it in a browser');
     mac.ws.on('message', d => onHostData(JSON.parse(String(d))));
     await mac.next('joined', 300_000);
@@ -201,6 +211,23 @@ async function main() {
     log('live state sent');
     for (let i = 0; i < 120 && !commands.includes('next'); i++) await sleep(1000);
     check('browser next command delivered', commands.includes('next'), { commands });
+
+    // The talk ends, then the next QR code opens in the same tab: only the fragment differs.
+    await dynamo().send(new DeleteCommand({ TableName: table, Key: { id: sid } }));
+    await mac.next('ended', 30_000);
+    ({ sid, hostToken, device, invite, key } = secrets());
+    m2p = 0;
+    commands.length = 0;
+    await seedRoom();
+    ({ mac } = await host());
+    mac.send({ op: 'invite', device, hash: digest(invite) });
+    await mac.next('invited');
+    mac.ws.on('message', d => onHostData(JSON.parse(String(d))));
+    writeUrl();
+    log('second phone URL written; open it in the same tab');
+    await mac.next('joined', 60_000);
+    for (let i = 0; i < 60 && !commands.includes('next'); i++) await sleep(1000);
+    check('new QR code in the same tab pairs again after ended', commands.includes('next'), { commands });
   } else {
     let { p } = await phone(true);
     check('phone ready, host joined', (await mac.next('joined')).device === device);

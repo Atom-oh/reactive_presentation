@@ -1,12 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomBytes } from 'node:crypto';
-import { ApiGatewayManagementApiClient, PostToConnectionCommand } from '@aws-sdk/client-apigatewaymanagementapi';
+import { ApiGatewayManagementApiClient, DeleteConnectionCommand, PostToConnectionCommand } from '@aws-sdk/client-apigatewaymanagementapi';
 import { TransactionCanceledException } from '@aws-sdk/client-dynamodb';
 import { DeleteCommand, GetCommand, PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { canPublishAtAll } from './auth.js';
 import { forbidden } from './deck-access.js';
 import { dynamo } from './aws-clients.js';
 import { HttpError } from './http-error.js';
+import { metric } from './relay-metrics.js';
 import type { RouteContext } from './route.js';
 
 type Device = {
@@ -28,7 +29,10 @@ type Session = {
   version: number;
   second: number;
   count: number;
+  /** The backend of the newest login: where CloudFront sends new sockets now. */
+  via?: Backend;
 };
+type Backend = 'container' | 'gateway';
 type Frame = Record<string, unknown>;
 type Delivery = [string | undefined, Frame];
 const id = (s: unknown): s is string => typeof s === 'string' && /^[\w-]{22}$/.test(s);
@@ -59,6 +63,23 @@ export async function deliver(to: string | undefined, message: Frame): Promise<b
     return error instanceof Error && error.name === 'GoneException' ? false : 'service';
   }
 }
+
+const backendOf = (connection: string): Backend =>
+  connection.startsWith(CONTAINER_CONNECTION_PREFIX) ? 'container' : 'gateway';
+
+/** Closes a gateway socket. A failure is harmless: the client gets no pong and reconnects itself. */
+async function dropGateway(connection: string) {
+  if (!process.env.REMOTE_CALLBACK) return;
+  gateway ??= new ApiGatewayManagementApiClient({ endpoint: process.env.REMOTE_CALLBACK });
+  await gateway.send(new DeleteConnectionCommand({ ConnectionId: connection })).catch(() => undefined);
+}
+
+export type RelayHooks = {
+  /** Asked before a login commits. False refuses it with `capacity`. */
+  admit?: (owner: string) => boolean;
+  /** Closes the sender's socket so that it reconnects. */
+  drop?: (connection: string) => unknown;
+};
 
 export async function createSession({ caller }: RouteContext) {
   if (!table()) throw new HttpError(503, 'relay_disabled');
@@ -196,7 +217,7 @@ function transition(room: Session, connection: string, m: Frame, second: number)
 
 // Commit membership and replay counters before delivery. A stale socket cannot
 // act after replacement, even if API Gateway misses its disconnect callback.
-export async function relay(connection: string, frame: Frame, send = deliver) {
+export async function relay(connection: string, frame: Frame, send = deliver, { admit, drop = dropGateway }: RelayHooks = {}) {
   const fail = (reason: Failure) => send(connection, relayError(frame, reason));
   const login = frame.op === 'host' || frame.op === 'phone';
   const binding = 'socket:' + connection;
@@ -212,12 +233,25 @@ export async function relay(connection: string, frame: Frame, send = deliver) {
     // with thumbnail chunks for the room's conditional write.
     if (frame.op === 'ping') {
       const current = room.host === connection || Object.values(room.devices).some(d => d.connection === connection);
-      return current ? send(connection, { op: 'pong' }) : fail('auth');
+      if (!current) return fail('auth');
+      // A switch between the backends can leave one peer behind, and neither backend can reach
+      // the other's sockets. The newest login shows where new sockets go: close a socket on the
+      // other backend, and its client reopens it there with the same credentials.
+      if (room.via && room.via !== backendOf(connection)) {
+        metric('SplitMoved', { From: backendOf(connection) });
+        await drop(connection);
+        return true;
+      }
+      return send(connection, { op: 'pong' });
     }
     // Validate against the read snapshot first. The conditional write below
     // commits changes only for admitted requests, and retries use a fresh copy.
     const deliveries = transition(room, connection, frame, second);
     if (typeof deliveries === 'string') return fail(deliveries);
+    if (login) {
+      if (admit && !admit(room.owner)) return fail('capacity');
+      room.via = backendOf(connection);
+    }
     if (room.second !== second) {
       room.second = second;
       room.count = 0;

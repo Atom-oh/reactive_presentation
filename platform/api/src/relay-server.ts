@@ -6,6 +6,7 @@ import { BatchGetCommand } from '@aws-sdk/lib-dynamodb';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { dynamo } from './aws-clients.js';
 import { admitConnect } from './remote-edge.js';
+import { errorName, metric } from './relay-metrics.js';
 import { handler as page } from './remote-page.js';
 import { CONTAINER_CONNECTION_PREFIX, relay, relayError } from './remote.js';
 
@@ -52,6 +53,12 @@ export type RelayServerOptions = {
   maxUnboundPerViewer?: number;
   /** Unsent bytes a peer may leave behind before it is dropped as stalled. */
   maxBufferedBytes?: number;
+  /** Unsent bytes across the task before peers with a backlog are dropped. */
+  maxBufferedTotal?: number;
+  /** Logged-in sockets of one account (the owner of the rooms), phones included. */
+  maxPerAccount?: number;
+  /** How long a client has to close a socket the relay is done with (replaced, revoked, ended). */
+  releaseMs?: number;
 };
 
 type Frame = Record<string, unknown>;
@@ -70,6 +77,9 @@ type Connection = {
   closed: boolean;
   role?: 'host' | 'phone';
   viewer?: string;
+  /** The account whose room it logged in to. */
+  owner?: string;
+  releaseTimer?: NodeJS.Timeout;
   authTimer?: NodeJS.Timeout;
 };
 
@@ -124,7 +134,8 @@ export function createRelayServer(options: RelayServerOptions = {}) {
     maxConnections = 1000, authDeadlineMs = 10_000, heartbeatMs = 30_000, sweepMs = 10_000,
     frameRate = 40, frameBurst = 80, maxInFlight = 256,
     maxPending = 80, maxPendingBytes = 64 * 1024 * 1024,
-    maxUnboundPerViewer = 50, maxBufferedBytes = 4 * 1024 * 1024,
+    maxUnboundPerViewer = 50, maxBufferedBytes = 4 * 1024 * 1024, maxBufferedTotal = 128 * 1024 * 1024,
+    maxPerAccount = 100, releaseMs = 5000,
   } = options;
   const connections = new Map<string, Connection>();
   const disconnects = new Set<Promise<unknown>>();
@@ -133,12 +144,37 @@ export function createRelayServer(options: RelayServerOptions = {}) {
   let closing = false;
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD_BYTES, perMessageDeflate: false });
 
+  function stalled(c: Connection) {
+    const mine = c.ws.bufferedAmount;
+    if (mine > maxBufferedBytes) return true;
+    // Sum all peers only for one that has a backlog itself.
+    if (mine <= 64 * 1024) return false;
+    let total = 0;
+    for (const other of connections.values()) total += other.ws.bufferedAmount;
+    return total > maxBufferedTotal;
+  }
+
+  // The client closes these sockets itself. One that does not must not keep its slot.
+  function release(c: Connection) {
+    c.sid = undefined;
+    c.releaseTimer ??= setTimeout(() => c.ws.close(1000), releaseMs);
+  }
+
+  // Counts the sockets of an account at login, the ones still closing included.
+  function admit(c: Connection, owner: string) {
+    let open = 0;
+    for (const other of connections.values()) if (other !== c && other.owner === owner) open++;
+    if (open >= maxPerAccount) return false;
+    c.owner = owner;
+    return true;
+  }
+
   // PostToConnection for this task: true when queued on an open local socket, false when gone.
   // A socket on another backend (API Gateway ID) or a task that restarted is gone as well.
   function deliverLocal(to: string | undefined, message: Frame): boolean {
     const c = to ? connections.get(to) : undefined;
     if (!c || c.ws.readyState !== WebSocket.OPEN) return false;
-    if (c.ws.bufferedAmount > maxBufferedBytes) {
+    if (stalled(c)) {
       // The peer stopped reading. Its close handler runs the disconnect; it can reconnect.
       c.ws.terminate();
       return false;
@@ -160,9 +196,11 @@ export function createRelayServer(options: RelayServerOptions = {}) {
           target.sid = frame.sid;
           clearTimeout(target.authTimer);
         }
-        if (message.op === 'replaced' || message.op === 'ended') target.sid = undefined;
       }
-      return deliverLocal(to, message);
+      const sent = deliverLocal(to, message);
+      // `revoked` also answers the Mac that asked for it: that socket stays.
+      if (target && (message.op === 'replaced' || message.op === 'ended' || (message.op === 'revoked' && target !== from))) release(target);
+      return sent;
     };
   }
 
@@ -189,9 +227,12 @@ export function createRelayServer(options: RelayServerOptions = {}) {
     }
     inFlight++;
     try {
-      await relay(c.id, frame, sender(c, frame));
-    } catch {
+      await relay(c.id, frame, sender(c, frame), {
+        admit: owner => admit(c, owner), drop: () => c.ws.close(1012, 'moved'),
+      });
+    } catch (error) {
       // Never log frames, credentials or SDK exception details.
+      metric('Fault', { Where: 'relay', Name: errorName(error) });
       deliverLocal(c.id, relayError(frame, 'service'));
     } finally {
       inFlight--;
@@ -237,21 +278,29 @@ export function createRelayServer(options: RelayServerOptions = {}) {
     ws.on('error', () => ws.terminate());
     ws.on('close', () => {
       clearTimeout(c.authTimer);
+      clearTimeout(c.releaseTimer);
       connections.delete(c.id);
       c.closed = true;
       // $disconnect: the same relay call the Lambda made, after this socket's pending frames.
       // Whether it is bound is known only then: a login may still be committing.
       const done = c.queue.then(() => c.bound ? relay(c.id, { op: 'disconnect' }, async (to, message) =>
-        to === c.id ? true : deliverLocal(to, message)) : undefined).catch(() => undefined);
+        to === c.id ? true : deliverLocal(to, message)) : undefined)
+        .catch(error => metric('Fault', { Where: 'disconnect', Name: errorName(error) }));
       disconnects.add(done);
       void done.finally(() => disconnects.delete(done));
     });
   }
 
+  function full() {
+    if (connections.size < maxConnections) return false;
+    metric('ConnectFailed', { Reason: 'capacity' });
+    return true;
+  }
+
   async function onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
     socket.on('error', () => socket.destroy());
     if (pathOf(req) !== SOCKET_PATH) return reject(socket, 404);
-    if (closing || connections.size >= maxConnections) return reject(socket, 503);
+    if (closing || full()) return reject(socket, 503);
     let status: number;
     try {
       // Enforced: the ALB is reachable only from CloudFront, which always sends the header.
@@ -259,10 +308,11 @@ export function createRelayServer(options: RelayServerOptions = {}) {
     } catch {
       status = 503;
     }
+    if (status === 503) metric('ConnectFailed', { Reason: 'secret' });
     if (status !== 200) return reject(socket, status);
     // Checked again: other upgrades, or SIGTERM, may have passed while the secret was read.
     const viewer = viewerNetwork(single(req.headers)[VIEWER_HEADER]);
-    if (closing || connections.size >= maxConnections || viewerFull(viewer)) return reject(socket, 503);
+    if (closing || full() || viewerFull(viewer)) return reject(socket, 503);
     wss.handleUpgrade(req, socket, head, ws => onConnection(ws, viewer));
   }
 
@@ -306,26 +356,34 @@ export function createRelayServer(options: RelayServerOptions = {}) {
       try {
         const table = process.env.REMOTE_TABLE!;
         const result = await dynamo().send(new BatchGetCommand({ RequestItems: {
-          [table]: { Keys: chunk.map(id => ({ id })), ConsistentRead: true, ProjectionExpression: 'id' },
+          [table]: { Keys: chunk.map(id => ({ id })), ConsistentRead: true, ProjectionExpression: 'id, expiresAt' },
         } }));
-        found = new Set((result.Responses?.[table] ?? []).map(item => String(item.id)));
+        const items = result.Responses?.[table] ?? [];
+        found = new Set(items.map(item => String(item.id)));
+        // Both clients stop at the expiry on their own clock. Free the sockets they leave.
+        const second = Date.now() / 1000;
+        for (const { id } of items.filter(item => Number(item.expiresAt) <= second)) {
+          for (const c of connections.values()) if (c.sid === id) release(c);
+        }
         unprocessed = new Set((result.UnprocessedKeys?.[table]?.Keys ?? []).map(key => String(key.id)));
-      } catch {
+      } catch (error) {
+        metric('Fault', { Where: 'sweep', Name: errorName(error) });
         continue;
       }
       for (const sid of chunk) {
         if (found.has(sid) || unprocessed.has(sid)) continue;
         for (const c of connections.values()) {
           if (c.sid !== sid) continue;
-          c.sid = undefined;
           deliverLocal(c.id, { op: 'ended' });
+          release(c);
         }
       }
     }
   }
 
   const server: Server = createServer((req, res) => {
-    onRequest(req, res).catch(() => {
+    onRequest(req, res).catch(error => {
+      metric('Fault', { Where: 'page', Name: errorName(error) });
       if (!res.headersSent) res.writeHead(503, { 'Content-Length': '0' });
       res.end();
     });

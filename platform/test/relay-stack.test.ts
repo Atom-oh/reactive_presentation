@@ -122,7 +122,7 @@ function assertPolicy(t: Template) {
   const [, listener] = one(t, 'AWS::ElasticLoadBalancingV2::Listener');
   expect(listener.Properties).toMatchObject({ Port: 80, Protocol: 'HTTP' });
   expect(listener.Properties.DefaultActions[0]).toMatchObject({ Type: 'fixed-response', FixedResponseConfig: { StatusCode: '404' } });
-  const [, rule] = one(t, 'AWS::ElasticLoadBalancingV2::ListenerRule');
+  const [, rule] = one(t, 'AWS::ElasticLoadBalancingV2::ListenerRule', 'RemoteRelayService');
   expect(rule.Properties.Conditions).toEqual([{ Field: 'path-pattern', PathPatternConfig: { Values: ['/relay/', '/relay/ws'] } }]);
   return { alb, service };
 }
@@ -146,11 +146,11 @@ describe('relay on the internal ALB', () => {
     for (const t of [parallel, alb, only]) assertPolicy(t);
   });
 
-  it('runs one ARM64 task, stopped before its replacement starts, with health check and timeouts', () => {
+  it('runs one ARM64 task, kept until its replacement is healthy, with health check and timeouts', () => {
     const { alb: lb, service } = assertPolicy(parallel);
     expect(service.Properties).toMatchObject({
       DesiredCount: 1, LaunchType: 'FARGATE',
-      DeploymentConfiguration: { MinimumHealthyPercent: 0, MaximumPercent: 100,
+      DeploymentConfiguration: { MinimumHealthyPercent: 100, MaximumPercent: 200,
         DeploymentCircuitBreaker: { Enable: true, Rollback: true } },
       HealthCheckGracePeriodSeconds: 30,
     });
@@ -160,10 +160,10 @@ describe('relay on the internal ALB', () => {
     ]));
     const [, tg] = one(parallel, 'AWS::ElasticLoadBalancingV2::TargetGroup');
     expect(tg.Properties).toMatchObject({
-      TargetType: 'ip', Port: 8080, Protocol: 'HTTP', HealthCheckPath: '/healthz', HealthCheckIntervalSeconds: 10,
+      TargetType: 'ip', Port: 8080, Protocol: 'HTTP', HealthCheckPath: '/healthz', HealthCheckIntervalSeconds: 5,
       Matcher: { HttpCode: '200' },
     });
-    expect(tg.Properties.TargetGroupAttributes).toContainEqual({ Key: 'deregistration_delay.timeout_seconds', Value: '10' });
+    expect(tg.Properties.TargetGroupAttributes).toContainEqual({ Key: 'deregistration_delay.timeout_seconds', Value: '5' });
     const [, task] = one(parallel, 'AWS::ECS::TaskDefinition');
     expect(task.Properties).toMatchObject({
       Cpu: '256', Memory: '512', NetworkMode: 'awsvpc', RequiresCompatibilities: ['FARGATE'],
@@ -204,7 +204,7 @@ describe('relay on the internal ALB', () => {
     expect(behavior(alb, '/relay/ws').b.Compress).toBe(false);
     expect(behavior(alb, '/relay/ws').b.OriginRequestPolicyId).toBeDefined();
     // The per-viewer limit needs the viewer address. The gateway policy stays as it is in production.
-    const forwarded = (t: Template) => one(t, 'AWS::CloudFront::OriginRequestPolicy', 'RelaySocketRequestPolicy')[1]
+    const forwarded = (t: Template) => one(t, 'AWS::CloudFront::OriginRequestPolicy', 'Relay')[1]
       .Properties.OriginRequestPolicyConfig.HeadersConfig.Headers;
     expect(forwarded(alb)).toEqual([...forwarded(gateway), 'CloudFront-Viewer-Address']);
     // Nothing in CloudFront points at API Gateway or the Function URL any more.
@@ -212,18 +212,50 @@ describe('relay on the internal ALB', () => {
     expect(of(alb, 'AWS::CloudFront::OriginAccessControl').filter(([id]) => id.includes('Relay') || id.includes('RemotePage'))).toHaveLength(0);
     const pagePermissions = (t: Template) => of(t, 'AWS::Lambda::Permission')
       .filter(([, r]) => r.Properties.Principal === 'cloudfront.amazonaws.com' && JSON.stringify(r.Properties.FunctionName).includes('RemotePage'));
-    expect(pagePermissions(gateway).length).toBeGreaterThan(0);
-    expect(pagePermissions(alb)).toHaveLength(0);
+    // The page stays invokable by this distribution only, so a rollback serves it at once.
+    expect(pagePermissions(gateway)).toHaveLength(2);
+    expect(pagePermissions(alb).map(([id]) => id)).toEqual(['RelayPageEdgeUrl', 'RelayPageEdgeInvoke']);
+    for (const [id, r] of pagePermissions(alb)) {
+      expect(r).toEqual(resources(parallel)[id]);
+      expect(JSON.stringify(r.Properties.SourceArn)).toContain('distribution/');
+    }
     expect(of(alb, 'AWS::ApiGatewayV2::Api')).toHaveLength(2);
+  });
+
+  it('never changes a CloudFront Function or policy in place between stages, so a switch cannot break new sockets', () => {
+    const stages = [gateway, parallel, alb, only];
+    for (const type of ['AWS::CloudFront::Function', 'AWS::CloudFront::OriginRequestPolicy']) {
+      for (const a of stages) for (const b of stages) {
+        for (const [id, r] of of(a, type)) if (resources(b)[id]) expect(resources(b)[id], id).toEqual(r);
+      }
+    }
+    const routes = (t: Template) => of(t, 'AWS::CloudFront::Function').map(([id]) => id).filter(id => id.startsWith('Relay'));
+    expect(routes(parallel)).toHaveLength(2);
+    expect(routes(alb).filter(id => routes(parallel).includes(id))).toEqual([]);
+  });
+
+  it('alarms on a missing task or target, 5xx, refused sockets, faults and memory, to a topic when one is given', () => {
+    const alarms = Object.fromEntries(of(parallel, 'AWS::CloudWatch::Alarm').map(([, r]) =>
+      [r.Properties.MetricName + '/' + (r.Properties.Statistic ?? r.Properties.ExtendedStatistic), r.Properties]));
+    expect(Object.keys(alarms).sort()).toEqual(['CPUUtilization/SampleCount', 'ConnectFailed/Sum', 'Fault/Sum', 'HTTPCode_ELB_5XX_Count/Sum',
+      'HTTPCode_Target_5XX_Count/Sum', 'HealthyHostCount/Minimum', 'MemoryUtilization/Maximum', 'UnHealthyHostCount/Maximum']);
+    for (const name of ['CPUUtilization/SampleCount', 'HealthyHostCount/Minimum']) {
+      expect(alarms[name]).toMatchObject({ TreatMissingData: 'breaching', ComparisonOperator: 'LessThanThreshold', Threshold: 1 });
+    }
+    expect(alarms['ConnectFailed/Sum'].Dimensions).toEqual([{ Name: 'Stack', Value: 'Test' }]);
+    expect(alarms['Fault/Sum'].AlarmActions).toBeUndefined();
+    const topic = 'arn:aws:sns:ap-northeast-2:111111111111:ops';
+    const wired = synth({ remoteRelayBackend: 'alb-only', remoteRelayAlarmTopicArn: topic });
+    for (const [, r] of of(wired, 'AWS::CloudWatch::Alarm')) expect(r.Properties).toMatchObject({ AlarmActions: [topic], OKActions: [topic] });
   });
 
   it('refuses every URI but the exact relay paths at the edge, without rewriting them', () => {
     const code = (name: string) => one(alb, 'AWS::CloudFront::Function', name)[1].Properties.FunctionCode as string;
     const run = (source: string, uri: string) => new Function(`${source}; return handler({ request: { uri: ${JSON.stringify(uri)} } });`)();
-    expect(run(code('RelaySocketRoute'), '/relay/ws')).toEqual({ uri: '/relay/ws' });
-    expect(run(code('RelayPageRoute'), '/relay/')).toEqual({ uri: '/relay/' });
-    for (const uri of ['/relay/ws/', '/relay/%77s', '/relay//ws', '/healthz']) expect(run(code('RelaySocketRoute'), uri).statusCode).toBe(404);
-    for (const uri of ['/relay/index.html', '/relay/healthz']) expect(run(code('RelayPageRoute'), uri).statusCode).toBe(404);
+    expect(run(code('RelayAlbSocketRoute'), '/relay/ws')).toEqual({ uri: '/relay/ws' });
+    expect(run(code('RelayAlbPageRoute'), '/relay/')).toEqual({ uri: '/relay/' });
+    for (const uri of ['/relay/ws/', '/relay/%77s', '/relay//ws', '/healthz']) expect(run(code('RelayAlbSocketRoute'), uri).statusCode).toBe(404);
+    for (const uri of ['/relay/index.html', '/relay/healthz']) expect(run(code('RelayAlbPageRoute'), uri).statusCode).toBe(404);
   });
 
   it('alb-only removes the WebSocket API, the phone API, both Lambdas and the Function URL, and keeps the data', () => {
@@ -265,6 +297,20 @@ describe('relay on the internal ALB', () => {
 });
 
 describe('temporary test stack', () => {
+  it('switches between a stand-in on the internal ALB and the container with the production functions, with nothing public', () => {
+    const at = (backend: 'parallel' | 'alb') => Template.fromStack(new RelayTestStack(app(LOOKUPS), 'RemarpRelayAlbTest', {
+      backend, env: { account: ACCOUNT, region: REGION } }));
+    const before = at('parallel'), after = at('alb');
+    for (const t of [before, after]) {
+      assertPolicy(t);
+      for (const type of ['AWS::ApiGatewayV2::Api', 'AWS::Lambda::Url', 'AWS::Lambda::Function']) expect(of(t, type)).toHaveLength(0);
+    }
+    const production = synth({ remoteRelayBackend: 'parallel' });
+    const code = (t: Template, id: string) => one(t, 'AWS::CloudFront::Function', id)[1].Properties.FunctionCode;
+    for (const id of ['RelayPageRoute', 'RelaySocketRoute']) expect(code(before, id)).toBe(code(production, id));
+    expect(of(after, 'AWS::CloudFront::Function').map(([id]) => id).filter(id => /^Relay(Page|Socket)Route/.test(id))).toEqual([]);
+  });
+
   it('uses the same construct, its own distribution and destroys everything it creates', () => {
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     let t: Template;

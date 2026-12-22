@@ -506,25 +506,46 @@ viewer ─▶ CloudFront /relay/, /relay/ws ─▶ VPC origin ─▶ internal AL
   a 10-second login deadline and 30-second WebSocket pings. Frames waiting on a
   slow table are capped at 80 per socket and 64 MiB per task. One viewer address
   (`CloudFront-Viewer-Address`, IPv6 by /64) may hold 50 sockets without a login,
-  and a peer with 4 MiB unread is dropped. Socket IDs start with
+  and a peer with 4 MiB unread is dropped (sooner when all peers together pass
+  128 MiB). One account may hold 100 logged-in sockets, phones included; a login
+  above that gets `limit/capacity`. The task closes a socket five seconds after it
+  was replaced, revoked or its room ended, and when its room expires. Before the
+  port opens the task reads the edge secret and writes, reads and deletes a probe
+  row in the room table, so a task without that access never becomes healthy. Socket IDs start with
   `ct-`; each backend reports the other's sockets as gone (`offline`). The API
   Lambda cannot reach the task, so the task checks every 10 seconds whether a room
   with local sockets was deleted and then sends `ended` itself.
 - **One task.** A socket lives in one process, and relaying between tasks would
   need task-to-task ingress or a pub/sub hop. The service runs one ARM64 task
-  (0.25 vCPU, 0.5 GB) and stops it before starting the replacement
-  (`minHealthyPercent 0`, `maxHealthyPercent 100`, circuit breaker with rollback).
-  Room, pairing and replay state stays in `RemoteSessions`, so a restart only
-  closes sockets and both clients reopen them. On a stop the ALB drains the target
-  and closes its sockets when the 10-second deregistration delay ends (clients saw
-  1006); a task that still holds sockets at SIGTERM closes them with 1012. **Every
-  deploy that changes the task, and every task replacement, pauses the relay for
-  about one to two minutes** (the test stack measured 74 and 79 seconds from the close
-  until both peers were paired again). Any edit under `api/src`, and any change to
-  `package.json`, `package-lock.json` or `tsconfig.json`, rebuilds the image and so
-  replaces the task. Deploy outside talks.
+  (0.25 vCPU, 0.5 GB). A replacement starts and becomes healthy before the old task
+  stops (`minHealthyPercent 100`, `maxHealthyPercent 200`, circuit breaker with
+  rollback), so a bad image never displaces a working task. Room, pairing and
+  replay state stays in `RemoteSessions`; a replacement only closes sockets, and
+  both clients reopen them. For the seconds in which both tasks run, a peer that
+  reconnects early sees `offline` until the old task closes the other one.
+  Measured on the test stack with one new socket per second and a paired Mac and
+  phone using the clients' real backoff: a forced rolling deploy refused no
+  connection and the Mac was back after 0.7 s. With the only task stopped by hand
+  (two runs), new connections got 503 for 28 and 29 s and the Mac was back 52 and
+  45 s after its socket closed. A crash was not simulated; a replacement task took
+  about 30 s from creation to serving, so expect the same order.
+  **The limit that matters:** the Mac app gives up after 10 failed reconnects in a
+  row, 96 to 172 seconds after the drop, and then *deletes the room*: the phones
+  see the talk end and need a new QR code. Any edit under `api/src`, and any change
+  to `package.json`, `package-lock.json` or `tsconfig.json`, rebuilds the image and
+  so replaces the task. Deploy outside talks.
+- **Alarms.** `NoHealthyTarget`, `UnhealthyTarget`, `NoRunningTask`, `Target5xx`,
+  `Alb5xx`, `ConnectFailures`, `Faults` and `Memory`, from `parallel` on. They
+  notify only when `-c remoteRelayAlarmTopicArn=…` (or the same key in `cdk.json`)
+  names an SNS topic; without it they only show their state in CloudWatch. A
+  `Fault` log line has the failed step (`Where`) and the error name.
+- **Accepted risks.** The edge header crosses the CloudFront→ALB hop over HTTP,
+  inside AWS. The task's security group allows HTTPS *out* to any address (AWS
+  APIs and image layers); nothing is allowed in but the ALB. Until step 3 the
+  API Gateway endpoint stays reachable from the internet; step 2 sets
+  `remoteRelayStage` to `enforce`, so it refuses every socket without the header.
 - **Timeouts.** ALB idle timeout 300 s, CloudFront origin read and keep-alive 60 s
-  (within the default quotas), deregistration delay 10 s, SIGTERM grace 10 s of the
+  (within the default quotas), deregistration delay 5 s, health check every 5 s (2 healthy, 3 unhealthy), SIGTERM grace 10 s of the
   30-second stop timeout.
 - **Deploying.** Docker must be running (the image is a CDK asset built from
   `relay/Dockerfile`), and synthesis needs credentials for the VPC and group
@@ -535,9 +556,17 @@ The step lives in `cdk.json` as `remoteRelayBackend` and needs
 deploy with the existing production context. A command-line override is only for
 a rollback deploy, which the next commit records.
 
-Before steps 2 and 3, and before a rollback of either, check that no talk is
-live. Sockets already open stay on the backend they connected to, and a room split
-across the two cannot deliver until both peers reconnect:
+**Merge each step only right before its own deploy window, one at a time**, and
+the next one only after the previous step is verified in production. The stack is
+deployed from `main` for unrelated changes too, and such a deploy would run a
+merged step without the checks below.
+
+Before step 2 and before its rollback, check that no talk is live. New sockets keep
+working during the switch: each backend has its own CloudFront functions and
+request policy, so nothing changes under the old origin (tested, and no failure in 185 new sockets during the
+switch and 190 during the rollback, one per second from one edge location; with
+shared functions both directions answered 404 for about 45 s).
+Sockets already open stay on the backend they connected to:
 
 ```bash
 TABLE=$(aws cloudformation describe-stack-resources --stack-name RemarpPlatform \
@@ -549,11 +578,48 @@ aws dynamodb scan --table-name "${TABLE:?}" --select COUNT \
 # expect 0: no room has a connected Mac
 ```
 
+A killed task can leave `host` behind for up to four hours, so this may count a
+room that is gone; it misses a Mac that is reconnecting at that moment. Before step
+3, add `AND NOT begins_with(#h, :ct)` to the filter and `\":ct\":{\"S\":\"ct-\"}` to
+the values: only Macs still on API Gateway lose their socket there.
+
+**A split room** has its Mac on one backend and a phone on the other. Commands are
+refused with `offline`, never run twice, and the phone shows that it waits for the
+Mac. It repairs itself: every login records its backend in the room (`via`), and
+the relay closes a socket on the other backend at that socket's next `ping`, within
+45 seconds, so the client reopens it through CloudFront.
+
+- *Detect:* `SplitMoved` in the namespace `Remarp/Relay` counts repairs. To list
+  rooms that are split now, scan as above without `--select COUNT` and with
+  `--query 'Items[].[id.S, host.S, devices.M.*.M.connection.S]'`: one room with IDs
+  both with and without the prefix `ct-` is split. The output holds room and
+  connection IDs, no credentials; do not save it.
+- *Repair by hand* when a room is still split after two minutes: turn the remote off
+  and on in the Mac app and scan the new QR code. After a rollback, stopping the ECS
+  task (`aws ecs stop-task`) also closes every socket left on the container.
+
 | Step | `remoteRelayBackend` | Changes | Verify | Roll back |
 | --- | --- | --- | --- | --- |
-| 1 | `parallel` | Adds the security groups, internal ALB, ECS cluster/service, log group and the CloudFront VPC origin. Nothing existing changes (tested). | `aws ecs describe-services` shows 1 running task, the target is `healthy`, the VPC origin is `Deployed`. | Commit `gateway` and deploy: removes the new resources. |
-| 2 | `alb` | Only the `/relay/` and `/relay/ws` behaviors move to the VPC origin; the CloudFront page permission for RemotePage goes. API Gateway and both Lambdas stay. | `curl -sSI https://presentation.atomai.click/relay/` (200, same CSP), pair a real Mac through a new QR, send a command, check the `Connect` metric `Path=Edge` comes from the task's log group. | Deploy with `-c remoteRelayBackend=parallel` (behaviors return to API Gateway and the Function URL), then commit `parallel`. Rooms survive: same table. |
-| 3 | `alb-only` | Removes the WebSocket API, the phone HTTP API, RemoteRelay, RemotePage and its Function URL. The API Lambda loses `REMOTE_CALLBACK` and the ManageConnections grant. | No `AWS::ApiGatewayV2::Api` in the stack; pairing and commands still work. | Deploy `alb` (recreates the gateway with a new API ID, not used by CloudFront), then `parallel` if CloudFront must go back. |
+| 1 | `parallel` | Adds the security groups, internal ALB, ECS cluster/service, log group, alarms, the CloudFront VPC origin and a second, permanent grant for CloudFront on the RemotePage URL (for the rollback of step 2). Nothing existing changes (tested). | `aws ecs describe-services` shows 1 running task, the target is `healthy`, the VPC origin is `Deployed`, no relay alarm is in `ALARM`. | Commit `gateway` and deploy: removes the new resources except the log group (retained; delete it by hand). |
+| 2 | `alb` | `/relay/` and `/relay/ws` move to the VPC origin with their own functions and request policy; the gateway's three are deleted after the switch. `remoteRelayStage` becomes `enforce`. API Gateway and both Lambdas stay. | The checks below this table. The page is byte-identical on both backends, so a 200 proves nothing: only `Path=Edge` lines in the *task's* log group do. | Deploy with `-c remoteRelayBackend=parallel` (behaviors return to API Gateway and the Function URL), then commit `parallel`. Rooms survive: same table. |
+| 3 | `alb-only` | Removes the WebSocket API, the phone HTTP API, RemoteRelay, RemotePage and its Function URL. The API Lambda loses `REMOTE_CALLBACK` and the ManageConnections grant. The deleted Lambdas' log groups may stay. | No `AWS::ApiGatewayV2::Api` in the stack; pairing and commands still work. | Deploy `alb` (recreates the gateway with a new API ID, not used by CloudFront, and with it an internet-reachable endpoint), then `parallel` if CloudFront must go back. |
+
+**Step 2 in production.** The test stack has no API Gateway (nothing public may
+exist, not even for a test), so check its side here, with a throwaway room and
+nobody presenting. Stop and roll back at the first check that fails.
+
+1. Before the deploy, pair a Mac and a phone. Leave both connected.
+2. Deploy. During it, reload the phone page every few seconds in a second browser:
+   it must always load. The paired phone must keep working.
+3. When the deploy is done, scan the Mac's current QR code with a second phone. It
+   logs in through the container while the Mac is still on API Gateway: a split room.
+   Within 45 seconds the Mac must reconnect, and the second phone must be able to
+   send a command; the first phone follows at its own next ping. `SplitMoved` with
+   `From: gateway` is then in the RemoteRelay log group.
+4. Find `Path=Edge` for these logins in the task's log group.
+5. Roll back at once if any of this fails: deploy with `-c remoteRelayBackend=parallel`,
+   scan the current QR code with a third phone, and expect the same repair with
+   `From: container` in the task's log group. Then commit `parallel`.
 
 After step 3 the edge secret rotation below still applies unchanged: CloudFront
 sends the pinned version, and the task accepts AWSCURRENT and AWSPREVIOUS with

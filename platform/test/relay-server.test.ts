@@ -1,4 +1,4 @@
-import { ApiGatewayManagementApiClient, PostToConnectionCommand } from '@aws-sdk/client-apigatewaymanagementapi';
+import { ApiGatewayManagementApiClient, DeleteConnectionCommand, PostToConnectionCommand } from '@aws-sdk/client-apigatewaymanagementapi';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { BatchGetCommand, DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { createHash, randomBytes } from 'node:crypto';
@@ -10,6 +10,8 @@ import { createHandler } from '../api/src/handler.js';
 import { handler as page } from '../api/src/remote-page.js';
 import { resetEdgeCache } from '../api/src/remote-edge.js';
 import { deliver } from '../api/src/remote.js';
+import { handler as lambdaSocket } from '../api/src/remote-socket.js';
+import { checkDependencies } from '../api/src/relay-check.js';
 import { createRelayServer, viewerNetwork, type RelayServerOptions } from '../api/src/relay-server.js';
 
 const db = mockClient(DynamoDBDocumentClient);
@@ -31,7 +33,7 @@ let relay: Relay | undefined;
 let base = '';
 
 async function start(options: RelayServerOptions = {}) {
-  relay = createRelayServer({ sweepMs: 60_000, ...options });
+  relay = createRelayServer({ sweepMs: 60_000, releaseMs: 50, ...options });
   await new Promise<void>(resolve => relay!.server.listen(0, '127.0.0.1', resolve));
   base = `127.0.0.1:${(relay.server.address() as AddressInfo).port}`;
   return relay;
@@ -113,7 +115,7 @@ beforeEach(() => {
     return { Attributes: item };
   });
   db.on(BatchGetCommand).callsFake(({ RequestItems }) => ({
-    Responses: { relay: RequestItems.relay.Keys.filter((k: { id: string }) => rows.has(k.id)).map((k: { id: string }) => ({ id: k.id })) },
+    Responses: { relay: RequestItems.relay.Keys.filter((k: { id: string }) => rows.has(k.id)).map((k: { id: string }) => ({ id: k.id, expiresAt: rows.get(k.id)!.expiresAt })) },
   }));
 });
 
@@ -374,11 +376,132 @@ describe('WebSocket', () => {
     expect(await mac.next('left')).toEqual({ op: 'left', device });
   });
 
+  it('closes replaced, revoked and ended sockets itself, and keeps the ones still in the room', async () => {
+    await start();
+    const { sid, hostToken, device, mac, phone } = await pair();
+    const again = await client();
+    again.send({ op: 'host', sid, token: hostToken });
+    await again.next('ready');
+    await mac.next('replaced');
+    expect(await mac.closed).toBe(1000);
+    // The late disconnect of the replaced socket must not take the new host out of the room.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(rows.get(sid)!.host).toBeDefined();
+    again.send({ op: 'revoke', device });
+    await phone.next('revoked');
+    expect(await phone.closed).toBe(1000);
+    // The Mac gets `revoked` as the answer to its own request and stays.
+    await again.next('revoked');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(again.ws.readyState).toBe(WebSocket.OPEN);
+    again.send({ op: 'end' });
+    await again.next('ended');
+    expect(await again.closed).toBe(1000);
+  });
+
+  it('closes the sockets of an expired room without a frame, as rooms expired before', async () => {
+    await start();
+    const { sid, mac, phone } = await pair();
+    rows.get(sid)!.expiresAt = Math.floor(Date.now() / 1000) - 1;
+    await relay!.sweep();
+    expect(await Promise.all([mac.closed, phone.closed])).toEqual([1000, 1000]);
+    expect(phone.frames.map(f => f.op)).toEqual(['ready']);
+  });
+
+  it('caps the sockets of one account across its rooms, not the ones of another', async () => {
+    await start({ maxPerAccount: 2 });
+    await pair();
+    const { sid, hostToken } = JSON.parse((await session('owner')).body!);
+    const extra = await client();
+    extra.send({ op: 'host', sid, token: hostToken });
+    expect(await extra.next('error')).toEqual({ op: 'error', code: 'limit', reason: 'capacity', request: 'host' });
+    expect(rows.get(sid)!.host).toBeUndefined();
+    const other = JSON.parse((await session('someone-else')).body!);
+    const mac = await client();
+    mac.send({ op: 'host', sid: other.sid, token: other.hostToken });
+    expect((await mac.next('ready')).op).toBe('ready');
+  });
+
+  it('drops a slow peer earlier when all peers together leave too much unread', async () => {
+    await start({ maxBufferedTotal: 100_000 });
+    const { device, mac, phone } = await pair();
+    for (const c of relay!.connections.values()) Object.defineProperty(c.ws, 'bufferedAmount', { value: c.role === 'phone' ? 90_000 : 20_000 });
+    mac.send({ op: 'data', device, seq: 1, box: random(80) });
+    expect(await phone.closed).toBe(1006);
+  });
+
+  it('moves a peer left on the other backend at its next ping, in both directions', async () => {
+    const gateway = mockClient(ApiGatewayManagementApiClient);
+    try {
+      gateway.on(PostToConnectionCommand).resolves({});
+      gateway.on(DeleteConnectionCommand).resolves({});
+      vi.stubEnv('REMOTE_CALLBACK', 'https://socket.example/live');
+      const lambda = (connectionId: string, frame: object) => lambdaSocket({ body: JSON.stringify(frame), isBase64Encoded: false,
+        requestContext: { routeKey: '$default', connectionId } } as never);
+      await start();
+      const { sid, hostToken, device, token, mac } = await pair();
+      // Same backend: pings are answered.
+      mac.send({ op: 'ping' });
+      await mac.next('pong');
+      // Rollback: the phone comes back through API Gateway, the Mac is still on the container.
+      await lambda('GwPhone=', { op: 'phone', sid, device, token });
+      await lambda('GwPhone=', { op: 'ping' });
+      expect(gateway.commandCalls(DeleteConnectionCommand)).toHaveLength(0);
+      mac.send({ op: 'ping' });
+      expect(await mac.closed).toBe(1012);
+      // Switch: the Mac comes back through the container, the phone is still on API Gateway.
+      const again = await client();
+      again.send({ op: 'host', sid, token: hostToken });
+      await again.next('ready');
+      await lambda('GwPhone=', { op: 'ping' });
+      expect(gateway.commandCalls(DeleteConnectionCommand).map(c => c.args[0].input.ConnectionId)).toEqual(['GwPhone=']);
+    } finally {
+      gateway.restore();
+    }
+  });
+
+  it('records dependency failures and refused sockets as metrics, by error name only', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await start({ maxConnections: 1 });
+    const a = await client();
+    db.on(GetCommand).rejects(Object.assign(new Error('private-detail'), { name: 'AccessDeniedException' }));
+    a.send({ op: 'ping' });
+    expect(await a.next('error')).toMatchObject({ reason: 'service' });
+    await expect(client()).rejects.toThrow('503');
+    const lines = log.mock.calls.map(([line]) => String(line));
+    expect(lines.find(l => l.includes('"Fault"'))).toContain('AccessDeniedException');
+    expect(lines.find(l => l.includes('"ConnectFailed"'))).toContain('"Reason":"capacity"');
+    expect(lines.join()).not.toContain('private-detail');
+  });
+
   it('closes a socket over the API Gateway frame limit', async () => {
     await start();
     const a = await client();
     a.ws.send('x'.repeat(33 * 1024));
     expect(await a.closed).toBe(1009);
+  });
+});
+
+describe('startup check', () => {
+  it('reads the secret and writes, reads and deletes a probe that is not a room', async () => {
+    await checkDependencies({ attempts: 1 });
+    expect(secrets.commandCalls(GetSecretValueCommand)).toHaveLength(1);
+    const [put] = db.commandCalls(PutCommand);
+    expect(put.args[0].input.Item).toMatchObject({ id: expect.stringMatching(/^probe:/), expiresAt: expect.any(Number) });
+    expect(put.args[0].input.Item).not.toHaveProperty('hostHash');
+    expect(rows.size).toBe(0);
+  });
+
+  it('retries, then fails with the dependency and the error name only', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const denied = Object.assign(new Error('private-detail'), { name: 'AccessDeniedException' });
+    secrets.on(GetSecretValueCommand, { VersionStage: 'AWSCURRENT' }).rejects(denied);
+    await expect(checkDependencies({ attempts: 2, delayMs: 1 })).rejects.toThrow('startup check failed: secret AccessDeniedException');
+    expect(secrets.commandCalls(GetSecretValueCommand)).toHaveLength(2);
+    secrets.on(GetSecretValueCommand, { VersionStage: 'AWSCURRENT' }).resolves({ SecretString: SECRET });
+    db.on(PutCommand).rejects(denied);
+    await expect(checkDependencies({ attempts: 1 })).rejects.toThrow('startup check failed: table AccessDeniedException');
+    expect(log.mock.calls.join()).not.toContain('private-detail');
   });
 });
 

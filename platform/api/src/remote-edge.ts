@@ -29,6 +29,11 @@ function edgeSecret(arn: string, stage: Stage): Promise<Buffer | undefined> {
   return value;
 }
 
+/** Rejects unless the current value can be read (the container's startup check). */
+export async function checkEdgeSecret() {
+  await edgeSecret(process.env.REMOTE_EDGE_SECRET!, 'AWSCURRENT');
+}
+
 export function resetEdgeCache() {
   cache.clear();
   client = undefined;

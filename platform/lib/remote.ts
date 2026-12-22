@@ -5,7 +5,7 @@ import { HttpLambdaIntegration, WebSocketLambdaIntegration } from 'aws-cdk-lib/a
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import { AttributeType, BillingMode, Table } from 'aws-cdk-lib/aws-dynamodb';
-import { Architecture, FunctionUrlAuthType, Runtime } from 'aws-cdk-lib/aws-lambda';
+import { Architecture, CfnPermission, FunctionUrlAuthType, Runtime } from 'aws-cdk-lib/aws-lambda';
 import { LogLevel, NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import { Secret, type ISecret } from 'aws-cdk-lib/aws-secretsmanager';
 import { RelayService } from './relay-service.js';
@@ -45,6 +45,8 @@ export type RemoteOptions = {
   backend: RelayBackend;
   /** Secrets Manager VersionId CloudFront sends. Unset: the version current at first deploy. */
   edgeSecretVersion?: string;
+  /** SNS topic for the relay alarms. Unset: the alarms only show their state. */
+  alarmTopicArn?: string;
 };
 
 export function addRemote(stack: Stack, api: NodejsFunction, options: RemoteOptions) {
@@ -88,10 +90,13 @@ export function addRemote(stack: Stack, api: NodejsFunction, options: RemoteOpti
   }
   const service = options.backend === 'gateway' ? undefined : new RelayService(stack, 'RemoteRelayService', {
     table, edgeSecret, socketUrl: edgeSocket, allowedOrigins: base.origin,
+    alarmTopicArn: options.alarmTopicArn,
   });
 
   /** Adds /relay/ and /relay/ws to the platform distribution. */
   return function attach(cdn: cloudfront.Distribution) {
+    // Permanent while both backends exist: a rollback to `parallel` must not wait for it.
+    if (options.backend !== 'gateway') gateway?.keepPageAccess(cdn);
     if (options.backend === 'gateway' || options.backend === 'parallel') return gateway!.attach(cdn, header);
     addContainerBehaviors(stack, cdn, service!.origin(header));
   };
@@ -117,8 +122,8 @@ function exactPath(stack: Stack, id: string, path: string, target: string) {
 }
 
 // Only the upgrade handshake and Origin. No Host, cookies (rp_c_*) or query strings.
-function socketRequestPolicy(stack: Stack, ...extra: string[]) {
-  return new cloudfront.OriginRequestPolicy(stack, 'RelaySocketRequestPolicy', {
+function socketRequestPolicy(stack: Stack, id: string, ...extra: string[]) {
+  return new cloudfront.OriginRequestPolicy(stack, id, {
     comment: 'Remarp relay WebSocket: handshake headers and Origin only',
     headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(
       'Origin', 'Sec-WebSocket-Key', 'Sec-WebSocket-Version', 'Sec-WebSocket-Protocol',
@@ -131,6 +136,11 @@ function socketRequestPolicy(stack: Stack, ...extra: string[]) {
 /**
  * /relay/ and /relay/ws on the VPC origin (internal ALB). The container serves both raw paths,
  * so the viewer functions only refuse every other URI. Shared with the temporary test stack.
+ *
+ * The functions and the policy have their own IDs, never the gateway's. CloudFront applies an
+ * updated function to every behavior at once, before the distribution gets its new origin, so a
+ * shared function would send new sockets to a path the old origin does not serve. With separate
+ * IDs CloudFormation creates the new ones, switches the distribution, then deletes the old ones.
  */
 export function addContainerBehaviors(stack: Stack, cdn: cloudfront.Distribution, origin: cloudfront.IOrigin) {
   cdn.addBehavior(RELAY_PAGE_PATH, origin, {
@@ -138,7 +148,7 @@ export function addContainerBehaviors(stack: Stack, cdn: cloudfront.Distribution
     allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
     cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
     functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
-      function: exactPath(stack, 'RelayPageRoute', RELAY_PAGE_PATH, RELAY_PAGE_PATH) }],
+      function: exactPath(stack, 'RelayAlbPageRoute', RELAY_PAGE_PATH, RELAY_PAGE_PATH) }],
   });
   cdn.addBehavior(RELAY_SOCKET_PATH, origin, {
     viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
@@ -146,9 +156,32 @@ export function addContainerBehaviors(stack: Stack, cdn: cloudfront.Distribution
     cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
     compress: false,
     // The container limits sockets without a login per viewer address.
-    originRequestPolicy: socketRequestPolicy(stack, 'CloudFront-Viewer-Address'),
+    originRequestPolicy: socketRequestPolicy(stack, 'RelayAlbSocketRequestPolicy', 'CloudFront-Viewer-Address'),
     functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
-      function: exactPath(stack, 'RelaySocketRoute', RELAY_SOCKET_PATH, RELAY_SOCKET_PATH) }],
+      function: exactPath(stack, 'RelayAlbSocketRoute', RELAY_SOCKET_PATH, RELAY_SOCKET_PATH) }],
+  });
+}
+
+/**
+ * /relay/ and /relay/ws on the API Gateway relay, rewritten to its page and stage paths. Shared
+ * with the temporary test stack, which puts a stand-in behind these origins.
+ */
+export function addGatewayBehaviors(stack: Stack, cdn: cloudfront.Distribution, page: cloudfront.IOrigin, socket: cloudfront.IOrigin, stagePath: string) {
+  cdn.addBehavior(RELAY_PAGE_PATH, page, {
+    viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+    allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+    cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+    functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
+      function: exactPath(stack, 'RelayPageRoute', RELAY_PAGE_PATH, '/') }],
+  });
+  cdn.addBehavior(RELAY_SOCKET_PATH, socket, {
+    viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+    allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+    cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+    compress: false,
+    originRequestPolicy: socketRequestPolicy(stack, 'RelaySocketRequestPolicy'),
+    functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
+      function: exactPath(stack, 'RelaySocketRoute', RELAY_SOCKET_PATH, stagePath) }],
   });
 }
 
@@ -207,28 +240,23 @@ function addGateway(stack: Stack, api: NodejsFunction, table: Table, edgeSecret:
   }
 
   function attach(cdn: cloudfront.Distribution, header: Record<string, string>) {
-    cdn.addBehavior(RELAY_PAGE_PATH, origins.FunctionUrlOrigin.withOriginAccessControl(pageUrl), {
-      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
-      allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
-      cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
-      functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
-        function: exactPath(stack, 'RelayPageRoute', RELAY_PAGE_PATH, '/') }],
+    const socket = new origins.HttpOrigin(`${websocket.apiId}.execute-api.${stack.region}.${stack.urlSuffix}`, {
+      protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY,
+      originSslProtocols: [cloudfront.OriginSslPolicy.TLS_V1_2],
+      customHeaders: header,
     });
-    // The socket path maps to the stage path.
-    cdn.addBehavior(RELAY_SOCKET_PATH, new origins.HttpOrigin(
-      `${websocket.apiId}.execute-api.${stack.region}.${stack.urlSuffix}`, {
-        protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY,
-        originSslProtocols: [cloudfront.OriginSslPolicy.TLS_V1_2],
-        customHeaders: header,
-      }), {
-      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
-      allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
-      cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
-      compress: false,
-      originRequestPolicy: socketRequestPolicy(stack),
-      functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
-        function: exactPath(stack, 'RelaySocketRoute', RELAY_SOCKET_PATH, '/' + stage.stageName) }],
-    });
+    addGatewayBehaviors(stack, cdn, origins.FunctionUrlOrigin.withOriginAccessControl(pageUrl), socket, '/' + stage.stageName);
   }
-  return { attach };
+
+  // CDK grants CloudFront the page URL only while a behavior uses it, and CloudFormation adds
+  // that grant after the distribution update. Without this copy the page would answer 403 during
+  // a rollback. Scoped to this distribution, like CDK's own grant.
+  function keepPageAccess(cdn: cloudfront.Distribution) {
+    const grant = {
+      functionName: pageUrl.functionArn, principal: 'cloudfront.amazonaws.com', sourceArn: cdn.distributionArn,
+    };
+    new CfnPermission(stack, 'RelayPageEdgeUrl', { ...grant, action: 'lambda:InvokeFunctionUrl' });
+    new CfnPermission(stack, 'RelayPageEdgeInvoke', { ...grant, action: 'lambda:InvokeFunction', invokedViaFunctionUrl: true });
+  }
+  return { attach, keepPageAccess };
 }

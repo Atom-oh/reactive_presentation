@@ -16,7 +16,7 @@ export const KEEP_SECONDS = 3 * DAY;
 export const LIMITS = { uploads: 40, conversions: 20, builds: 100 } as const;
 export const MAX_RUNNING = 2;
 // The function ends after 15 minutes and starts within 30 or not at all (lib/pptx-import.ts).
-const SILENT_SECONDS = 12 * 60;
+const SILENT_SECONDS = 16 * 60; // a run called stopped has really ended, so a new one cannot meet its files
 const WAITING_SECONDS = 35 * 60;
 
 export type Job = {
@@ -160,7 +160,8 @@ export async function readProgress(key: string, startedAt: number): Promise<Prog
   }
   if (status.state === 'ready') return { state: 'ready' };
   if (status.state === 'failed') return { state: 'failed', code: text(status.code, 40), message: text(status.message) };
-  if (seconds() - at > SILENT_SECONDS) return { state: 'failed', code: 'stopped' };
+  // A time in the future would keep the job busy, and so undeletable, for good.
+  if (Math.abs(seconds() - at) > SILENT_SECONDS) return { state: 'failed', code: 'stopped' };
   return { state: 'running', step: text(status.step, 40), done: count(status.done), total: count(status.total) };
 }
 

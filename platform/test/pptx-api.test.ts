@@ -320,7 +320,10 @@ describe('conversion', () => {
     put(id, 'status.json', { state: 'failed', code: 'not_pptx', message: 'm', at: now() });
     expect(await progress()).toMatchObject({ state: 'failed', code: 'not_pptx' });
     put(id, 'status.json', { state: 'running', at: now() });
-    vi.useFakeTimers({ now: Date.now() + 13 * 60_000, toFake: ['Date'] });
+    put(id, 'status.json', { state: 'running', at: now() + 86_400 });
+    expect(await progress()).toEqual({ state: 'failed', code: 'stopped' });
+    put(id, 'status.json', { state: 'running', at: now() });
+    vi.useFakeTimers({ now: Date.now() + 17 * 60_000, toFake: ['Date'] });
     expect(await progress()).toEqual({ state: 'failed', code: 'stopped' });
   });
 

@@ -395,6 +395,17 @@ describe('build and publish', () => {
     expect((await call('ana', 'POST', `${JOBS}/${id}/publish`, { buildId: next })).json.rev).toBe(2);
   });
 
+  it('does not publish into an empty deck with another audience', async () => {
+    framework();
+    const id = await converted();
+    const build = await built(id);
+    const at = new Date(Date.now() + 1000).toISOString();
+    const { slug } = jobs().find(row => row.jobId === id)!;
+    rows.set(`Decks|${slug}`, { slug, ownerSub: 'sub-ana', customer: 'acme', headRev: 0, createdAt: at });
+    expect(await call('ana', 'POST', `${JOBS}/${id}/publish`, { buildId: build })).toMatchObject({ status: 409, json: { code: 'slug_taken' } });
+    expect(deck.committed).toEqual([]);
+  });
+
   it('does not overwrite a deck that someone else made or changed meanwhile', async () => {
     framework();
     const id = await converted();

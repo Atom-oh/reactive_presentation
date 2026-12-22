@@ -93,8 +93,9 @@ export async function publishBuild(ctx: RouteContext, job: Job, buildId: string)
     if (job.published) {
       baseRev = job.published.buildId === buildId ? job.published.rev - 1 : job.published.rev;
       if (deck.headRev !== job.published.rev) throw staleBase(deck.headRev);
-    } else if (deck.createdAt < job.createdAt || deck.headRev > 1) {
-      throw new HttpError(409, 'slug_taken'); // an unrelated deck of the same owner
+    } else if (deck.createdAt < job.createdAt || deck.headRev > 1 || (deck.customer ?? null) !== (job.customer ?? null)) {
+      // An unrelated deck of the same owner. An empty one that another job left could even be public when this is not.
+      throw new HttpError(409, 'slug_taken');
     }
   } else if (job.published) {
     throw new HttpError(409, 'slug_taken');

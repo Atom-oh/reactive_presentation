@@ -117,6 +117,12 @@
     <p id="questionText"></p>
     <form method="dialog" class="row"><span></span><button value="" autofocus>취소</button><button value="ok" class="danger" id="yes">삭제</button></form>
   </dialog>
+  <dialog id="notesBox" aria-labelledby="notesTitle">
+    <h2 id="notesTitle">발표자 노트</h2>
+    <p>이 브라우저에서는 버튼으로 복사할 수 없습니다. 아래 글을 직접 복사하세요.</p>
+    <textarea id="notesText" readonly rows="12" aria-labelledby="notesTitle"></textarea>
+    <form method="dialog" class="row"><span></span><button>닫기</button></form>
+  </dialog>
   <dialog id="zoom" aria-labelledby="zoomTitle">
     <div class="row"><h2 id="zoomTitle"></h2><button id="swap"></button><form method="dialog"><button>닫기</button></form></div>
     <img id="zoomImage" alt="">

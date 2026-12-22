@@ -76,11 +76,13 @@ figcaption { color: var(--color-text-secondary); font-size: var(--font-size-base
 
 dialog:modal { overscroll-behavior: contain; }
 dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
+#notesBox { width: min(40rem, 92%); }
+#notesText { width: 100%; margin-top: .75rem; }
 #confirm { width: min(36rem, 92%); max-height: 90dvh; }
 #confirm dl { display: grid; grid-template-columns: auto 1fr; gap: .5rem 1rem; margin: 1rem 0; }
 #confirm dt { color: var(--color-text-secondary); }
 #confirm dd { margin: 0; overflow-wrap: anywhere; }
-#confirm form, #question form, #zoom form { display: flex; margin: 1rem 0 0; }
+#confirm form, #question form, #zoom form, #notesBox form { display: flex; margin: 1rem 0 0; }
 #confirm details { margin-top: 1rem; }
 #zoom { width: min(100rem, 97%); max-width: none; max-height: 96dvh; }
 #zoom .row { margin: 0 0 .75rem; flex-wrap: nowrap; }

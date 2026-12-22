@@ -807,7 +807,7 @@ Retention: a job stops answering three days after its upload, and an hourly func
 
 Limits: 96 MB per file, 300 slides, 40 uploads, 20 conversions and 100 builds per user and day, two running conversions or builds per user and three in total. The last one is reserved concurrency and is taken from the account's quota.
 
-Cost: nothing runs while idle. In a container with the CPU and memory of this function, real decks with 21 to 217 slides took 7 to 185 seconds. That is below 1.5 US cents each. The image is 1.6 GB in ECR, about $0.15 a month.
+Cost: nothing runs while idle. In a container on a workstation with this function's memory and number of CPUs, real decks with 21 to 217 slides took 7 to 185 seconds; Lambda's CPUs may be slower. That is below 1.5 US cents each. The image is 1.6 GB in ECR, about $0.15 a month.
 
 To turn it on:
 

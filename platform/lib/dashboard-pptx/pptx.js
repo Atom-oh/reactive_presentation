@@ -491,7 +491,12 @@ async function showCompare() {
   }, { rootMargin: '600px 0px' });
   for (const item of cards.values()) watcher.observe(item);
   if (['waiting', 'running'].includes(build?.progress.state)) {
-    await finishBuild(now);
+    $('prepare').disabled = true;
+    try {
+      await finishBuild(now);
+    } finally {
+      $('prepare').disabled = false;
+    }
     if (now === turn) message('게시할 파일을 만들었습니다. 게시 전 확인을 눌러 주세요.');
   }
 }
@@ -512,22 +517,17 @@ function zoom(slide, kind) {
 // Building and publishing
 
 async function finishBuild(now) {
-  $('prepare').disabled = true;
-  try {
-    while (now === turn) {
-      const { state, code } = job.build.progress;
-      if (state === 'ready') return true;
-      if (state === 'failed') throw Object.assign(new Error('게시할 파일을 만들지 못했습니다. 다시 시도하세요.'), { code: code === 'internal' ? undefined : code });
-      message('게시할 파일을 만들고 점검하는 중입니다. 몇 초에서 30초쯤 걸립니다.');
-      await wait(1500);
-      const next = await api(JOBS + '/' + job.id);
-      if (now !== turn) return false;
-      job = next;
-    }
-    return false;
-  } finally {
-    $('prepare').disabled = false;
+  while (now === turn) {
+    const { state, code } = job.build.progress;
+    if (state === 'ready') return true;
+    if (state === 'failed') throw Object.assign(new Error('게시할 파일을 만들지 못했습니다. 다시 시도하세요.'), { code: code === 'internal' ? undefined : code });
+    message('게시할 파일을 만들고 점검하는 중입니다. 몇 초에서 30초쯤 걸립니다.');
+    await wait(1500);
+    const next = await api(JOBS + '/' + job.id);
+    if (now !== turn) return false;
+    job = next;
   }
+  return false;
 }
 
 function describe() {
@@ -578,8 +578,14 @@ click('prepare', async () => {
 click('again', async () => open(job.id));
 click('notes', async () => {
   const { text } = await api(JOBS + '/' + job.id + '/notes');
-  await navigator.clipboard.writeText(text);
-  message('발표자 노트를 복사했습니다.');
+  try {
+    await navigator.clipboard.writeText(text);
+    message('발표자 노트를 복사했습니다.');
+  } catch { // some browsers refuse after a request, or in a frame
+    $('notesText').value = text;
+    $('notesBox').showModal();
+    $('notesText').select();
+  }
 });
 
 // Start
@@ -616,5 +622,10 @@ run(async () => {
     $('start').hidden = true;
     throw error.code === 'forbidden' ? new Error('이 계정으로는 PPTX를 올릴 수 없습니다. 개인 계정으로 로그인하거나 관리자에게 요청하세요.') : error;
   }
-  await fillTargets();
+  try {
+    await fillTargets();
+  } catch (error) {
+    $('upload').hidden = true; // it cannot be sent without a place; the list still works
+    throw error;
+  }
 });

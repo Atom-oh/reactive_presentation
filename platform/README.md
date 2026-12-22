@@ -295,7 +295,7 @@ aws s3 cp common/share-pdf.js "s3://${BUCKET:?}/static/common/share-pdf.js" --re
 
 The Decks table's stream reports each new live version to `DeckPdfStart`, which starts `DeckPdf` (`platform/pdf`, a container image with Chromium and Korean fonts). `DeckPdf` opens the version's own files, shows each slide with its fragments and canvas steps played, and writes one page per slide. Tabs, quizzes, steppers and canvases started with a Play button are printed in their opening state. Content that scrolls inside a slide is cut at the slide's edge. A page without slides, such as a document, is printed in full.
 
-- The PDF belongs to the version: a new version gets its own, a takedown or delete removes its route, and a password deck's PDF stays behind the password. A deck that ships its own `<slug>.pdf` keeps that file. A new title shows in the file name after the next publish.
+- The PDF belongs to the version: a new version gets its own, a takedown or delete removes its route, and a password deck's PDF stays behind the password. A deck that ships its own `<slug>.pdf` keeps that file. The file name carries the title the deck had when the version went live.
 - A failed render never fails a publish. It is retried once; then the button keeps printing. The log of `DeckPdf` has the error, and the backfill script lists every deck without a PDF.
 - Deck scripts run in this browser. They reach the deck's own files, the public site and a few font and library CDNs (`CDN_HOSTS` in `render.mjs`). In case a deck breaks out of the browser, `DeckPdf` has no access of its own: `DeckPdfStart` hands it credentials for that one version's folder, and tenant isolation gives every deck its own execution environment.
 
@@ -308,7 +308,7 @@ npx tsx scripts/backfill-pdfs.ts --dry-run   # lists each live deck's PDF link: 
 npx tsx scripts/backfill-pdfs.ts             # queues the missing ones, five at a time
 ```
 
-To render a PDF again, delete the object and run the backfill. To try the renderer on a local folder, run `npm ci` in `platform/pdf`, then `node local.mjs <output folder> <deck folder>`; `node --test` runs the tests. Both use `CHROMIUM` as the browser's path when it is set. The deployment builds the image, so it needs Docker.
+Queued decks wait with credentials that last an hour, so with more than about a hundred missing PDFs, run the backfill again for the rest. To render a PDF again, delete the object and run the backfill. To try the renderer on a local folder, run `npm ci` in `platform/pdf`, then `node local.mjs <output folder> <deck folder>`; `node --test` runs the tests. Both use `CHROMIUM` as the browser's path when it is set. The deployment builds the image, so it needs Docker.
 
 First-time rollout of the button:
 

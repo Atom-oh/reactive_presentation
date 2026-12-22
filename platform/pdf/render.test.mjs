@@ -15,7 +15,7 @@ const DECK = `<!doctype html><html lang="ko"><meta charset="utf-8"><title>테스
   <section class="slide active"><a href="https://internal.example/">링크</a><aside class="notes">${color('rgb(255,0,0)')}</aside>
     <div class="fragment">${color('rgb(0,255,0)')}</div></section>
   <section class="slide" data-hidden="true">${color('rgb(255,0,0)')}</section>
-  <section class="slide" id="steps"><img src="/common/logo.svg"><img src="https://tracker.example/pixel.png"></section>
+  <section class="slide" id="steps"><img src="/common/logo.svg"><img src="100%.png"><img src="https://tracker.example/pixel.png"></section>
 </div>
 <script>
   let step = 0;
@@ -52,7 +52,7 @@ test('prints visible slides in their final state, without notes or links', async
   assert.ok(first.has('0 1 0'), 'the fragment is shown');
   assert.ok(second.has('0 0 1'), 'every canvas step has played');
   assert.ok(!first.has('1 0 0') && !second.has('1 0 0'), 'notes and hidden slides stay out');
-  assert.deepEqual(result.missing, []);
+  assert.deepEqual(result.missing, ['/deck/100%.png']);
   assert.deepEqual(result.blocked, ['tracker.example']);
   assert.equal((await PDFDocument.load(result.pdf)).getTitle(), '테스트 덱');
 });

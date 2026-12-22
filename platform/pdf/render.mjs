@@ -119,6 +119,15 @@ export async function loadPublic(site, pathname) {
   return { body: Buffer.from(await response.arrayBuffer()), contentType: response.headers.get('content-type') ?? undefined };
 }
 
+/** A stray `%` in a file name is not an encoding; such a path is looked up as it is. */
+function decodePath(pathname) {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return pathname;
+  }
+}
+
 async function openPage(context, url) {
   const page = await context.newPage();
   await page.emulateMedia({ media: 'screen' });
@@ -153,7 +162,7 @@ export async function renderDeck(browser, { entry, load }) {
         blocked.add(url.hostname);
         return route.abort();
       }
-      const file = await load(decodeURIComponent(url.pathname));
+      const file = await load(decodePath(url.pathname));
       if (file) return route.fulfill({ status: 200, contentType: file.contentType, body: file.body });
       missing.add(url.pathname);
       return route.fulfill({ status: 404, contentType: 'text/plain', body: '' });

@@ -48,7 +48,7 @@ def theme():
 
 
 def parts(slides):
-    """`slides`: [{lines, notes?, picture?, hidden?, external?}]"""
+    """`slides`: [{lines, notes?, picture?, hidden?, external?, extra?}]; `extra` is shape XML."""
     count = len(slides)
     kinds = {"presentation.xml": "presentation.main", "slideMasters/slideMaster1.xml": "slideMaster",
              "slideLayouts/slideLayout1.xml": "slideLayout"}
@@ -81,6 +81,7 @@ def parts(slides):
             shapes += ('<p:pic><p:nvPicPr><p:cNvPr id="90" name="pic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId3"/>'
                        '<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="8000000" y="3000000"/><a:ext cx="3000000" cy="3000000"/>'
                        '</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>')
+        shapes += slide.get("extra", "")
         if slide.get("external"):
             links.append(("rId4", "image", slide["external"], ' TargetMode="External"'))
             links.append(("rId5", "hyperlink", "https://example.com/", ' TargetMode="External"'))
@@ -114,6 +115,21 @@ def write(path, slides, **more):
             archive.writestr(name, body)
     return path
 
+
+# A gradient star, a line and a table: the converter draws the first two as SVG.
+SHAPES = (
+    '<p:sp><p:nvSpPr><p:cNvPr id="50" name="star"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="600000" y="2600000"/>'
+    '<a:ext cx="1500000" cy="1500000"/></a:xfrm><a:prstGeom prst="star5"><a:avLst/></a:prstGeom><a:gradFill><a:gsLst><a:gs pos="0">'
+    '<a:srgbClr val="2563EB"/></a:gs><a:gs pos="100000"><a:srgbClr val="16A34A"/></a:gs></a:gsLst><a:lin ang="5400000"/></a:gradFill></p:spPr></p:sp>'
+    '<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="51" name="line"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr><a:xfrm><a:off x="2600000" y="2700000"/>'
+    '<a:ext cx="2000000" cy="1000000"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="38100"><a:solidFill><a:srgbClr val="DC2626"/>'
+    '</a:solidFill><a:tailEnd type="triangle"/></a:ln></p:spPr></p:cxnSp>'
+    '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="52" name="table"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm>'
+    '<a:off x="5200000" y="2600000"/><a:ext cx="6000000" cy="1000000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
+    '<a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="3000000"/><a:gridCol w="3000000"/></a:tblGrid>'
+    + "".join('<a:tr h="500000">' + "".join(f'<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1600"/><a:t>{cell}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>'
+                                            for cell in row) + "</a:tr>" for row in (("항목", "값"), ("비용", "120")))
+    + '</a:tbl></a:graphicData></a:graphic></p:graphicFrame>')
 
 DEMO = [
     {"lines": ["분기 실적 요약", "매출은 전년보다 12% 늘었습니다", "Cloud 비용은 8% 줄었습니다"], "notes": "NOTE-MARKER 첫 장에서는 인사를 합니다"},

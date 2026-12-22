@@ -305,7 +305,7 @@ After the first deployment, and whenever a PDF is missing, run the backfill. The
 cd platform
 export AWS_REGION=ap-northeast-2 BUCKET=<BucketName> TABLE_DECKS=<DecksTableName> PDF_FUNCTION=<PdfFunctionName>
 npx tsx scripts/backfill-pdfs.ts --dry-run   # lists each live deck's PDF link: ready or missing
-npx tsx scripts/backfill-pdfs.ts             # queues the missing ones
+npx tsx scripts/backfill-pdfs.ts             # queues the missing ones, five at a time
 ```
 
 To render a PDF again, delete the object and run the backfill. To try the renderer on a local folder, run `npm ci` in `platform/pdf`, then `node local.mjs <output folder> <deck folder>`; `node --test` runs the tests. Both use `CHROMIUM` as the browser's path when it is set. The deployment builds the image, so it needs Docker.

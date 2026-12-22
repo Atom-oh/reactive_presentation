@@ -404,7 +404,7 @@ describe('PlatformStack', () => {
     it('renders in isolated environments without a URL, a VPC or any access of its own', () => {
       const [id, fn] = renderer();
       expect(fn.Properties).toMatchObject({
-        PackageType: 'Image', Architectures: ['arm64'], Timeout: 900, TenancyConfig: { TenantIsolationMode: 'PER_TENANT' },
+        PackageType: 'Image', Architectures: ['arm64'], Timeout: 600, ReservedConcurrentExecutions: 5, TenancyConfig: { TenantIsolationMode: 'PER_TENANT' },
       });
       expect(fn.Properties.VpcConfig).toBeUndefined();
       expect(statementsOf(roleOf(fn))).toEqual([]);

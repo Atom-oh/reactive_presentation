@@ -27,7 +27,9 @@ export function addDeckPdf(scope: Construct, bucket: IBucket, decks: Table, base
     }),
     architecture: lambda.Architecture.ARM_64,
     memorySize: 3008,
-    timeout: Duration.minutes(15),
+    timeout: Duration.minutes(10), // the slowest deck takes under 3
+    // Bounds the cost of repeated publishes. More decks wait in the event queue; their credentials last an hour.
+    reservedConcurrentExecutions: 5,
     tenancyConfig: lambda.TenancyConfig.PER_TENANT,
     retryAttempts: 1,
     environment: { BUCKET: bucket.bucketName, BASE_URL: baseUrl },

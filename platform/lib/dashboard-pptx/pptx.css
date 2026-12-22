@@ -1,0 +1,97 @@
+/* Loaded after dashboard.css, whose tokens and components this page uses. */
+#start > .row:first-child, #compare > .row:first-child { margin-top: 0; }
+#start > p, #compare > p { margin: .75rem 0; }
+#working h1, #failed h1 { margin-bottom: 1rem; }
+#upload { grid-template-columns: 1fr 1fr; padding: 1.5rem; gap: 1.5rem; }
+#upload .row { margin: 0; }
+.file { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+.file output { color: var(--color-text-secondary); overflow-wrap: anywhere; min-width: 0; }
+.hint { font-size: var(--font-size-base); }
+
+progress { width: 100%; height: 1rem; }
+#steps { list-style: none; display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; padding: 0; margin: 0 0 1rem; color: var(--color-text-secondary); }
+#steps .now { color: var(--color-text-blue); font-weight: 600; }
+#steps .past::before { content: "✓ " / ""; color: var(--color-text-success); }
+
+#noticeBox { margin: 1rem 0; padding: .875rem 1.25rem; }
+summary { cursor: pointer; font-weight: 600; }
+#notice, #findings, #cautions { margin: .75rem 0 0; padding-left: 1.25rem; color: var(--color-text-secondary); }
+#compare h2 { margin: 0; }
+#sorting { margin: 1.5rem 0 1rem; }
+
+#slides { list-style: none; margin: 0; padding: 0; display: grid; gap: 1.25rem; }
+#slides > li {
+  background: var(--color-background-card);
+  border: thin solid var(--color-border);
+  border-radius: var(--radius-container);
+  padding: 1.25rem;
+}
+#slides > li:has(:checked) { border-color: var(--color-accent); box-shadow: inset 0 0 0 1px var(--color-accent); }
+#slides > li:nth-child(n + 4) { content-visibility: auto; contain-intrinsic-size: auto none auto 26rem; }
+.slide-head { display: flex; gap: .5rem .75rem; align-items: baseline; flex-wrap: wrap; }
+.slide-head h3 { margin-right: auto; }
+.badge {
+  padding: .1rem .6rem;
+  border-radius: var(--radius-element);
+  background: var(--color-background-muted);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-base);
+  font-weight: 600;
+}
+.badge.large { background: var(--color-background-red); color: var(--color-text-error); }
+.badge.medium { background: var(--color-background-orange); color: var(--color-text-warning); }
+.badge.small { background: var(--color-background-green); color: var(--color-text-success); }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin: .875rem 0; }
+figure { margin: 0; min-width: 0; }
+figcaption { color: var(--color-text-secondary); font-size: var(--font-size-base); margin-bottom: .25rem; }
+.picture {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: var(--ratio, 16 / 9);
+  padding: 0;
+  overflow: hidden;
+  background: var(--color-background-muted);
+  color: var(--color-text-secondary);
+  font-weight: 400;
+}
+.picture img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.swap { display: grid; grid-template-columns: auto 1fr; gap: .125rem .625rem; align-items: baseline; justify-content: start; }
+.swap .hint { grid-column: 2; }
+#action {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  margin-top: 1.25rem;
+  padding: .875rem 1.25rem;
+  background: var(--color-background-surface);
+  border: thin solid var(--color-border);
+  border-radius: var(--radius-container);
+  box-shadow: 0 -.25rem 1rem color-mix(in srgb, var(--color-background-inverted) 10%, transparent);
+}
+#action button { flex: none; }
+
+dialog:modal { overscroll-behavior: contain; }
+dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
+#confirm { width: min(36rem, 92%); max-height: 90dvh; }
+#confirm dl { display: grid; grid-template-columns: auto 1fr; gap: .5rem 1rem; margin: 1rem 0; }
+#confirm dt { color: var(--color-text-secondary); }
+#confirm dd { margin: 0; overflow-wrap: anywhere; }
+#confirm form, #question form, #zoom form { display: flex; margin: 1rem 0 0; }
+#confirm details { margin-top: 1rem; }
+#zoom { width: min(100rem, 97%); max-width: none; max-height: 96dvh; }
+#zoom .row { margin: 0 0 .75rem; flex-wrap: nowrap; }
+#zoom .row :is(button, form) { flex: none; }
+#zoom form { margin: 0; }
+#zoomImage { display: block; width: 100%; max-height: 80dvh; object-fit: contain; }
+
+@media (max-width: 40rem) {
+  #upload { grid-template-columns: 1fr; padding: 1rem; }
+  #slides > li { padding: 1rem; }
+  .pair { grid-template-columns: 1fr; gap: .75rem; }
+  #slides > li:nth-child(n + 4) { contain-intrinsic-size: auto none auto 36rem; }
+  .slide-head h3 { flex-basis: 100%; }
+}

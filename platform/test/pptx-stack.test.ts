@@ -5,6 +5,7 @@ import { App } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { PlatformStack } from '../lib/platform-stack.js';
+import { dashboardWithPptx, pptxPage } from '../lib/pptx-import.js';
 
 const ACCOUNT = '111111111111';
 const REGION = 'ap-northeast-2';
@@ -73,9 +74,17 @@ describe('pptxImport switch', () => {
     expect(() => synth({ pptxImport: 'yes' })).toThrow(/true or false/);
   });
 
-  it('changes nothing that exists but the distribution and what names its origins', () => {
+  it('changes nothing that exists but the distribution, what names its origins, and the dashboard files', () => {
     const changed = Object.keys(off).filter(id => JSON.stringify(off[id]) !== JSON.stringify(on[id]));
-    expect(changed.map(id => off[id].Type).filter(type => !/^AWS::(CloudFront::|Lambda::Permission$)/.test(type))).toEqual([]);
+    expect(changed.map(id => off[id].Type).filter(type => !/^AWS::(CloudFront::|Lambda::Permission$)/.test(type))).toEqual(['Custom::CDKBucketDeployment']);
+  });
+
+  it('deploys the page and the link to it only while it is on', () => {
+    const files = (resources: Resources) => Object.entries(resources)
+      .find(([id, r]) => r.Type === 'Custom::CDKBucketDeployment' && id.startsWith('WebFiles'))![1].Properties.SourceObjectKeys.length;
+    expect(files(on)).toBe(files(off) + 2);
+    expect(pptxPage(false)).toEqual([]);
+    expect(dashboardWithPptx()).toMatch(/<a class="button" href="pptx.html">PPTX 올리기<\/a>\s*<button class="primary" id="create">/);
   });
 
   it('answers before the existing API, on a function URL that only this distribution may call', () => {

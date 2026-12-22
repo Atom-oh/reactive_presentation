@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>PPTX 올리기 / Reactive Presentations</title>
+  <link rel="stylesheet" href="dashboard.css">
+  <link rel="stylesheet" href="pptx.css">
+  <script type="module" src="pptx.js"></script>
+</head>
+<body>
+  <header hidden>
+    <nav aria-label="계정">
+      <a id="home" target="_top">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 3h20M4 3v13h16V3M12 16v5m-4 0h8M8 12l3-4 3 2 2-3"/></svg>
+        Reactive Presentations
+      </a>
+      <a id="name" target="_top"></a>
+    </nav>
+    <nav id="sections" aria-label="발표자료">
+      <a target="_top" id="public">공개 발표자료</a>
+      <a target="_top" id="customersLink">고객 전용 자료</a>
+      <a target="_top" id="mine" aria-current="page">내 발표자료</a>
+    </nav>
+  </header>
+  <main>
+    <div id="status" role="status" tabindex="-1">로그인 확인 중…</div>
+    <button id="login" class="primary" hidden>다시 로그인</button>
+    <button id="allowStorage" class="primary" hidden>저장소 접근 허용</button>
+    <a id="backToHub" hidden target="_top">공개 발표자료로 돌아가기</a>
+
+    <section id="start" hidden>
+      <div class="row"><h1>PPTX 올리기</h1><a class="button toMine" target="_top">내 발표자료로 돌아가기</a></div>
+      <p>PPTX를 웹 발표자료로 바꾸고, 원본과 나란히 비교한 다음 게시합니다. 게시하기 전에는 나만 볼 수 있습니다.</p>
+      <form id="upload" class="card">
+        <div class="field">
+          <span id="pptxLabel">PPTX 파일</span>
+          <div class="file"><label class="button">파일 선택<input type="file" id="pptx" required accept=".pptx" aria-labelledby="pptxLabel" aria-describedby="pptxName pptxHint"></label><output id="pptxName">선택한 파일 없음</output></div>
+          <span class="hint" id="pptxHint">96 MB, 300장까지 올릴 수 있습니다. 암호가 걸린 파일과 매크로 파일(PPTM)은 쓸 수 없습니다.</span>
+        </div>
+        <div class="field">
+          <span id="pdfLabel">비교 기준 PDF (선택)</span>
+          <div class="file"><label class="button">파일 선택<input type="file" id="pdf" accept=".pdf" aria-labelledby="pdfLabel" aria-describedby="pdfName pdfHint"></label><output id="pdfName">선택한 파일 없음</output><button type="button" id="clearPdf" hidden>빼기</button></div>
+          <span class="hint" id="pdfHint">PowerPoint에서 PDF로 내보낸 파일을 함께 올리면 원본 그림이 PowerPoint 화면과 같아집니다. 없으면 서버가 비슷한 글꼴로 그립니다.</span>
+        </div>
+        <div class="field">
+          <label for="title">자료 이름</label>
+          <input id="title" required maxlength="160" autocomplete="off" aria-describedby="address">
+          <span class="hint" id="address" aria-live="polite">한글, 대소문자, 공백, 기호를 쓸 수 있습니다.</span>
+        </div>
+        <div class="field">
+          <label for="target">게시할 곳</label>
+          <select id="target" required aria-describedby="targetHint"></select>
+          <span class="hint" id="targetHint">변환한 뒤에는 바꿀 수 없습니다. 새 공개 폴더는 내 발표자료에서 먼저 만드세요.</span>
+        </div>
+        <div class="row wide"><span></span><button class="primary" id="send">올리고 변환하기</button></div>
+      </form>
+      <section id="earlier" hidden>
+        <h2>올린 파일</h2>
+        <p class="hint">원본과 변환 결과는 올린 지 <span id="keepDays">3</span>일 뒤 자동으로 삭제됩니다. 게시한 발표자료는 그대로 남습니다.</p>
+        <div id="jobs" class="grid"></div>
+      </section>
+    </section>
+
+    <section id="working" hidden>
+      <h1 id="workingTitle" tabindex="-1"></h1>
+      <div class="card">
+        <ol id="steps"></ol>
+        <progress id="bar" aria-labelledby="barText"></progress>
+        <p id="barText"></p>
+        <p class="hint" id="leave"></p>
+      </div>
+      <div class="row"><span></span><button id="cancelUpload" hidden>올리기 취소</button><button id="toStart" hidden>목록으로</button></div>
+    </section>
+
+    <section id="failed" hidden>
+      <h1 id="failedTitle" tabindex="-1">변환하지 못했습니다</h1>
+      <p class="callout" id="reason"></p>
+      <div class="row"><button class="danger" id="removeFailed">파일 삭제</button><button id="failedToStart">목록으로</button><button class="primary" id="retry">다시 변환</button></div>
+    </section>
+
+    <section id="compare" hidden>
+      <div class="row"><h1 id="compareTitle" tabindex="-1"></h1><button id="compareToStart">목록으로</button><button class="danger" id="remove">파일 삭제</button></div>
+      <p id="summary"></p>
+      <p class="callout" id="sourceNote" hidden></p>
+      <details class="card" id="noticeBox"><summary id="noticeTitle"></summary><ul id="notice"></ul></details>
+      <div class="row" id="sorting">
+        <h2>슬라이드 비교</h2>
+        <label class="choice">정렬 <select id="order"><option value="difference">차이가 큰 순서</option><option value="number">슬라이드 순서</option></select></label>
+      </div>
+      <ol id="slides"></ol>
+      <div id="action"><span id="chosen" role="status"></span><button class="primary" id="prepare">게시 전 확인</button></div>
+    </section>
+
+    <section id="done" hidden>
+      <h1 id="doneTitle" tabindex="-1">게시했습니다</h1>
+      <p><a id="live" target="_blank" rel="noopener noreferrer"></a></p>
+      <p id="doneNote"></p>
+      <div class="row"><span></span><button id="notes" hidden>발표자 노트 복사</button><button id="again">비교 화면으로</button><a class="button toMine" target="_top">내 발표자료로 돌아가기</a></div>
+    </section>
+  </main>
+
+  <dialog id="confirm" aria-labelledby="confirmTitle">
+    <h2 id="confirmTitle">게시할까요?</h2>
+    <dl>
+      <dt>이름</dt><dd id="confirmName"></dd>
+      <dt>주소</dt><dd id="confirmAddress" dir="ltr"></dd>
+      <dt>공개 범위</dt><dd id="confirmScope"></dd>
+      <dt>품질 점수</dt><dd id="confirmScore"></dd>
+    </dl>
+    <ul id="cautions"></ul>
+    <details id="findingsBox"><summary id="findingsTitle"></summary><ul id="findings"></ul></details>
+    <form method="dialog" class="row"><span></span><button value="" autofocus>취소</button><button value="publish" class="primary" id="publish">게시</button></form>
+  </dialog>
+  <dialog id="question" aria-labelledby="questionText">
+    <p id="questionText"></p>
+    <form method="dialog" class="row"><span></span><button value="" autofocus>취소</button><button value="ok" class="danger" id="yes">삭제</button></form>
+  </dialog>
+  <dialog id="zoom" aria-labelledby="zoomTitle">
+    <div class="row"><h2 id="zoomTitle"></h2><button id="swap"></button><form method="dialog"><button>닫기</button></form></div>
+    <img id="zoomImage" alt="">
+  </dialog>
+</body></html>

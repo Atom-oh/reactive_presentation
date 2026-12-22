@@ -793,9 +793,9 @@ Checks after the first deployment:
 
 ### PPTX upload and conversion (off by default)
 
-A signed-in publisher uploads a PPTX on the dashboard, compares every converted slide with the original, may show single slides as the original's picture, and publishes. No AI takes part. The page itself comes with the pull request after this one; leave the switch off until then. The converter is `pptx/` (see `pptx/README.md`), the API `api/src/pptx/`, the infrastructure `lib/pptx-import.ts`.
+A signed-in publisher uploads a PPTX on the dashboard, compares every converted slide with the original, may show single slides as the original's picture, and publishes. No AI takes part. The converter is `pptx/` (see `pptx/README.md`), the API `api/src/pptx/`, the page `lib/dashboard-pptx/`, the infrastructure `lib/pptx-import.ts`.
 
-The switch is `pptxImport` in `cdk.json`. While it is `"false"` the synthesized template is the one without this feature.
+The switch is `pptxImport` in `cdk.json`. While it is `"false"` the synthesized template is the one without this feature, and the dashboard has neither the page nor the link to it.
 
 1. The API takes the file in 4 MiB pieces (`/api/v1/pptx/jobs`, its own Lambda function behind CloudFront with IAM auth and OAC) and starts the converter, a container-image function of 5120 MB that runs for up to 15 minutes.
 2. The converter runs in `fsi-demo-vpc`'s two isolated subnets, looked up by Name tag. They have no route to the internet, and its security group opens nothing but S3 through the gateway endpoint. That endpoint is shared and has no policy for this feature, so code that broke out of the sandbox could still send its own job's files to a bucket of another account. Its role can only write logs; each call brings one-hour credentials for one job's folder, and Lambda tenant isolation gives every job its own environment.

@@ -63,7 +63,7 @@ const deploymentTo = (prefix: string) => {
 
 describe('PlatformStack', () => {
   describe('phone relay', () => {
-    const PROD = { ...CONTEXT, baseUrl: 'https://presentation.atomai.click', remoteRelay: 'true', remoteRelayStage: 'paths' };
+    const PROD = { ...CONTEXT, baseUrl: 'https://presentation.atomai.click', remoteRelay: 'true', remoteRelayStage: 'paths', remoteRelayBackend: 'gateway' };
     let relay: Template;
     let edge: Template;
     beforeAll(() => {
@@ -659,7 +659,7 @@ describe('Mac installer', () => {
     });
     try {
       const result = synth({
-        ...CONTEXT, remoteRelay: 'true', remoteRelayStage: 'paths', macInstallerCommit: commit, macInstallerSha256: digest,
+        ...CONTEXT, remoteRelay: 'true', remoteRelayStage: 'paths', remoteRelayBackend: 'gateway', macInstallerCommit: commit, macInstallerSha256: digest,
         'aws:cdk:disable-asset-staging': disabled,
       });
       expect(download).toHaveBeenCalledWith('curl', expect.arrayContaining([

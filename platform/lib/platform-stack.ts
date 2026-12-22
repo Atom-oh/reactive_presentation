@@ -1,5 +1,5 @@
 import { addMacInstaller } from './mac-installer.js';
-import { addRemote, type RelayStage } from './remote.js';
+import { addRemote, type RelayBackend, type RelayStage } from './remote.js';
 import { DEFAULT_PASSWORD_VIEW_DENY, parseDenyList } from '../api/src/password-view.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -218,7 +218,9 @@ export class PlatformStack extends Stack {
       ? addRemote(this, api, {
         baseUrl,
         stage: this.requiredContext('remoteRelayStage', 'the relay rollout step, committed in cdk.json') as RelayStage,
+        backend: this.requiredContext('remoteRelayBackend', 'the relay backend step, committed in cdk.json') as RelayBackend,
         edgeSecretVersion: this.optionalContext('remoteRelayEdgeSecretVersion'),
+        alarmTopicArn: this.optionalContext('remoteRelayAlarmTopicArn'),
       })
       : undefined;
     bucket.grantRead(api);

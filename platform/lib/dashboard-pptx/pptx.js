@@ -246,14 +246,14 @@ window.addEventListener('beforeunload', event => { if (uploading) event.preventD
 
 click('cancelUpload', async () => {
   const { id } = job;
-  await openStart();
+  await openStart().catch(() => {}); // the deletion matters more than the list
   await sending.catch(() => {}); // a piece that arrives after the deletion would stay behind
   try {
     await removeJob(id);
   } catch (error) {
     throw new Error('올리기를 멈췄지만 파일이 목록에 남았습니다. 목록에서 삭제하세요. ' + explain(error));
   } finally {
-    await openStart();
+    await openStart().catch(() => {});
   }
   message('올리기를 취소했습니다.');
 });
@@ -347,7 +347,7 @@ for (const id of ['toStart', 'failedToStart', 'compareToStart']) click(id, openS
 const chosen = new Set();
 const cards = new Map(); // slide number → its list item
 const loaded = []; // slides whose pictures are in memory, the oldest first
-const KEEP = 40;
+const KEEP = 16;
 let watcher;
 let queue = Promise.resolve();
 

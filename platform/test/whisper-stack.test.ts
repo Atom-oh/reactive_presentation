@@ -19,8 +19,8 @@ function synth(context: Record<string, unknown>) {
   const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   try {
     const stack = new PlatformStack(app, 'Test', { env: { account: '111111111111', region: 'ap-northeast-2' } });
-    const template = Template.fromStack(stack).toJSON() as { Resources: Record<string, Resource> };
-    return { resources: template.Resources, missing: app.synth().manifest.missing ?? [] };
+    const template = Template.fromStack(stack).toJSON() as { Resources: Record<string, Resource>; Outputs?: object };
+    return { resources: template.Resources, outputs: Object.keys(template.Outputs ?? {}), missing: app.synth().manifest.missing ?? [] };
   } finally {
     stderr.mockRestore();
   }
@@ -35,28 +35,42 @@ const statements = (all: Resources) => of(all, 'AWS::IAM::Policy').flatMap(([, p
 
 describe('Whisper on the TTOBAK GPU pool', () => {
   let off: ReturnType<typeof synth>;
+  let prepared: ReturnType<typeof synth>;
   let on: ReturnType<typeof synth>;
   beforeAll(() => {
     off = synth({});
+    prepared = synth({ liveWhisper: 'prepare' });
     on = synth({ liveWhisper: 'true', liveWhisperSecretVersion: VERSION });
   }, 180_000);
 
-  it('creates only the retained header secret while it is off', () => {
-    const [[, secret]] = of(off.resources, 'AWS::SecretsManager::Secret');
+  it('creates nothing while it is off', () => {
+    expect(of(off.resources, 'AWS::SecretsManager::Secret')).toEqual([]);
+    expect(off.outputs).not.toContain('LiveWhisperProofArn');
+    expect(JSON.stringify(off.resources)).not.toMatch(/LiveWhisper|live-stt/);
+    expect(of(off.resources, 'AWS::CloudFront::VpcOrigin')).toEqual([]);
+    expect(off.missing).toEqual([]);
+    expect(Object.keys(apiEnv(off.resources)).filter((k) => k.startsWith('WHISPER'))).toEqual([]);
+    expect(JSON.stringify(statements(off.resources))).not.toMatch(/autoscaling|elasticloadbalancing/);
+    expect(synth({ liveWhisper: 'false' }).resources).toEqual(off.resources);
+  }, 60_000);
+
+  it('adds only the retained header secret with prepare', () => {
+    const secrets = of(prepared.resources, 'AWS::SecretsManager::Secret');
+    expect(secrets).toHaveLength(1);
+    const [[id, secret]] = secrets;
+    const { [id]: _, ...rest } = prepared.resources;
+    expect(rest).toEqual(off.resources);
+    expect(prepared.outputs.filter((o) => !off.outputs.includes(o))).toEqual(['LiveWhisperProofArn']);
+    expect(prepared.missing).toEqual([]);
     expect(secret.Properties).toMatchObject({
       Name: '/remarp/live-stt/origin-verify',
       GenerateSecretString: { PasswordLength: 64, ExcludePunctuation: true, IncludeSpace: false },
     });
     expect(secret.DeletionPolicy).toBe('Retain');
-    expect(of(off.resources, 'AWS::CloudFront::VpcOrigin')).toEqual([]);
-    expect(off.missing).toEqual([]);
-    expect(Object.keys(apiEnv(off.resources)).filter((k) => k.startsWith('WHISPER'))).toEqual([]);
-    expect(JSON.stringify(cdn(off.resources))).not.toContain('live-stt');
-    expect(JSON.stringify(statements(off.resources))).not.toMatch(/autoscaling|elasticloadbalancing/);
   });
 
   it('adds nothing public: no VPC, load balancer, security group or rule, and finds the ALB by its stack', () => {
-    for (const { resources } of [off, on]) {
+    for (const { resources } of [off, prepared, on]) {
       expect(Object.values(resources).filter((r) => /^AWS::(EC2|ElasticLoadBalancingV2|AutoScaling)::/.test(r.Type))).toEqual([]);
     }
     // CDK also reads the VPC and security group of the load balancer it found.

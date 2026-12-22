@@ -21,7 +21,10 @@ export const WHISPER_SECRET_NAME = '/remarp/live-stt/origin-verify';
 
 export type LiveWhisperOptions = {
   baseUrl: string;
-  /** 'true' once TTOBAK's side is deployed. Otherwise only the secret exists, which TTOBAK's side needs first. */
+  /**
+   * 'false' (default) creates nothing, 'prepare' only the secret, which TTOBAK's side needs first, 'true' everything.
+   * After 'prepare', off means 'prepare': 'false' would leave the retained secret behind and its name taken.
+   */
   enabled?: string;
   /** Secrets Manager VersionId CloudFront sends. Unset: the version current at the first deploy. */
   secretVersion?: string;
@@ -35,10 +38,11 @@ export type LiveWhisperOptions = {
  */
 export function addLiveWhisper(stack: Stack, api: LambdaFunction, options: LiveWhisperOptions) {
   const { enabled = 'false', secretVersion } = options;
-  if (enabled !== 'true' && enabled !== 'false') throw new Error('CDK context "liveWhisper" must be true or false');
+  if (!['false', 'prepare', 'true'].includes(enabled)) throw new Error('CDK context "liveWhisper" must be false, prepare or true');
   if (secretVersion !== undefined && !/^[\w-]{32,64}$/.test(secretVersion)) {
     throw new Error('liveWhisperSecretVersion must be a Secrets Manager VersionId');
   }
+  if (enabled === 'false') return undefined;
   // TTOBAK's load balancer forwards Remarp's requests only with this value.
   const proof = new Secret(stack, 'LiveWhisperProof', {
     secretName: WHISPER_SECRET_NAME,
@@ -47,7 +51,7 @@ export function addLiveWhisper(stack: Stack, api: LambdaFunction, options: LiveW
     removalPolicy: RemovalPolicy.RETAIN,
   });
   new CfnOutput(stack, 'LiveWhisperProofArn', { value: proof.secretArn });
-  if (enabled === 'false') return undefined;
+  if (enabled === 'prepare') return undefined;
 
   api.addEnvironment('WHISPER_GROUP', TTOBAK.group);
   api.addEnvironment('WHISPER_POLICY', TTOBAK.wakePolicy);

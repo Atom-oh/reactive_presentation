@@ -2,6 +2,7 @@ import { addDeckPdf } from './deck-pdf.js';
 import { addLiveTranslate } from './live-translate.js';
 import { addLiveWhisper } from './live-whisper.js';
 import { addMacInstaller } from './mac-installer.js';
+import { addPptxImport, pptxImportEnabled, pptxPage } from './pptx-import.js';
 import { addRemote, type RelayBackend, type RelayStage } from './remote.js';
 import { DEFAULT_PASSWORD_VIEW_DENY, parseDenyList } from '../api/src/password-view.js';
 import { readFileSync } from 'node:fs';
@@ -36,6 +37,7 @@ export class PlatformStack extends Stack {
     const baseUrl = this.optionalContext('baseUrl') ?? DEFAULT_BASE_URL;
     const publisherGroup = this.optionalContext('publisherGroup');
     // Accounts that must never read customer passwords: emails and/or Cognito subs, or `none`.
+    const pptxEnabled = pptxImportEnabled(this.optionalContext('pptxImport'));
     const passwordViewDeny = this.optionalContext('passwordViewDeny') ?? DEFAULT_PASSWORD_VIEW_DENY;
     const deny = parseDenyList(passwordViewDeny);
     if (deny.emails.size && !deny.subs.size) {
@@ -165,6 +167,7 @@ export class PlatformStack extends Stack {
           baseUrl, authDomain, clientId: webClient.userPoolClientId,
           issuer: `https://cognito-idp.${this.region}.amazonaws.com/${userPoolId}`,
         }),
+        ...pptxPage(pptxEnabled),
       ],
     });
     new CfnOutput(this, 'DashboardUrl', { value: `${baseUrl}/hub/mine/` });
@@ -324,6 +327,14 @@ export class PlatformStack extends Stack {
       functionAssociations: [{ eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: portalRoute }],
     };
 
+    const pptxBehaviors = pptxEnabled ? addPptxImport(this, {
+      bucket, decks, versions, drafts, kvs, webOrigin, requestPolicy: apiRequestPolicy,
+      environment: {
+        USER_POOL_ID: userPoolId, CLIENT_ID: client.userPoolClientId, WEB_CLIENT_ID: webClient.userPoolClientId,
+        PASSWORD_VIEW_DENY: passwordViewDeny, BASE_URL: baseUrl, ...(publisherGroup ? { PUBLISHER_GROUP: publisherGroup } : {}),
+      },
+    }) : {};
+
     const distribution = new cloudfront.Distribution(this, 'Cdn', {
       domainNames: certificateArn ? [new URL(DEFAULT_BASE_URL).hostname] : undefined,
       certificate: certificateArn ? acm.Certificate.fromCertificateArn(this, 'ProductionCertificate', certificateArn) : undefined,
@@ -339,6 +350,7 @@ export class PlatformStack extends Stack {
       },
       additionalBehaviors: {
         ...Object.fromEntries(portalPages.map(page => [`/hub/${page}/`, portalBehavior])),
+        ...pptxBehaviors,
         '/api/*': {
           origin: apiOrigin,
           viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,

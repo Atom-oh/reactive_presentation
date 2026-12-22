@@ -47,8 +47,9 @@ Context values (`-c key=value`):
 | `publisherGroup` | no | when set, only members of this Cognito group may create or publish decks |
 | `passwordViewDeny` | no | comma-separated emails and Cognito subs that may never view customer passwords, or `none`; defaults to the shared demo account, by email `demo@atomai.click` and by its production-pool sub. Emails are compared case-insensitively with the `email` claim of the signature-verified ID token and subs with its `sub` claim; nothing the client sends takes part. A blank Lambda `PASSWORD_VIEW_DENY` counts as unset and keeps the default. List a sub for every account: the app clients in the shared pool let users write their own email, which would leave an email-only entry, and synth warns about a list with emails but no sub |
 | `translationDeny` | no | same format and default as `passwordViewDeny`: accounts that may not use live translation, which costs money per minute. The shared demo account is refused by default because its password is published. `none` allows everyone |
-| `liveWhisper` | no | `true` offers Korean captions from Whisper on TTOBAK's GPU hosts. The default `false` creates only the header secret that TTOBAK's side needs first. See *Korean captions from Whisper*; commit it in `cdk.json` when it is switched on, so that no later deploy removes the path |
+| `liveWhisper` | no | `true` offers Korean captions from Whisper on TTOBAK's GPU hosts. `prepare` creates only the header secret that TTOBAK's side needs first. The default `false` creates nothing. See *Korean captions from Whisper*; commit the value in `cdk.json` whenever it changes, so that no later deploy goes back |
 | `liveWhisperSecretVersion` | no | Secrets Manager VersionId of the header CloudFront sends to TTOBAK's load balancer. Set it for a rotation. Without it the header keeps the version that was current when CloudFront last changed |
+| `pptxImport` | in `cdk.json` | `"true"` adds [PPTX upload and conversion](#pptx-upload-and-conversion-off-by-default); `"false"` adds nothing |
 | `productionCertificateArn` | production only | existing us-east-1 ACM certificate covering presentation.atomai.click. Include on every production synth, diff and deploy to retain the CloudFront alias. DNS is managed separately. |
 
 Check the template first (no AWS changes), then deploy with the output in a log and the exit code checked:
@@ -806,14 +807,41 @@ Whisper counts neither as a session nor as audio time. A host costs about $0.99 
 
 Switching on, in this order:
 
-1. Deploy with `liveWhisper` unset. This creates the secret `/remarp/live-stt/origin-verify` and the output `LiveWhisperProofArn`.
+1. Commit `"liveWhisper": "prepare"` in `cdk.json` and deploy. This creates the secret `/remarp/live-stt/origin-verify` and the output `LiveWhisperProofArn`.
 2. TTOBAK deploys its side: the listener rule for that secret, the app client ID, the accounts to refuse, the Remarp limits, and fresh hosts.
-3. Check that all of step 2 is live, and that no deck or customer has the slug `live-stt`. The slug is not reserved: the path takes only `/live-stt/ws`, and the list of reserved slugs is part of the relay image, so a new entry would replace the relay task. Then commit `"liveWhisper": "true"` in `cdk.json` and deploy.
+3. Check that all of step 2 is live, and that no deck or customer has the slug `live-stt`. The slug is not reserved: the path takes only `/live-stt/ws`, and the list of reserved slugs is part of the relay image, so a new entry would replace the relay task. Then change it to `"true"` and deploy.
 4. Check one Korean and one mixed talk with the app, and pull the network once while Whisper gives the captions. An answer of 403 on the socket means that the header value differs from TTOBAK's rule.
 
-To switch off, set it back to `false` and deploy. The captions stay on Transcribe.
+To switch off, set it back to `prepare` and deploy. The captions stay on Transcribe. Do not go back to `false` after step 1: the stack would drop the secret but keep it in the account, and the next `prepare` or `true` would fail because the name is taken.
 
 Rotating the header secret: add a new version; TTOBAK's rule accepts both versions; deploy here with `liveWhisperSecretVersion` set to the new one and wait until CloudFront has deployed it; TTOBAK drops the old one. Replacing the app client works the same way: TTOBAK accepts the new client ID before Remarp deploys it. A missed step only means that captions stay on Transcribe.
+
+### PPTX upload and conversion (off by default)
+
+A signed-in publisher uploads a PPTX on the dashboard, compares every converted slide with the original, may show single slides as the original's picture, and publishes. No AI takes part. The converter is `pptx/` (see `pptx/README.md`), the API `api/src/pptx/`, the page `lib/dashboard-pptx/`, the infrastructure `lib/pptx-import.ts`.
+
+The switch is `pptxImport` in `cdk.json`. While it is `"false"` the synthesized template is the one without this feature, and the dashboard has neither the page nor the link to it.
+
+1. The API takes the file in 4 MiB pieces (`/api/v1/pptx/jobs`, its own Lambda function behind CloudFront with IAM auth and OAC) and starts the converter, a container-image function of 5120 MB that runs for up to 15 minutes.
+2. The converter runs in `fsi-demo-vpc`'s two isolated subnets, looked up by Name tag. They have no route to the internet, and its security group opens nothing but S3 through the gateway endpoint. That endpoint is shared and has no policy for this feature, so code that broke out of the sandbox could still send its own job's files to a bucket of another account. Its role can only write logs; each call brings one-hour credentials for one job's folder, and Lambda tenant isolation gives every job its own environment.
+3. Publishing checks the converted page and its SVG files again (`verify.ts` accepts only what the converter writes), compares the framework files with the pinned copy, and then uses the same code as every other deck. Password, quality score, PDF, phone remote, versions and deletion are therefore the existing ones.
+
+Access: everyone who may publish, except accounts on `passwordViewDeny`, because several people share the demo account and would see each other's originals. A job exists for its owner only; for administrators it does not.
+
+Retention: a job stops answering three days after its upload, and an hourly function deletes it with its files. Deleting the job deletes them at once; deleting the published deck does within about a minute, through the `Decks` table's stream. An S3 lifecycle rule of three days catches what those missed.
+
+Limits: 96 MB per file, 300 slides, 40 uploads, 20 conversions and 100 builds per user and day, two running conversions or builds per user and three in total. The last one is reserved concurrency and is taken from the account's quota.
+
+Cost: nothing runs while idle. In a container on a workstation with this function's memory and number of CPUs, real decks with 21 to 217 slides took 7 to 185 seconds; Lambda's CPUs may be slower. That is below 1.5 US cents each. The image is 1.6 GB in ECR, about $0.15 a month.
+
+To turn it on:
+
+1. Docker with `linux/arm64` has to work on the deploying machine; the first build downloads about 1 GB. The deploying identity needs the CDK lookup role for the VPC and the S3 prefix list.
+2. Check that the account has three concurrent executions to spare: `aws lambda get-account-settings --query AccountLimit.UnreservedConcurrentExecutions` must stay at 100 or more after them.
+3. Set `"pptxImport": "true"` in `cdk.json`, then follow [Deploy](#deploy) with the usual context. Expect only additions in the diff, except the distribution and the Lambda permissions of its origins: the new behavior comes before `/api/*`, so CDK numbers that origin anew.
+4. Convert, publish and delete one small deck: publishing also relies on the checksums S3 reports, which the tests only imitate. If the log of `PptxConverterName` says that the socket filter was refused, Lambda's kernel does not allow the sandbox: every job fails, nothing runs without it. Turn the switch off again.
+
+Turning it off removes the functions, the network interfaces (Lambda can take 20 minutes) and the jobs table. The private bucket stays, and its lifecycle rule empties it. Published decks are not affected.
 
 ### Public topic folders
 

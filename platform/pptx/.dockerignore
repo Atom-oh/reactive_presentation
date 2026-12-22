@@ -1,0 +1,6 @@
+*
+!converter
+!worker
+!requirements.txt
+!fonts.conf
+**/__pycache__

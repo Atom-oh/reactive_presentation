@@ -1,5 +1,4 @@
-import { fileURLToPath } from 'node:url';
-import { Duration, IgnoreMode, RemovalPolicy, Stack } from 'aws-cdk-lib';
+import { Duration, RemovalPolicy, Stack, Stage } from 'aws-cdk-lib';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
@@ -13,8 +12,7 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import type { ISecret } from 'aws-cdk-lib/aws-secretsmanager';
 import { Topic } from 'aws-cdk-lib/aws-sns';
 import { Construct } from 'constructs';
-
-const file = (path: string) => fileURLToPath(new URL(path, import.meta.url));
+import { relayImageContext } from './relay-image.js';
 
 /**
  * The account's demo VPC (owner policy: no new VPC). Looked up by Name tag at synth time; a
@@ -116,9 +114,7 @@ export class RelayService extends Construct {
       runtimePlatform: { cpuArchitecture: ecs.CpuArchitecture.ARM64, operatingSystemFamily: ecs.OperatingSystemFamily.LINUX },
     });
     task.addContainer('Relay', {
-      image: ecs.ContainerImage.fromAsset(file('..'), {
-        file: 'relay/Dockerfile', platform: Platform.LINUX_ARM64, ignoreMode: IgnoreMode.DOCKER,
-      }),
+      image: ecs.ContainerImage.fromAsset(relayImageContext(Stage.of(this)!.outdir), { platform: Platform.LINUX_ARM64 }),
       portMappings: [{ containerPort: RELAY_CONTAINER_PORT, protocol: ecs.Protocol.TCP }],
       readonlyRootFilesystem: true,
       stopTimeout: Duration.seconds(30),

@@ -814,7 +814,7 @@ To turn it on:
 1. Docker with `linux/arm64` has to work on the deploying machine; the first build downloads about 1 GB. The deploying identity needs the CDK lookup role for the VPC and the S3 prefix list.
 2. Check that the account has three concurrent executions to spare: `aws lambda get-account-settings --query AccountLimit.UnreservedConcurrentExecutions` must stay at 100 or more after them.
 3. Set `"pptxImport": "true"` in `cdk.json`, then follow [Deploy](#deploy) with the usual context. Expect only additions in the diff, except the distribution and the Lambda permissions of its origins: the new behavior comes before `/api/*`, so CDK numbers that origin anew.
-4. Convert, publish and delete one small deck: publishing also relies on the checksums S3 reports, which the tests only imitate. If the log of `PptxConverterName` says that the socket filter was refused, Lambda's kernel does not allow the sandbox: every job fails, nothing runs without it. Turn the switch off again.
+4. Convert, publish and delete one small deck: publishing also relies on the checksums S3 reports, which the tests only imitate. If the log of `PptxConverterName` says that the sandbox does not hold or that the socket filter was refused (`pptx/README.md`, Untrusted files), every job fails and nothing runs without it. Turn the switch off again.
 
 Turning it off removes the functions, the network interfaces (Lambda can take 20 minutes) and the jobs table. The private bucket stays, and its lifecycle rule empties it. Published decks are not affected.
 

@@ -283,12 +283,12 @@ def build(job, event, folder):
 
 
 def handler(event, _context=None):
-    jail.protect_parent()
     jail.clear_temp()
     jail.peak[0] = 0
     job = Job(event)
     summary = {"job": event["prefix"][5:], "action": event["action"]}
     try:
+        jail.check()
         with tempfile.TemporaryDirectory(prefix="job-") as folder:
             job.folder = Path(folder).resolve()
             summary.update({"convert": convert, "build": build}[event["action"]](job, event, job.folder))

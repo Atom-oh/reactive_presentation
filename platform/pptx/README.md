@@ -39,7 +39,17 @@ The check skips a page over 4 MB (`SCAN_FILE_LIMIT`), secrets included, because 
 
 ### Untrusted files
 
-LibreOffice, poppler, Chromium and the converter each run in `jail.py`: no internet sockets, no credentials, a clean environment, their own temporary home, and a time and memory limit that ends the whole process tree. If the kernel refuses the socket filter the job fails. Only the Python parent talks to S3, with credentials that come with the call and open that job's folder. Logs carry counts, times and error types, never text from the file.
+LibreOffice, poppler, Chromium and the converter each run in `jail.py`: no internet sockets, no credentials, a clean environment, their own temporary home, and a time and memory limit that ends the whole process tree. Only the Python parent talks to S3, with credentials that come with the call and open that job's folder.
+
+They run as the same user as that parent, so three things keep them out of it:
+
+- The parent runs from `python-parent`, a copy of Python with mode 0111. The kernel makes a process whose user cannot read its executable unreadable for that user's other processes (`would_dump` in `fs/exec.c`), from its first instruction on. `prctl(PR_SET_DUMPABLE)` would do the same, but Lambda refused one of the two `prctl` calls an earlier version made.
+- A Landlock domain, where the kernel has it, does the same for every other process outside the sandbox, such as Lambda's init.
+- After a step, every process of this user that was not there before it is killed, whoever its parent is by then.
+
+Before every job `probe.py` runs in the sandbox and tries to open an internet socket and the memory and environment of every other process. If anything opens, or the kernel refuses the socket filter, the job fails before its upload is read, and the log says `the sandbox does not hold here` with a code (81 network, 82 environment variables, 83 another process) or `the kernel refused the socket filter`.
+
+Logs carry counts, times and error types, never text from the file.
 
 ### Fonts
 
@@ -57,7 +67,7 @@ LibreOffice, poppler, Chromium and the converter each run in `jail.py`: no inter
 
 ### Tests
 
-The unit tests need Python only. `tests/test_container.py` runs the worker in its real image without a network:
+The unit tests need Python only. `tests/test_container.py` runs the worker in its real image without a network, also under a seccomp profile that refuses `prctl` and other calls as Lambda did or may:
 
 ```bash
 docker build --platform linux/arm64 -t remarp-pptx platform/pptx

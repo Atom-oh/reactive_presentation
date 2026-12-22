@@ -21,5 +21,8 @@ COPY converter converter
 COPY worker worker
 # Lambda runs as an unprivileged user, and COPY keeps the modes of the machine that built the image.
 RUN chmod -R a+rX . /etc/fonts/local.conf && fc-cache -f
-ENTRYPOINT ["/opt/venv/bin/python", "-m", "awslambdaric"]
+# The process that holds the credentials runs from a copy that its user may execute but not read. The kernel then keeps
+# every other process of that user out of its memory and environment (worker/jail.py, check).
+RUN cp --remove-destination "$(readlink -f /opt/venv/bin/python)" /opt/venv/bin/python-parent && chmod 0111 /opt/venv/bin/python-parent
+ENTRYPOINT ["/opt/venv/bin/python-parent", "-m", "awslambdaric"]
 CMD ["worker.handler.handler"]

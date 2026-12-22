@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -15,19 +16,56 @@ IMAGE = os.environ.get("PPTX_IMAGE")
 INSIDE = os.environ.get("PPTX_INSIDE") == "1"
 
 
+PARENT, READABLE = "/opt/venv/bin/python-parent", "/opt/venv/bin/python"
+# Lambda refused prctl(PR_SET_DUMPABLE) or prctl(PR_SET_CHILD_SUBREAPER) with EPERM; its log does not say which, and its
+# filter is not documented. So refuse every option except names and reading, and what container hosts usually refuse.
+PRCTL_ALLOWED = (15, 16, 3, 21, 23, 39)
+HOST = [{"names": ["prctl"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1, "args": [{"index": 0, "value": n, "op": "SCMP_CMP_EQ"}]}
+        for n in range(1, 80) if n not in PRCTL_ALLOWED]
+HOST.append({"names": ["ptrace", "process_vm_readv", "process_vm_writev", "unshare", "setns", "mount", "umount2", "pivot_root", "chroot",
+                       "bpf", "perf_event_open", "userfaultfd", "keyctl", "add_key", "request_key", "io_uring_setup", "kcmp"],
+             "action": "SCMP_ACT_ERRNO", "errnoRet": 1})
+
+
+def refused(*names):
+    return [*HOST, {"names": list(names), "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]
+
+
 @unittest.skipUnless(IMAGE and not INSIDE, "set PPTX_IMAGE to a built image")
 class Image(unittest.TestCase):
-    def test_the_worker_in_its_image(self):
-        done = subprocess.run(
-            ["docker", "run", "--rm", "--network", "none", "--ipc", "none", "--read-only", "--tmpfs", "/tmp:size=2g", "--user", f"{os.getuid()}:{os.getgid()}",
-             "--memory", "5120m", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-v", f"{TESTS}:/tests:ro",
-             "-e", "PPTX_INSIDE=1", "-e", "SECRET_MARKER=parent-only", "-e", "AWS_DEFAULT_REGION=ap-northeast-2",
-             "--entrypoint", "/opt/venv/bin/python", IMAGE, "-B", "/tests/test_container.py"], capture_output=True, text=True)
+    def inside(self, tests, python=PARENT, refuse=None, init=False):
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as profile:
+            json.dump({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": refuse}, profile)
+            profile.flush()
+            host = ["--security-opt", f"seccomp={profile.name}", "--security-opt", "no-new-privileges"] if refuse else []
+            host += ["--init"] if init else []  # a readable process of the same user, as Lambda's init may be
+            done = subprocess.run(
+                ["docker", "run", "--rm", "--network", "none", "--ipc", "none", "--read-only", "--tmpfs", "/tmp:size=2g", "--user", f"{os.getuid()}:{os.getgid()}",
+                 "--memory", "5120m", "--cap-drop", "ALL", *host, "-v", f"{TESTS}:/tests:ro",
+                 "-e", "PPTX_INSIDE=1", "-e", "SECRET_MARKER=parent-only", "-e", "AWS_DEFAULT_REGION=ap-northeast-2",
+                 "--entrypoint", python, IMAGE, "-B", "/tests/test_container.py", tests], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout[-4000:] + done.stderr[-4000:])
 
+    def test_the_worker_in_its_image(self):
+        self.inside("Inside")
 
-@unittest.skipUnless(INSIDE, "runs in the container")
-class Inside(unittest.TestCase):
+    def test_the_worker_where_the_host_refuses_what_lambda_may_refuse(self):
+        self.inside("Inside", refuse=HOST, init=True)
+
+    def test_nothing_is_opened_without_the_socket_filter(self):
+        self.inside("NoFilter", refuse=refused("seccomp"))
+
+    def test_nothing_is_opened_when_the_parent_can_be_read(self):
+        self.inside("Readable", python=READABLE, refuse=refused("landlock_create_ruleset"))
+
+    def test_nothing_is_opened_when_the_init_process_can_be_read(self):
+        self.inside("Readable", refuse=refused("landlock_create_ruleset"), init=True)
+
+    def test_the_worker_without_landlock_and_without_such_a_process(self):
+        self.inside("Inside", refuse=refused("landlock_create_ruleset"))
+
+
+class Call(unittest.TestCase):
     PREFIX = "jobs/00000000-0000-4000-8000-000000000001"
     BUILD = "00000000-0000-4000-8000-000000000002"
 
@@ -53,6 +91,30 @@ class Inside(unittest.TestCase):
         access = {"accessKeyId": "a", "secretAccessKey": "b", "sessionToken": "c"}
         return self.handler.handler({"action": action, "prefix": self.PREFIX, "bucket": "b", "credentials": access, **more})
 
+    def json(self, name):
+        return json.loads(self.store[f"{self.PREFIX}/{name}"])
+
+    def refuses(self, why):
+        """A failed job with a status, the reason in the log, and the upload never read."""
+        summary = self.call("convert", title="x", parts={"pptx": 1})
+        self.assertIn(why, summary["failed"])
+        self.assertEqual((list(self.store), self.json("status.json")["code"]), ([f"{self.PREFIX}/status.json"], "internal"))
+
+
+@unittest.skipUnless(INSIDE, "runs in the container")
+class NoFilter(Call):
+    def test_fails_closed(self):
+        self.refuses("the kernel refused the socket filter")
+
+
+@unittest.skipUnless(INSIDE, "runs in the container")
+class Readable(Call):
+    def test_fails_closed(self):
+        self.refuses("the sandbox does not hold here, code 83")
+
+
+@unittest.skipUnless(INSIDE, "runs in the container")
+class Inside(Call):
     def convert(self, slides, pdf=None):
         import tempfile
 
@@ -66,9 +128,6 @@ class Inside(unittest.TestCase):
             self.store[f"{self.PREFIX}/in/pdf.000"] = pdf
             parts["pdf"] = 1
         return self.call("convert", title="시험", parts=parts)
-
-    def json(self, name):
-        return json.loads(self.store[f"{self.PREFIX}/{name}"])
 
     def test_convert_compare_and_build(self):
         import fixture
@@ -128,7 +187,7 @@ class Inside(unittest.TestCase):
     def test_a_step_reaches_neither_the_network_nor_this_process(self):
         import tempfile
         from worker import jail
-        jail.protect_parent()
+        jail.check()
         probe = """
 import os, socket, sys
 seen = []
@@ -139,7 +198,7 @@ for family in (socket.AF_INET, socket.AF_INET6):
         pass
 socket.socket(socket.AF_UNIX)
 if any("marker" in key.lower() or key.startswith("AWS") for key in os.environ): seen.append("environment")
-for name in ("environ", "mem"):
+for name in ("environ", "mem", "maps", "fd/0"):
     try:
         open(f"/proc/{sys.argv[2]}/{name}", "rb").read(1); seen.append(name)
     except (PermissionError, OSError):
@@ -154,13 +213,12 @@ open(sys.argv[1], "w").write(repr(seen))
     def test_time_and_memory_limits_end_a_step_and_its_children(self):
         import time
         from worker import jail
-        jail.protect_parent()
-        started = time.monotonic()
-        self.assertEqual(jail.run(["/bin/sh", "-c", "setsid sleep 60 & sleep 60"], timeout=1, memory_mb=500), -1)
+        started, before = time.monotonic(), jail.processes()
+        self.assertEqual(jail.run(["/bin/sh", "-c", "(setsid sleep 60 &) ; (setsid /opt/venv/bin/python-parent -c 'import time; time.sleep(60)' &) ; sleep 60"], timeout=1, memory_mb=500), -1)
         self.assertEqual(jail.run([sys.executable, "-c", "x = b'1' * (600 << 20); import time; time.sleep(60)"],
                                   timeout=30, memory_mb=300), -1)
         self.assertLess(time.monotonic() - started, 15)
-        self.assertEqual(jail.descendants(), [])
+        self.assertEqual(jail.processes(), before)
 
 
 if __name__ == "__main__":

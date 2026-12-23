@@ -23,7 +23,7 @@ def main():
         except OSError:
             continue
         return NETWORK
-    if any(name.startswith(("AWS_", "LAMBDA_", "_")) for name in os.environ):
+    if any(name.startswith(("AWS_", "ECS_", "PPTX_")) for name in os.environ):
         return ENVIRONMENT
     # Not only the parent: any process of this user that holds credentials or a connection would do.
     others = [entry for entry in os.listdir("/proc") if entry.isdigit() and int(entry) != os.getpid()]

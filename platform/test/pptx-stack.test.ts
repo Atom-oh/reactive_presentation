@@ -28,7 +28,13 @@ const vpc = (secondIsolated = 'Isolated') => ({
 });
 const PREFIXES = `cc-api-provider:account=${ACCOUNT}:expectedMatchCount=exactly-one:propertiesToReturn.0=PrefixListId:`
   + `propertyMatch.PrefixListName=com.amazonaws.${REGION}.s3:region=${REGION}:typeName=AWS$:$:EC2$:$:PrefixList`;
+// The groups end in a (wide), b (shared by all three) and c.
+const endpoint = (name: string, groups: string[]) => ({
+  [`cc-api-provider:account=${ACCOUNT}:expectedMatchCount=exactly-one:propertiesToReturn.0=SecurityGroupIds:propertyMatch.ServiceName=com.amazonaws.${REGION}.${name}`
+    + `:propertyMatch.VpcId=vpc-0123456789abcdef0:region=${REGION}:typeName=AWS$:$:EC2$:$:VPCEndpoint`]: [{ SecurityGroupIds: groups }],
+});
 const BASE = {
+  ...endpoint('ecr.api', ['sg-0000000000000000a', 'sg-0000000000000000b']), ...endpoint('ecr.dkr', ['sg-0000000000000000a', 'sg-0000000000000000b']), ...endpoint('logs', ['sg-0000000000000000b', 'sg-0000000000000000c']),
   userPoolId: 'ap-northeast-2_TEST', authDomain: 'example-auth', 'aws:cdk:bundling-stacks': [],
   [VPC]: vpc(), [PREFIXES]: [{ PrefixListId: 'pl-0123456789abcdef0' }],
 };
@@ -101,26 +107,78 @@ describe('pptxImport switch', () => {
     }
   });
 
-  it('runs the converter in the isolated subnets, reaching S3 only', () => {
-    const converter = find('AWS::Lambda::Function', 'PptxConverter');
-    expect(converter.VpcConfig.SubnetIds).toEqual(['subnet-00000000000000003', 'subnet-00000000000000004']);
-    expect(converter.ReservedConcurrentExecutions).toBe(3);
-    expect(converter.TenancyConfig).toEqual({ TenantIsolationMode: 'PER_TENANT' });
-    const group = find('AWS::EC2::SecurityGroup', 'PptxConverterSecurity');
-    expect(group.SecurityGroupIngress).toBeUndefined();
+  const egress = (resources: Resources) => {
+    const [, group] = Object.entries(resources).find(([id, r]) => r.Type === 'AWS::EC2::SecurityGroup' && id.startsWith('PptxConverterSecurity'))!;
+    expect(group.Properties.SecurityGroupIngress).toBeUndefined();
+    return [...(group.Properties.SecurityGroupEgress ?? []),
+      ...Object.values(resources).filter(r => r.Type === 'AWS::EC2::SecurityGroupEgress').map(r => r.Properties)]
+      .filter(rule => /Remarp|S3 through|ECR and Logs/.test(rule.Description))
+      .map(rule => [rule.DestinationPrefixListId ?? rule.DestinationSecurityGroupId ?? rule.CidrIp, rule.FromPort, rule.ToPort])
+      .sort();
+  };
+
+  it('runs the converter without a way in, and out only to S3 and the endpoints Fargate needs', () => {
+    expect(egress(on)).toEqual([['pl-0123456789abcdef0', 443, 443], ['sg-0000000000000000b', 443, 443]]);
+    expect(egress(synth({ pptxImport: 'true', ...endpoint('logs', ['sg-0000000000000000c']) })))
+      .toEqual([['pl-0123456789abcdef0', 443, 443], ...['a', 'b', 'c'].map(end => [`sg-0000000000000000${end}`, 443, 443])]);
     expect(added().filter(([, r]) => r.Type === 'AWS::EC2::SecurityGroupIngress')).toEqual([]);
-    const egress = [...(group.SecurityGroupEgress ?? []), ...added().filter(([, r]) => r.Type === 'AWS::EC2::SecurityGroupEgress').map(([, r]) => r.Properties)];
-    expect(egress).toEqual([expect.objectContaining({ DestinationPrefixListId: 'pl-0123456789abcdef0', FromPort: 443, ToPort: 443 })]);
     expect(JSON.stringify(added())).not.toContain('0.0.0.0/0');
-    expect(added().filter(([, r]) => /^AWS::EC2::(VPC|Subnet|EIP|NatGateway)$|LoadBalancer/.test(r.Type))).toEqual([]);
+    expect(added().filter(([, r]) => /^AWS::EC2::(VPC|VPCEndpoint|Subnet|EIP|NatGateway)$|LoadBalancer|ECS::Service/.test(r.Type))).toEqual([]);
+  });
+
+  it('gives the task the settings its sandbox was tested with', () => {
+    const task = find('AWS::ECS::TaskDefinition', 'PptxConverter');
+    expect(task).toMatchObject({ Cpu: '2048', Memory: '8192', NetworkMode: 'awsvpc', RuntimePlatform: { CpuArchitecture: 'ARM64' }, Volumes: [{ Name: 'tmp' }] });
+    expect(task.ContainerDefinitions).toHaveLength(1);
+    const [container] = task.ContainerDefinitions;
+    expect(container).toMatchObject({
+      User: '10001:10001', ReadonlyRootFilesystem: true, LinuxParameters: { Capabilities: { Drop: ['ALL'] } },
+      MountPoints: [{ ContainerPath: '/tmp', ReadOnly: false, SourceVolume: 'tmp' }],
+    });
+    // An init process or ECS Exec would add a process that the sandboxed programs could read.
+    expect(container.LinuxParameters.InitProcessEnabled).toBeUndefined();
+    expect(container.Environment.map((e: { Name: string }) => e.Name)).toEqual(['PPTX_BUCKET', 'PPTX_TASK_ROLE_ID']);
+    expect(container.Secrets ?? container.PortMappings).toBeUndefined();
+    const { PPTX_SUBNETS } = find('AWS::Lambda::Function', 'PptxApi').Environment.Variables;
+    expect(PPTX_SUBNETS).toBe('subnet-00000000000000003,subnet-00000000000000004');
+  });
+
+  it('lets the API and the cleanup run this task in this cluster only, with its own roles', () => {
+    for (const fn of ['PptxApi', 'PptxCleanup']) {
+      const all = statements(fn) as { Action: string | string[]; Resource: unknown; Condition?: Record<string, Record<string, unknown>> }[];
+      const of = (action: string) => all.filter(s => [s.Action].flat().includes(action));
+      const inCluster = { ArnEquals: { 'ecs:cluster': { 'Fn::GetAtt': [expect.stringMatching(/^PptxCluster/), 'Arn'] } } };
+      expect(of('ecs:RunTask')).toEqual([expect.objectContaining({ Resource: { Ref: expect.stringMatching(/^PptxConverter/) }, Condition: inCluster })]);
+      expect(of('ecs:StopTask')).toEqual([expect.objectContaining({ Condition: inCluster })]);
+      expect(of('iam:PassRole')).toEqual([expect.objectContaining({
+        Resource: [{ 'Fn::GetAtt': [expect.stringMatching(/^PptxConverterTaskRole/), 'Arn'] }, { 'Fn::GetAtt': [expect.stringMatching(/^PptxConverterExecutionRole/), 'Arn'] }],
+        Condition: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } },
+      })]);
+      expect(all.flatMap(s => s.Action).filter(action => /^(ecs|iam|sts):/.test(action)).sort())
+        .toEqual(['ecs:DescribeTasks', 'ecs:RunTask', 'ecs:StopTask', 'iam:PassRole', 'sts:AssumeRole']);
+    }
+  });
+
+  it('goes on when a task stops, and every five minutes', () => {
+    const cluster = { 'Fn::GetAtt': [expect.stringMatching(/^PptxCluster/), 'Arn'] };
+    expect(find('AWS::Events::Rule', 'PptxTaskStopped').EventPattern)
+      .toEqual({ source: ['aws.ecs'], 'detail-type': ['ECS Task State Change'], detail: { clusterArn: [cluster], lastStatus: ['STOPPED'] } });
+    expect(find('AWS::Events::Rule', 'PptxCleanupTimer').ScheduleExpression).toBe('rate(5 minutes)');
+  });
+
+  it('gets through the first pass of the CLI, before anything is looked up', () => {
+    const lookups = Object.fromEntries(Object.keys(BASE).filter(key => key.includes('-provider:')).map(key => [key, undefined]));
+    expect(() => synth({ pptxImport: 'true', ...lookups })).not.toThrow();
   });
 
   it('refuses a subnet that has a way out', () => {
     expect(() => synth({ pptxImport: 'true', [VPC]: vpc('Private') })).toThrow(/no route to the internet/);
   });
 
-  it('gives the converter no permission, and job credentials one folder at most', () => {
-    expect(statements('PptxConverterServiceRole').filter(s => s.Effect === 'Allow')).toEqual([]);
+  it('lets a task read and remove its own request only, and job credentials open one folder at most', () => {
+    const own = statements('PptxConverterTaskRole');
+    expect(own).toEqual([expect.objectContaining({ Action: ['s3:GetObject', 's3:DeleteObject'] })]);
+    expect(own[0].Resource).toEqual({ 'Fn::Join': ['', [{ 'Fn::GetAtt': [expect.stringMatching(/^PptxFiles/), 'Arn'] }, '/tasks/${aws:userid}/request.json']] });
     const access = statements('PptxAccess');
     expect(access).toHaveLength(1);
     expect(access[0].Action).toEqual(['s3:GetObject', 's3:PutObject']);
@@ -133,7 +191,7 @@ describe('pptxImport switch', () => {
     expect(files.LifecycleConfiguration.Rules[0]).toMatchObject({ ExpirationInDays: 3, Prefix: 'jobs/', Status: 'Enabled' });
     expect(files.VersioningConfiguration).toBeUndefined();
     expect(JSON.stringify(distribution())).not.toContain('PptxFiles');
-    expect(find('AWS::Events::Rule', 'PptxCleanup').ScheduleExpression).toBe('rate(1 hour)');
+    expect(files.LifecycleConfiguration.Rules[1]).toMatchObject({ ExpirationInDays: 1, Prefix: 'tasks/', Status: 'Enabled' });
     expect(JSON.stringify(find('AWS::Lambda::EventSourceMapping', 'PptxCleanup').FilterCriteria)).toContain('deleted');
   });
 });

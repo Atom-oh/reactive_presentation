@@ -1,19 +1,22 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { CfnOutput, Duration, IgnoreMode, RemovalPolicy, Size, Stack } from 'aws-cdk-lib';
+import { ContextProvider, Duration, IgnoreMode, RemovalPolicy, Stack } from 'aws-cdk-lib';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import { Platform } from 'aws-cdk-lib/aws-ecr-assets';
+import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { DynamoEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import { LogLevel, NodejsFunction, type NodejsFunctionProps } from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
+import { ContextProvider as Lookup } from 'aws-cdk-lib/cloud-assembly-schema';
 import type { Construct } from 'constructs';
 import { RELAY_VPC_NAME } from './relay-service.js';
 
@@ -39,6 +42,26 @@ export function dashboardWithPptx(): string {
 export const pptxPage = (enabled: boolean): s3deploy.ISource[] => (enabled
   ? [s3deploy.Source.asset(file('./dashboard-pptx')), s3deploy.Source.data('index.html', dashboardWithPptx())] : []);
 
+/**
+ * The security groups in front of the endpoints Fargate pulls the image and writes the log through. A group that all
+ * of them share opens the fewest other endpoints; without one, each endpoint's own groups are opened.
+ */
+function endpointGroups(scope: Construct, vpcId: string): string[] {
+  const found = ['ecr.api', 'ecr.dkr', 'logs'].map(name => {
+    const [endpoint] = ContextProvider.getValue(scope, {
+      provider: Lookup.CC_API_PROVIDER,
+      props: {
+        typeName: 'AWS::EC2::VPCEndpoint', propertyMatch: { VpcId: vpcId, ServiceName: `com.amazonaws.${Stack.of(scope).region}.${name}` },
+        propertiesToReturn: ['SecurityGroupIds'], expectedMatchCount: 'exactly-one',
+      },
+      dummyValue: [{ SecurityGroupIds: ['sg-1234567890'] }],
+    }).value as { SecurityGroupIds: string[] }[];
+    return endpoint.SecurityGroupIds;
+  });
+  const shared = found[0].filter(group => found.every(groups => groups.includes(group))).sort();
+  return shared.length ? shared.slice(0, 1) : [...new Set(found.flat())].sort();
+}
+
 type Options = {
   bucket: s3.IBucket;
   decks: dynamodb.Table;
@@ -54,10 +77,11 @@ type Options = {
 /**
  * PPTX upload, conversion and comparison on the dashboard (platform/pptx, api/src/pptx). It costs nothing while idle.
  *
- * The converter reads untrusted documents. It runs in the demo VPC's isolated subnets, which have no route to the
- * internet; its security group opens nothing but S3; its role can only write logs; each call brings credentials for
- * one job's folder; and tenant isolation gives every job its own environment. Its files live in a private bucket
- * that CloudFront does not know, and its API is a separate function, so the existing API keeps its permissions.
+ * The converter reads untrusted documents, each job in a Fargate task of its own (api/src/pptx/run.ts). It runs in the
+ * demo VPC's isolated subnets, which have no route to the internet; its security group opens nothing but S3 and the
+ * endpoints Fargate needs to start it; and its role can only fetch the one job meant for it, which brings credentials
+ * for that job's folder. Its files live in a private bucket that CloudFront does not know, and its API is a separate
+ * function, so the existing API keeps its permissions.
  *
  * Returns the behaviors for the platform distribution. They must come before `/api/*`: the first match wins.
  */
@@ -69,8 +93,11 @@ export function addPptxImport(scope: Construct, o: Options): Record<string, clou
     enforceSSL: true,
     versioned: false, // a deleted original is gone
     removalPolicy: RemovalPolicy.RETAIN,
-    // The hourly cleanup deletes a job after three days. This catches what it missed.
-    lifecycleRules: [{ prefix: 'jobs/', expiration: Duration.days(3), abortIncompleteMultipartUploadAfter: Duration.days(1) }],
+    // The cleanup deletes a job after three days, and a task its request at once. This catches what they missed.
+    lifecycleRules: [
+      { prefix: 'jobs/', expiration: Duration.days(3), abortIncompleteMultipartUploadAfter: Duration.days(1) },
+      { prefix: 'tasks/', expiration: Duration.days(1) },
+    ],
   });
   const jobs = new dynamodb.Table(scope, 'PptxJobs', {
     billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
@@ -93,32 +120,39 @@ export function addPptxImport(scope: Construct, o: Options): Record<string, clou
   const isolated = new Set(vpc.isolatedSubnets.map(s => s.subnetId));
   if (subnets.some(s => !isolated.has(s.subnetId))) throw new Error(`${RELAY_VPC_NAME}: ${SUBNET_NAMES.join(', ')} must have no route to the internet`);
   const securityGroup = new ec2.SecurityGroup(scope, 'PptxConverterSecurity', {
-    vpc, allowAllOutbound: false, description: 'Remarp PPTX converter: no ingress, egress to S3 only',
+    vpc, allowAllOutbound: false, description: 'Remarp PPTX converter: no ingress, egress to S3, ECR and Logs only',
   });
   const s3Prefixes = ec2.PrefixList.fromLookup(scope, 'S3Prefixes', { prefixListName: `com.amazonaws.${stack.region}.s3` });
   securityGroup.addEgressRule(ec2.Peer.prefixList(s3Prefixes.prefixListId), ec2.Port.tcp(443), 'S3 through its gateway endpoint');
-  const converter = new lambda.DockerImageFunction(scope, 'PptxConverter', {
-    description: 'Remarp: converts an uploaded PPTX and compares it with the original',
-    code: lambda.DockerImageCode.fromImageAsset(file('../pptx'), { platform: Platform.LINUX_ARM64, ignoreMode: IgnoreMode.DOCKER }),
-    architecture: lambda.Architecture.ARM_64,
-    memorySize: 5120, // LibreOffice took 2.9 GB for a 178-slide deck
-    ephemeralStorageSize: Size.gibibytes(4),
-    timeout: Duration.minutes(15), // that deck took 2 minutes
-    reservedConcurrentExecutions: 3, // bounds the cost; more jobs wait in the event queue
-    maxEventAge: Duration.minutes(30), // the job's credentials last an hour
-    retryAttempts: 0,
-    tenancyConfig: lambda.TenancyConfig.PER_TENANT,
-    vpc,
-    vpcSubnets: { subnets },
-    securityGroups: [securityGroup],
+  for (const group of endpointGroups(scope, vpc.vpcId)) {
+    securityGroup.addEgressRule(ec2.Peer.securityGroupId(group), ec2.Port.tcp(443), 'ECR and Logs through their VPC endpoints');
+  }
+
+  const task = new ecs.FargateTaskDefinition(scope, 'PptxConverter', {
+    cpu: 2048,
+    memoryLimitMiB: 8192, // LibreOffice may use 4 GB (worker/handler.py); a 180-slide deck took 3.1
+    runtimePlatform: { cpuArchitecture: ecs.CpuArchitecture.ARM64, operatingSystemFamily: ecs.OperatingSystemFamily.LINUX },
+    volumes: [{ name: 'tmp' }],
   });
-  // Lambda itself manages the network interfaces with this role. The code inside must not.
-  converter.addToRolePolicy(new iam.PolicyStatement({
-    effect: iam.Effect.DENY,
-    actions: ['ec2:*'],
-    resources: ['*'],
-    conditions: { ArnLike: { 'lambda:SourceFunctionArn': `arn:aws:lambda:${stack.region}:${stack.account}:function:*` } },
+  const taskRole = task.taskRole.node.defaultChild as iam.CfnRole;
+  const container = task.addContainer('Converter', {
+    image: ecs.ContainerImage.fromAsset(file('../pptx'), { platform: Platform.LINUX_ARM64, ignoreMode: IgnoreMode.DOCKER }),
+    user: '10001:10001', // as in the Dockerfile, and no capability to become anyone else
+    readonlyRootFilesystem: true,
+    linuxParameters: new ecs.LinuxParameters(scope, 'PptxLinux'),
+    logging: ecs.LogDrivers.awsLogs({
+      streamPrefix: 'pptx',
+      logGroup: new logs.LogGroup(scope, 'PptxLogs', { retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.DESTROY }),
+    }),
+    environment: { PPTX_BUCKET: files.bucketName, PPTX_TASK_ROLE_ID: taskRole.attrRoleId },
+  });
+  container.linuxParameters!.dropCapabilities(ecs.Capability.ALL);
+  container.addMountPoints({ sourceVolume: 'tmp', containerPath: '/tmp', readOnly: false });
+  // ECS names a task's role session after the task, so `aws:userid` makes this one folder per task (worker/task.py).
+  task.addToTaskRolePolicy(new iam.PolicyStatement({
+    actions: ['s3:GetObject', 's3:DeleteObject'], resources: [files.arnForObjects('tasks/${aws:userid}/request.json')],
   }));
+  const cluster = new ecs.Cluster(scope, 'PptxCluster', { vpc });
 
   const node: Partial<NodejsFunctionProps> = {
     projectRoot: file('..'),
@@ -127,7 +161,11 @@ export function addPptxImport(scope: Construct, o: Options): Record<string, clou
     architecture: lambda.Architecture.ARM_64,
     bundling: { bundleAwsSDK: true, logLevel: LogLevel.WARNING },
   };
-  const own = { TABLE_PPTX: jobs.tableName, PPTX_BUCKET: files.bucketName };
+  const own = {
+    TABLE_PPTX: jobs.tableName, PPTX_BUCKET: files.bucketName,
+    PPTX_CLUSTER: cluster.clusterArn, PPTX_TASK: task.taskDefinitionArn, PPTX_TASK_ROLE_ID: taskRole.attrRoleId,
+    PPTX_SUBNETS: subnets.map(s => s.subnetId).join(','), PPTX_SECURITY_GROUP: securityGroup.securityGroupId,
+  };
   const api = new NodejsFunction(scope, 'PptxApi', {
     ...node,
     description: 'Remarp: API for PPTX uploads',
@@ -141,13 +179,8 @@ export function addPptxImport(scope: Construct, o: Options): Record<string, clou
       TABLE_VERSIONS: o.versions.tableName,
       BUCKET: o.bucket.bucketName,
       KVS_ARN: o.kvs.keyValueStoreArn,
-      PPTX_CONVERTER: converter.functionName,
     },
   });
-  jobs.grantReadWriteData(api);
-  files.grantRead(api);
-  files.grantPut(api);
-  files.grantDelete(api);
   // What publishing a deck needs (decks.ts createDeck, versions.ts commitVersion).
   o.bucket.grantRead(api);
   o.bucket.grantPut(api);
@@ -158,25 +191,46 @@ export function addPptxImport(scope: Construct, o: Options): Record<string, clou
     actions: ['DescribeKeyValueStore', 'GetKey', 'ListKeys', 'PutKey', 'DeleteKey'].map(name => `cloudfront-keyvaluestore:${name}`),
     resources: [o.kvs.keyValueStoreArn],
   }));
-  // The API narrows it to one job with a session policy (api/src/pptx/run.ts).
-  const access = new iam.Role(scope, 'PptxAccess', { assumedBy: api.grantPrincipal });
-  access.addToPolicy(new iam.PolicyStatement({ actions: ['s3:GetObject', 's3:PutObject'], resources: [files.arnForObjects('jobs/*')] }));
-  access.grantAssumeRole(api.grantPrincipal);
-  api.addEnvironment('PPTX_ACCESS_ROLE', access.roleArn);
-  converter.grantInvoke(api);
-
   const cleanup = new NodejsFunction(scope, 'PptxCleanup', {
     ...node,
-    description: 'Remarp: deletes expired PPTX jobs and those of deleted decks',
+    description: 'Remarp: starts waiting PPTX conversions, deletes expired jobs and those of deleted decks',
     entry: file('../api/src/pptx/cleanup.ts'),
     timeout: Duration.minutes(5),
     environment: own,
   });
-  jobs.grantReadWriteData(cleanup);
-  files.grantRead(cleanup);
-  files.grantDelete(cleanup);
-  new events.Rule(scope, 'PptxCleanupHourly', {
-    schedule: events.Schedule.rate(Duration.hours(1)), targets: [new targets.LambdaFunction(cleanup)],
+  // Both start and stop the converter: this task in this cluster, with its own two roles.
+  const access = new iam.Role(scope, 'PptxAccess', {
+    // They narrow it to one job with a session policy (api/src/pptx/run.ts).
+    assumedBy: new iam.CompositePrincipal(...[api, cleanup].map(fn => new iam.ArnPrincipal(fn.role!.roleArn))),
+  });
+  access.addToPolicy(new iam.PolicyStatement({ actions: ['s3:GetObject', 's3:PutObject'], resources: [files.arnForObjects('jobs/*')] }));
+  for (const fn of [api, cleanup]) {
+    fn.addEnvironment('PPTX_ACCESS_ROLE', access.roleArn);
+    const inCluster = { ArnEquals: { 'ecs:cluster': cluster.clusterArn } };
+    fn.addToRolePolicy(new iam.PolicyStatement({ actions: ['ecs:RunTask'], resources: [task.taskDefinitionArn], conditions: inCluster }));
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['ecs:DescribeTasks', 'ecs:StopTask'], conditions: inCluster,
+      resources: [stack.formatArn({ service: 'ecs', resource: 'task', resourceName: `${cluster.clusterName}/*` })],
+    }));
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['iam:PassRole'], resources: [task.taskRole.roleArn, task.obtainExecutionRole().roleArn],
+      conditions: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } },
+    }));
+    fn.addToRolePolicy(new iam.PolicyStatement({ actions: ['sts:AssumeRole'], resources: [access.roleArn] }));
+    jobs.grantReadWriteData(fn);
+    files.grantRead(fn);
+    files.grantPut(fn);
+    files.grantDelete(fn);
+  }
+
+  new events.Rule(scope, 'PptxCleanupTimer', {
+    schedule: events.Schedule.rate(Duration.minutes(5)), targets: [new targets.LambdaFunction(cleanup)],
+  });
+  new events.Rule(scope, 'PptxTaskStopped', {
+    eventPattern: {
+      source: ['aws.ecs'], detailType: ['ECS Task State Change'], detail: { clusterArn: [cluster.clusterArn], lastStatus: ['STOPPED'] },
+    },
+    targets: [new targets.LambdaFunction(cleanup)],
   });
   cleanup.addEventSource(new DynamoEventSource(o.decks, {
     startingPosition: lambda.StartingPosition.LATEST,
@@ -184,7 +238,6 @@ export function addPptxImport(scope: Construct, o: Options): Record<string, clou
     filters: [lambda.FilterCriteria.filter({ dynamodb: { NewImage: { deleted: { BOOL: [true] } } } })],
   }));
 
-  new CfnOutput(scope, 'PptxConverterName', { value: converter.functionName });
   return {
     '/api/v1/pptx/*': {
       origin: origins.FunctionUrlOrigin.withOriginAccessControl(

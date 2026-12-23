@@ -5,6 +5,7 @@
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,8 +18,9 @@ INSIDE = os.environ.get("PPTX_INSIDE") == "1"
 
 
 PARENT, READABLE = "/opt/venv/bin/python-parent", "/opt/venv/bin/python"
-# Lambda refused prctl(PR_SET_DUMPABLE) or prctl(PR_SET_CHILD_SUBREAPER) with EPERM; its log does not say which, and its
-# filter is not documented. So refuse every option except names and reading, and what container hosts usually refuse.
+# Fargate (measured on 2026-12-23, kernel 6.1) allows every prctl call, seccomp(2) and Landlock, and refuses unshare. Lambda
+# refused all prctl calls and seccomp(2). A host in between must not open a gap: refuse every option except names and
+# reading, and what container hosts usually refuse.
 PRCTL_ALLOWED = (15, 16, 3, 21, 23, 39)
 HOST = [{"names": ["prctl"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1, "args": [{"index": 0, "value": n, "op": "SCMP_CMP_EQ"}]}
         for n in range(1, 80) if n not in PRCTL_ALLOWED]
@@ -33,15 +35,23 @@ def refused(*names):
 
 @unittest.skipUnless(IMAGE and not INSIDE, "set PPTX_IMAGE to a built image")
 class Image(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.tests = Path(folder.name, "tests")
+        shutil.copytree(TESTS, cls.tests, ignore=shutil.ignore_patterns("__pycache__"))
+        subprocess.run(["chmod", "-R", "a+rX", folder.name], check=True)  # for the image's user
+
     def inside(self, tests, python=PARENT, refuse=None, init=False):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as profile:
             json.dump({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": refuse}, profile)
             profile.flush()
             host = ["--security-opt", f"seccomp={profile.name}", "--security-opt", "no-new-privileges"] if refuse else []
-            host += ["--init"] if init else []  # a readable process of the same user, as Lambda's init may be
+            host += ["--init"] if init else []  # a readable process of the same user
             done = subprocess.run(
-                ["docker", "run", "--rm", "--network", "none", "--ipc", "none", "--read-only", "--tmpfs", "/tmp:size=2g", "--user", f"{os.getuid()}:{os.getgid()}",
-                 "--memory", "5120m", "--cap-drop", "ALL", *host, "-v", f"{TESTS}:/tests:ro",
+                ["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",  # /tmp is the image's volume, as in lib/pptx-import.ts
+                 "--memory", "8192m", "--cpus", "2", "--cap-drop", "ALL", *host, "-v", f"{self.tests}:/tests:ro",
                  "-e", "PPTX_INSIDE=1", "-e", "SECRET_MARKER=parent-only", "-e", "AWS_DEFAULT_REGION=ap-northeast-2",
                  "--entrypoint", python, IMAGE, "-B", "/tests/test_container.py", tests], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout[-4000:] + done.stderr[-4000:])
@@ -49,8 +59,11 @@ class Image(unittest.TestCase):
     def test_the_worker_in_its_image(self):
         self.inside("Inside")
 
-    def test_the_worker_where_the_host_refuses_what_lambda_may_refuse(self):
+    def test_the_worker_where_the_host_refuses_more_than_fargate(self):
         self.inside("Inside", refuse=HOST, init=True)
+
+    def test_the_task_around_it(self):
+        self.inside("Task")
 
     def test_nothing_is_opened_without_the_socket_filter(self):
         self.inside("NoFilter", refuse=refused("seccomp"))
@@ -99,6 +112,64 @@ class Call(unittest.TestCase):
         summary = self.call("convert", title="x", parts={"pptx": 1})
         self.assertIn(why, summary["failed"])
         self.assertEqual((list(self.store), self.json("status.json")["code"]), ([f"{self.PREFIX}/status.json"], "internal"))
+
+
+@unittest.skipUnless(INSIDE, "runs in the container")
+class Task(unittest.TestCase):
+    """worker/task.py with a pretended S3 and ECS, in a process of its own: it ends that process."""
+    KEY = "tasks/AROAROLE:0123abcd/request.json"
+    PROGRAM = """
+import io, json, os, sys, time, urllib.request
+from worker import handler, task
+from botocore.exceptions import ClientError
+plan = json.loads(sys.argv[1])
+log = []
+class S3:
+    def get_object(self, Bucket, Key):
+        log.append(["get", Bucket, Key])
+        if plan["missing"] < 0 or len(log) <= plan["missing"]:
+            raise ClientError({"Error": {"Code": plan["code"]}}, "GetObject")
+        return {"Body": io.BytesIO(json.dumps({"action": "convert", "deadline": time.time() + plan["left"]}).encode())}
+    def delete_object(self, Bucket, Key):
+        log.append(["delete", Bucket, Key])
+task.boto3.client = lambda *_, **__: S3()
+urllib.request.urlopen = lambda url, timeout: io.BytesIO(json.dumps({"TaskARN": "arn:aws:ecs:r:1:task/c/0123abcd"}).encode())
+def work(request):
+    print(json.dumps(log), flush=True)
+    time.sleep(plan["work"])
+handler.handler = work
+task.WAIT_SECONDS = plan.get("wait", 5)
+sys.exit(task.main())
+"""
+
+    def start(self, **plan):
+        plan = {"missing": 0, "code": "AccessDenied", "left": 60, "work": 0, **plan}
+        env = {**os.environ, "PPTX_BUCKET": "b", "PPTX_TASK_ROLE_ID": "AROAROLE", "ECS_CONTAINER_METADATA_URI_V4": "http://x"}
+        return subprocess.Popen([PARENT, "-c", self.PROGRAM, json.dumps(plan)], cwd="/var/task", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def ends(self, child, code, seconds=10):
+        out, errors = child.communicate(timeout=seconds)
+        self.assertEqual(child.returncode, code, out + errors)
+        return out
+
+    def test_takes_its_own_request_once_it_is_there_and_removes_it_before_the_work(self):
+        for code in ("AccessDenied", "NoSuchKey"):
+            log = json.loads(self.ends(self.start(missing=2, code=code), 0))
+            self.assertEqual(log, [["get", "b", self.KEY]] * 3 + [["delete", "b", self.KEY]])
+
+    def test_ends_without_a_request_and_on_any_other_error(self):
+        self.assertIn('"none"', self.ends(self.start(missing=-1, wait=1), 2))
+        self.ends(self.start(missing=-1, code="InternalError"), 1)
+
+    def test_a_job_that_hangs_or_starts_too_late_ends_at_the_deadline(self):
+        self.ends(self.start(work=60, left=1), 3)
+        self.ends(self.start(work=60, left=-100), 3)
+
+    def test_ends_at_once_when_ecs_stops_it(self):
+        child = self.start(work=60)
+        child.stdout.readline()
+        child.terminate()
+        self.ends(child, 0, 3)
 
 
 @unittest.skipUnless(INSIDE, "runs in the container")

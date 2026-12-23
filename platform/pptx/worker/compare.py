@@ -39,7 +39,7 @@ def main(request):
     def one(number):
         return difference(Path(request["originals"], f"{number}.jpg"), Path(request["results"], f"{number}.jpg"), size)
 
-    with ThreadPoolExecutor(3) as pool:  # numpy and Pillow release the lock; Lambda has no /dev/shm for processes
+    with ThreadPoolExecutor(3) as pool:  # numpy and Pillow release the lock, so processes would gain nothing
         return {"scores": list(pool.map(one, request["numbers"]))}
 
 

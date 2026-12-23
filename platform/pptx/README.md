@@ -23,7 +23,7 @@ python3 -B -m unittest discover -s platform/pptx/tests
 
 ## The worker
 
-`Dockerfile` and `worker/` are a container-image Lambda function: Debian with LibreOffice, poppler, Chromium and Python. Each call does one thing for one job and answers through files in the job's S3 folder (`jobs/<job>/`).
+`Dockerfile` and `worker/` are the image of a Fargate task: Debian with LibreOffice, poppler, Chromium and Python. Each task does one thing for one job and answers through files in the job's S3 folder (`jobs/<job>/`). `task.py` fetches the job from the one key this task may read, removes it there, and ends the task when the work is done, when ECS stops it, or after 15 minutes. How tasks start is in `api/src/pptx/run.ts`.
 
 `convert` reads the upload (`in/pptx.000`, ... and optionally `in/pdf.000`, ...) and writes `status.json` as it goes, then `work/`:
 
@@ -39,13 +39,15 @@ The check skips a page over 4 MB (`SCAN_FILE_LIMIT`), secrets included, because 
 
 ### Untrusted files
 
-LibreOffice, poppler, Chromium and the converter each run in `jail.py`: no internet sockets, no credentials, a clean environment, their own temporary home, and a time and memory limit that ends the whole process tree. Only the Python parent talks to S3, with credentials that come with the call and open that job's folder.
+LibreOffice, poppler, Chromium and the converter each run in `jail.py`: no internet sockets, no credentials, a clean environment, their own temporary home, and a time and memory limit that ends the whole process tree. Only the Python parent talks to S3, with credentials that come with the job and open that job's folder. The task's own role, which the parent could ask for at 169.254.170.2, opens the task's own request only.
 
 They run as the same user as that parent, so three things keep them out of it:
 
-- The parent runs from `python-parent`, a copy of Python with mode 0111. The kernel makes a process whose user cannot read its executable unreadable for that user's other processes (`would_dump` in `fs/exec.c`), from its first instruction on. `prctl(PR_SET_DUMPABLE)` would do the same, but Lambda refused one of the two `prctl` calls an earlier version made.
-- A Landlock domain, where the kernel has it, does the same for every other process outside the sandbox, such as Lambda's init.
+- The parent runs from `python-parent`, a copy of Python with mode 0111. The kernel makes a process whose user cannot read its executable unreadable for that user's other processes (`would_dump` in `fs/exec.c`), from its first instruction on. `prctl(PR_SET_DUMPABLE)` would do the same, but only from that call on, and a host may refuse it.
+- A Landlock domain, where the kernel has it, does the same for every other process outside the sandbox, such as an init the host adds.
 - After a step, every process of this user that was not there before it is killed, whoever its parent is by then.
+
+All of this was tried on Fargate (platform 1.4.0, kernel 6.1, 2026-12-23) with the settings in `lib/pptx-import.ts`: user 10001 without capabilities, a read-only image, and `/tmp` as the only writable folder. From inside the sandbox the credential address, DNS, S3 and the VPC endpoints were all out of reach. Lambda cannot run this: it refuses `seccomp(2)`, so nothing would keep these programs off the network.
 
 Before every job `probe.py` runs in the sandbox and tries to open an internet socket and the memory and environment of every other process. If anything opens, or the kernel refuses the socket filter, the job fails before its upload is read, and the log says `the sandbox does not hold here` with a code (81 network, 82 environment variables, 83 another process) or `the kernel refused the socket filter`.
 
@@ -67,7 +69,7 @@ Logs carry counts, times and error types, never text from the file.
 
 ### Tests
 
-The unit tests need Python only. `tests/test_container.py` runs the worker in its real image without a network, also under a seccomp profile that refuses `prctl` and other calls as Lambda did or may:
+The unit tests need Python only. `tests/test_container.py` runs the worker in its real image with the task's settings and without a network, also under a seccomp profile that refuses `prctl` and other calls Fargate allows today:
 
 ```bash
 docker build --platform linux/arm64 -t remarp-pptx platform/pptx

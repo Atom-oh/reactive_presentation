@@ -15,9 +15,10 @@ const DAY = 86_400;
 export const KEEP_SECONDS = 3 * DAY;
 export const LIMITS = { uploads: 40, conversions: 20, builds: 100 } as const;
 export const MAX_RUNNING = 2;
-// The function ends after 15 minutes and starts within 30 or not at all (lib/pptx-import.ts).
-const SILENT_SECONDS = 16 * 60; // a run called stopped has really ended, so a new one cannot meet its files
-const WAITING_SECONDS = 35 * 60;
+// run.ts says so itself when a run ends without a result. These catch what it missed, and are longer than its limits:
+// a run called stopped has really ended, so a new one cannot meet its files.
+const SILENT_SECONDS = 25 * 60;
+const WAITING_SECONDS = 40 * 60;
 
 export type Job = {
   ownerSub: string;
@@ -38,11 +39,11 @@ export type Job = {
   publishedSlug?: string;
 };
 
-const table = () => requiredEnv('TABLE_PPTX');
+export const table = () => requiredEnv('TABLE_PPTX');
 export const jobBucket = () => requiredEnv('PPTX_BUCKET');
 export const folder = (jobId: string) => `jobs/${jobId}/`;
 export const seconds = () => Math.floor(Date.now() / 1000);
-const isCondition = (error: unknown) => error instanceof Error && error.name === 'ConditionalCheckFailedException';
+export const isCondition = (error: unknown) => error instanceof Error && error.name === 'ConditionalCheckFailedException';
 
 export async function putJob(job: Job): Promise<void> {
   await dynamo().send(new PutCommand({ TableName: table(), Item: job, ConditionExpression: 'attribute_not_exists(jobId)' }));

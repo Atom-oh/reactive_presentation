@@ -107,7 +107,7 @@ async function uploaded(job: Job): Promise<boolean> {
   });
 }
 
-/** Conversions and builds share the converter's few places. Two requests at once can both pass; the reserved concurrency still holds. */
+/** Conversions and builds share the converter's few places. Two requests at once can both pass; the three places in run.ts still hold. */
 async function checkPlace(job: Job): Promise<void> {
   const others = (await listJobs(job.ownerSub)).filter(other => other.jobId !== job.jobId);
   const running = await Promise.all(others.map(async other => busy(await conversion(other)) || busy(await building(other))));
@@ -122,9 +122,12 @@ async function start(ctx: RouteContext): Promise<RouteResult> {
   await checkPlace(job);
   await countUse(ctx.caller.sub, 'conversions');
   await s3().send(new DeleteObjectCommand({ Bucket: jobBucket(), Key: statusKey(job) }));
-  await patchJob(job, { startedAt: seconds() }, 'startedAt');
-  await runConverter(job.jobId, statusKey(job), {
-    action: 'convert', title: job.title, parts: { pptx: pieces(job.pptxBytes), ...(job.pdfBytes ? { pdf: pieces(job.pdfBytes) } : {}) },
+  const startedAt = seconds();
+  await patchJob(job, { startedAt }, 'startedAt');
+  await runConverter(job, {
+    runId: randomUUID(), startedAt, statusKey: statusKey(job), payload: {
+      action: 'convert', title: job.title, parts: { pptx: pieces(job.pptxBytes), ...(job.pdfBytes ? { pdf: pieces(job.pdfBytes) } : {}) },
+    },
   });
   return { status: 202, body: view(job, { state: 'waiting' }) };
 }
@@ -206,7 +209,9 @@ async function build(ctx: RouteContext): Promise<RouteResult> {
   await countUse(ctx.caller.sub, 'builds');
   const next = { id: randomUUID(), pictures: pictures as number[], startedAt: seconds() };
   await patchJob(job, { build: next }, 'build');
-  await runConverter(job.jobId, `${buildKey(job, next.id)}status.json`, { action: 'build', buildId: next.id, pictures, ratio });
+  await runConverter(job, {
+    runId: next.id, statusKey: `${buildKey(job, next.id)}status.json`, payload: { action: 'build', buildId: next.id, pictures, ratio },
+  });
   return { status: 202, body: { id: next.id, pictures, progress: { state: 'waiting' } } };
 }
 

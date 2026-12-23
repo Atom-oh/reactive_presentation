@@ -1,7 +1,7 @@
 """Runs the programs that read an untrusted document: no internet sockets, no credentials, bounded time and memory.
 
-The function's network has no route to the internet and its credentials open one job only. This is the layer
-inside: LibreOffice, poppler, Chromium and the converter cannot use even those.
+The task's network has no route to the internet and its credentials open one job only. This is the layer inside:
+LibreOffice, poppler, Chromium and the converter cannot use even those, nor ask the task's own address for more.
 """
 import ctypes
 import json
@@ -27,12 +27,11 @@ PAGE = os.sysconf("SC_PAGE_SIZE")
 
 
 def check():
-    """Raises unless the sandbox holds here, before every call (probe.py).
+    """Raises unless the sandbox holds here, before every job (probe.py).
 
     Children run as the same user, so the kernel has to keep them out of this process's memory and environment.
-    PR_SET_DUMPABLE would do that, but Lambda refused prctl here with EPERM. The image therefore starts this process
-    from an executable its user cannot read: the kernel then protects it from its first instruction on, without a
-    call that could be refused."""
+    PR_SET_DUMPABLE would do that too, but only from that call on, and a host may refuse it. The image therefore starts
+    this process from an executable its user cannot read: the kernel protects it from its first instruction on."""
     code = run([PYTHON, "-I", "-B", str(HOME / "worker/probe.py")], timeout=30, memory_mb=500)
     if code:
         raise RuntimeError(f"the sandbox does not hold here, code {code}")
@@ -87,7 +86,7 @@ def kill_all(before):
             if not left:
                 return
         time.sleep(0.05)
-    os._exit(1)  # something untrusted is still alive: this environment must not serve another call
+    os._exit(1)  # something untrusted is still alive: it must not meet the rest of the job
 
 
 def clear_temp():
@@ -165,7 +164,7 @@ def lock():
         rules.set_attr(seccomp.Attr.CTL_NNP, 0)  # already set for good: do not ask again, the host may refuse prctl
     rules.load()
     # A Landlock domain keeps this process and its children out of the memory and environment of every process outside
-    # it, such as Lambda's own init. It has to handle something: making block devices, which nobody here can anyway.
+    # it, such as an init the host adds. It has to handle something: making block devices, which nobody here can anyway.
     # Kernels without Landlock refuse this. Whether that leaves a gap is for check() to find, not for this call.
     libc, handled = ctypes.CDLL(None), ctypes.c_uint64(1 << 11)
     rules = libc.syscall(444, ctypes.byref(handled), ctypes.c_size_t(8), 0)  # landlock_create_ruleset

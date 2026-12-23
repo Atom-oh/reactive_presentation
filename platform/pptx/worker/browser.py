@@ -62,7 +62,7 @@ def main(request):
         return route.fulfill(body=path.read_bytes(), content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
 
     with sync_playwright() as playwright:
-        # Lambda has no /dev/shm.
+        # Fargate's /dev/shm has 64 MB.
         browser = playwright.chromium.launch(args=["--disable-dev-shm-usage", "--no-zygote", "--disable-gpu", "--font-render-hinting=none"])
         context = browser.new_context(viewport={"width": WIDTH, "height": height}, service_workers="block",
                                       locale="ko-KR", timezone_id="Asia/Seoul")

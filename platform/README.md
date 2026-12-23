@@ -822,26 +822,29 @@ A signed-in publisher uploads a PPTX on the dashboard, compares every converted 
 
 The switch is `pptxImport` in `cdk.json`. While it is `"false"` the synthesized template is the one without this feature, and the dashboard has neither the page nor the link to it.
 
-1. The API takes the file in 4 MiB pieces (`/api/v1/pptx/jobs`, its own Lambda function behind CloudFront with IAM auth and OAC) and starts the converter, a container-image function of 5120 MB that runs for up to 15 minutes.
-2. The converter runs in `fsi-demo-vpc`'s two isolated subnets, looked up by Name tag. They have no route to the internet, and its security group opens nothing but S3 through the gateway endpoint. That endpoint is shared and has no policy for this feature, so code that broke out of the sandbox could still send its own job's files to a bucket of another account. Its role can only write logs; each call brings one-hour credentials for one job's folder, and Lambda tenant isolation gives every job its own environment.
+1. The API takes the file in 4 MiB pieces (`/api/v1/pptx/jobs`, its own Lambda function behind CloudFront with IAM auth and OAC) and starts the converter: one Fargate task (arm64, 2 vCPU, 8 GB) for each conversion and each build, which ends after 15 minutes at the latest.
+2. The converter runs in `fsi-demo-vpc`'s two isolated subnets, looked up by Name tag. They have no route to the internet, and it has no public address. Its security group lets nothing in, and out only to S3 through the gateway endpoint and to the endpoint group that ECR and CloudWatch Logs share (Secrets Manager has it too). The groups are looked up during synthesis; when another project changes them, deploy again. The S3 endpoint is shared and has no policy for this feature, so code that broke out of the sandbox could still send its own job's files to a bucket of another account.
+   - `RunTask` says nothing about the job, because `DescribeTasks` and CloudTrail show it. Right after the start, the API writes the job to `tasks/<role session>/request.json` in the private bucket. ECS names a task's role session after the task, so the role's policy (`${aws:userid}`) lets each task read and delete its own request and nothing else. The request holds one-hour credentials for the folder of that job.
+   - Three tasks at most run at once. A run waits in the jobs table for one of three places, taken with a conditional write and freed when ECS says that the task has stopped. The next one starts then (`PptxCleanup`, called by an EventBridge rule and every five minutes). A run that waited for 30 minutes, or a task that does not run after 6, is given up; a task that still runs after 21 is stopped.
 3. Publishing checks the converted page and its SVG files again (`verify.ts` accepts only what the converter writes), compares the framework files with the pinned copy, and then uses the same code as every other deck. Password, quality score, PDF, phone remote, versions and deletion are therefore the existing ones.
 
 Access: everyone who may publish, except accounts on `passwordViewDeny`, because several people share the demo account and would see each other's originals. A job exists for its owner only; for administrators it does not.
 
-Retention: a job stops answering three days after its upload, and an hourly function deletes it with its files. Deleting the job deletes them at once; deleting the published deck does within about a minute, through the `Decks` table's stream. An S3 lifecycle rule of three days catches what those missed.
+Retention: a job stops answering three days after its upload, and a function that runs every five minutes deletes it with its files. Deleting the job deletes them at once; deleting the published deck does within about a minute, through the `Decks` table's stream. An S3 lifecycle rule of three days catches what those missed.
 
-Limits: 96 MB per file, 300 slides, 40 uploads, 20 conversions and 100 builds per user and day, two running conversions or builds per user and three in total. The last one is reserved concurrency and is taken from the account's quota.
+Limits: 96 MB per file, 300 slides, 40 uploads, 20 conversions and 100 builds per user and day, two running conversions or builds per user and three in total.
 
-Cost: nothing runs while idle. In a container on a workstation with this function's memory and number of CPUs, real decks with 21 to 217 slides took 7 to 185 seconds; Lambda's CPUs may be slower. That is below 1.5 US cents each. The image is 1.6 GB in ECR, about $0.15 a month.
+Time: a task needs 33 to 50 seconds from the request to its first step (median 36 in 19 starts; about 20 of them go to the image of 634 MB). Users wait for that before every conversion and every build, and the page says that a server is being prepared. The work itself took 3 seconds for 4 synthetic slides and 201 for 180.
+
+Cost: no task runs while idle. A task costs $0.107 an hour, for at least a minute: $0.002 for the 4 slides and $0.007 for the 180. With 1 vCPU the 180 slides took 216 seconds and with 4 vCPU 187, because LibreOffice uses one. The image costs about $0.06 a month in ECR. Prices are those of ap-northeast-2 in December 2026.
 
 To turn it on:
 
-1. Docker with `linux/arm64` has to work on the deploying machine; the first build downloads about 1 GB. The deploying identity needs the CDK lookup role for the VPC and the S3 prefix list.
-2. Check that the account has three concurrent executions to spare: `aws lambda get-account-settings --query AccountLimit.UnreservedConcurrentExecutions` must stay at 100 or more after them.
-3. Set `"pptxImport": "true"` in `cdk.json`, then follow [Deploy](#deploy) with the usual context. Expect only additions in the diff, except the distribution and the Lambda permissions of its origins: the new behavior comes before `/api/*`, so CDK numbers that origin anew.
-4. Convert, publish and delete one small deck: publishing also relies on the checksums S3 reports, which the tests only imitate. If the log of `PptxConverterName` says that the sandbox does not hold or that the socket filter was refused (`pptx/README.md`, Untrusted files), every job fails and nothing runs without it. Turn the switch off again.
+1. Docker with `linux/arm64` has to work on the deploying machine; the first build downloads about 1 GB. The deploying identity needs the CDK lookup role for the VPC, its endpoints and the S3 prefix list.
+2. Set `"pptxImport": "true"` in `cdk.json`, then follow [Deploy](#deploy) with the usual context. Expect only additions in the diff, except the distribution and what names its origins: the new behavior comes before `/api/*`, so CDK numbers that origin anew.
+3. Convert, publish and delete one small deck. If the log group `PptxLogs` says that the sandbox does not hold or that the socket filter was refused (`pptx/README.md`, Untrusted files), every job fails and nothing runs without it. Turn the switch off again.
 
-Turning it off removes the functions, the network interfaces (Lambda can take 20 minutes) and the jobs table. The private bucket stays, and its lifecycle rule empties it. Published decks are not affected.
+Before you turn it off, wait until no task runs in the cluster `PptxCluster`: CloudFormation cannot delete a cluster with tasks. It removes the functions, the cluster, the log and the jobs table. The private bucket stays, and its lifecycle rules empty it. Published decks are not affected.
 
 ### Public topic folders
 

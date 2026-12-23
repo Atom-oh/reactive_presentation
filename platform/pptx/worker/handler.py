@@ -1,4 +1,4 @@
-"""The conversion function. One job per call: `convert` an uploaded PPTX, or `build` the files to publish.
+"""One job per call: `convert` an uploaded PPTX, or `build` the files to publish.
 
 Everything it knows about S3 comes with the call: credentials that expire within the hour and open this job's
 folder only. The API reads `status.json` for progress and treats all of it as untrusted.

@@ -5,7 +5,7 @@ import { HttpError } from './http-error.js';
 import { DEFAULT_TRANSLATION_DENY, isAllowed } from './password-view.js';
 import { badRequest, isStringArray, objectBody, type RouteContext, type RouteResult } from './route.js';
 import { CONNECT_SECONDS, transcribeUrl } from './transcribe-url.js';
-import { LANGUAGES, translateText, type Language } from './translate-text.js';
+import { correctText, LANGUAGES, translateText, type Language } from './translate-text.js';
 import { chargeCharacters, closeSession, errorName, openSession, seconds, sessionEnded, unavailable, usageOf, USER_LIMITS, whisperLeave, whisperPlace } from './translation-usage.js';
 import { poolState, whisperPool, type PoolState } from './whisper-pool.js';
 
@@ -60,10 +60,8 @@ export async function startTranslation({ caller, body }: RouteContext): Promise<
   };
 }
 
-export async function translateSentence({ caller, params, body }: RouteContext): Promise<RouteResult> {
-  requireTranslator(caller);
-  const input = objectBody(body);
-  const { source, target } = fixedPair(input);
+/** What both caption calls take: one finished sentence and what was said before it. */
+function sentence(input: Record<string, unknown>): { text: string; previous: string[] } {
   if (typeof input.text !== 'string' || !input.text.trim()) throw badRequest('text must be a non-empty string');
   const text = input.text.trim();
   const max = USER_LIMITS.charactersPerRequest;
@@ -72,10 +70,34 @@ export async function translateSentence({ caller, params, body }: RouteContext):
   if (!isStringArray(previous) || previous.length > PREVIOUS.count || previous.some((p) => length(p) > PREVIOUS.characters)) {
     throw badRequest(`previous must be up to ${PREVIOUS.count} strings of up to ${PREVIOUS.characters} characters`);
   }
-  if (!SESSION_ID.test(params.id)) throw sessionEnded();
-  // `previous` is not charged: it only adds model input, at most 600 characters a call ($0.10 per million tokens).
-  await chargeCharacters(caller.sub, params.id, length(text));
-  return { status: 200, body: await translateText({ text, source, target, previous }) };
+  return { text, previous };
+}
+
+/** `previous` is not charged: it only adds model input, at most 600 characters a call ($0.10 per million tokens). */
+async function charge(sub: string, sid: string, text: string): Promise<void> {
+  if (!SESSION_ID.test(sid)) throw sessionEnded();
+  await chargeCharacters(sub, sid, length(text));
+}
+
+export async function translateSentence({ caller, params, body }: RouteContext): Promise<RouteResult> {
+  requireTranslator(caller);
+  const input = objectBody(body);
+  const pair = fixedPair(input);
+  const said = sentence(input);
+  await charge(caller.sub, params.id, said.text);
+  return { status: 200, body: await translateText({ ...pair, ...said }) };
+}
+
+/** Fixes misheard words of a sentence that is shown in the language it was said in. */
+export async function correctSentence({ caller, params, body }: RouteContext): Promise<RouteResult> {
+  requireTranslator(caller);
+  const input = objectBody(body);
+  const { source } = input;
+  if (typeof source !== 'string') throw badRequest('source must be a string');
+  if (!isLanguage(source)) throw new HttpError(400, 'unsupported_language', 'unsupported language');
+  const said = sentence(input);
+  await charge(caller.sub, params.id, said.text);
+  return { status: 200, body: { text: await correctText({ source, ...said }) } };
 }
 
 /** Seconds until the app asks again. */

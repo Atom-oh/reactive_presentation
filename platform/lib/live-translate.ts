@@ -5,13 +5,14 @@ import type { Function as LambdaFunction } from 'aws-cdk-lib/aws-lambda';
 import type { Construct } from 'constructs';
 import { DEFAULT_TRANSLATION_DENY, parseDenyList } from '../api/src/password-view.js';
 
-const MODEL = 'anthropic.claude-haiku-5-5';
+const MODEL = 'openai.gpt-6-luna';
 /** Seoul has no regional profile for this model, so caption text may be processed in another Region. */
 const PROFILE = `global.${MODEL}`;
 
 /**
  * Live translation for Remarp for Mac (api/src/translation.ts). The app streams audio straight to Transcribe with a
- * signed URL from the API and sends each finished sentence back for translation. No audio or text is stored.
+ * signed URL from the API and sends each finished sentence back for translation. The API stores no audio or text; Amazon
+ * Bedrock may keep what its abuse detection flags (platform/README.md).
  */
 export function addLiveTranslate(scope: Construct, api: LambdaFunction, denied = DEFAULT_TRANSLATION_DENY): void {
   const deny = parseDenyList(denied, 'translation');

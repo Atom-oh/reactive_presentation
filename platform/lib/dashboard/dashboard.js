@@ -640,6 +640,8 @@ function confirmPublish(slug, customer, existing, rev) {
     (existing ? ' 기존 자료 “' + existing.title + '” 전체를 새 버전으로 교체합니다.' : '');
   const path = rev ? 'decks/' + slug + '/restore' : 'drafts/' + slug + '/publish';
   const request = { customer, rev, revision, baseRev: existing?.headRev || 0, requestId: crypto.randomUUID() };
+  // Refused when the owner released the deck after this page was read.
+  if (existing?.unreleased) request.unreleased = true;
   if (!$('topicChoice').hidden && (existing?.folderId ?? '') !== publishing.topic) {
     request.folderId = publishing.topic || null;
     request.folderRevision = existing?.folderRevision ?? 0;

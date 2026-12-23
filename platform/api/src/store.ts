@@ -40,6 +40,8 @@ export type DeckItem = {
    * deck is created, so no version of it is ever live before that. Not the Markdown drafts of TABLE_DRAFTS.
    */
   unreleased?: boolean;
+  /** The version that was released. Earlier ones were private and stay so for everyone without privileges. */
+  releasedRev?: number;
   deleted?: boolean;
 };
 

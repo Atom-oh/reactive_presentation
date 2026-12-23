@@ -18,6 +18,9 @@ export const canEdit = (d: DeckItem, c: Caller) => isOwner(d, c) || isEditor(d, 
 /** Owner, editors and admins see a deck's private fields, and the deck while it is taken down or unreleased. */
 export const isPrivileged = (d: DeckItem, c: Caller) => canEdit(d, c) || c.isAdmin;
 
+/** Versions from before a release were never public, so releasing a later one does not show them. */
+export const canReadVersion = (d: DeckItem, c: Caller, rev: number) => rev >= (d.releasedRev ?? 0) || isPrivileged(d, c);
+
 /** A deck that exists and is not deleted, else 404. */
 export async function loadDeck(slug: string): Promise<DeckItem> {
   if (!validateSlug(slug).ok) throw notFound();

@@ -1493,6 +1493,15 @@ describe('unreleased decks', () => {
     expect(shown('meta/catalog.json').includes('secret-deck')).toBe(!customer);
     expect(shown('meta/customers/acme/catalog.json').includes('secret-deck')).toBe(!!customer);
     expect((await api('GET', 'decks/secret-deck/files', 'stranger')).statusCode).toBe(200);
+
+    // Version 1 was never public, so the release of version 2 does not show it.
+    const revs = async (token: string) => (await api('GET', 'decks/secret-deck', token)).json.versions.map((v: { rev: number }) => v.rev).sort();
+    expect(await revs('stranger')).toEqual([2]);
+    expect(await revs('owner')).toEqual([1, 2]);
+    expect((await api('GET', 'decks/secret-deck/files', 'stranger', undefined, { rev: '1' })).statusCode).toBe(404);
+    expect((await api('GET', 'decks/secret-deck/files', 'owner', undefined, { rev: '1' })).statusCode).toBe(200);
+    expect((await commit(version(2, '0a1b2c3d-aaaa-4bbb-9ccc-dddddddddddd'), 'owner', 'secret-deck')).statusCode).toBe(201);
+    expect(await revs('stranger')).toEqual([2, 3]);
   });
 
   it('is released only by its owner with publish permission, at the version the owner saw', async () => {
@@ -1539,6 +1548,27 @@ describe('unreleased decks', () => {
     expect(raced).toMatchObject({ statusCode: 409, json: { code: 'released' } });
     expect(decks.get('secret-deck')!.headRev).toBe(1);
     expect(versions).toEqual([]);
+  });
+
+  it('refuses a web publish and a restore the page showed as private once the deck is released', async () => {
+    const draft = { revision: 0, title: 'Web', text: 'Hello', notes: '' };
+    const sent = { revision: 1, requestId: RID_B, customer: null, unreleased: true };
+    const publish = (more: object) => api('POST', 'drafts/secret-deck/publish', 'owner', { ...sent, ...more });
+    const restore = (more: object) => api('POST', 'decks/secret-deck/restore', 'owner', { ...sent, rev: 1, ...more });
+    expect((await api('PUT', 'drafts/secret-deck', 'owner', draft)).statusCode).toBe(200);
+    expect((await publish({ baseRev: 0 })).statusCode).toBe(409);
+    expect(decks.has('secret-deck')).toBe(false);
+
+    expect((await api('POST', 'decks', 'owner', { slug: 'secret-deck', unreleased: true })).statusCode).toBe(201);
+    expect((await publish({ baseRev: 0 })).statusCode).toBe(201);
+    expect((await restore({ baseRev: 1, requestId: 'ffeeddcc-bbaa-4999-8888-777766665556' })).statusCode).toBe(201);
+    expect(routed()).toEqual([]);
+
+    decks.set('secret-deck', { ...decks.get('secret-deck')!, unreleased: false });
+    for (const late of [await publish({ baseRev: 2, requestId: RID_A }), await restore({ baseRev: 2, requestId: RID_A })]) {
+      expect(late).toMatchObject({ statusCode: 409, json: { code: 'released' } });
+    }
+    expect(decks.get('secret-deck')!.headRev).toBe(2);
   });
 
   it('never takes the flag from a commit and accepts only a boolean at creation', async () => {

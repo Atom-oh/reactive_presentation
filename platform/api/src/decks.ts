@@ -6,7 +6,7 @@ import { canPublishAtAll } from './auth.js';
 import { cognito, s3 } from './aws-clients.js';
 import { isCustomerValue } from './customer.js';
 import { reconcileRoute } from './deck-route.js';
-import { canEdit, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound, staleBase } from './deck-access.js';
+import { canEdit, canReadVersion, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound, staleBase } from './deck-access.js';
 import type { EdgeMap } from './edge-map.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
@@ -100,7 +100,7 @@ export async function createDeck(ctx: RouteContext): Promise<RouteResult> {
 
 export async function getDeckDetail({ caller, params }: RouteContext): Promise<RouteResult> {
   const deck = await loadVisibleDeck(params.slug, caller);
-  const versions = await listVersions(deck.slug);
+  const versions = (await listVersions(deck.slug)).filter(({ rev }) => canReadVersion(deck, caller, rev));
   return {
     status: 200,
     body: { ...deckView(deck, isPrivileged(deck, caller)), versions: versions.map(({ rev, createdAt }) => ({ rev, createdAt })) },
@@ -116,7 +116,7 @@ export async function getDeckFiles({ caller, params, query }: RouteContext): Pro
   } else if (rev === 0) {
     throw new HttpError(404, 'no_versions');
   }
-  const version = await getVersion(deck.slug, rev);
+  const version = canReadVersion(deck, caller, rev) ? await getVersion(deck.slug, rev) : null;
   if (!version) throw notFound();
 
   const bucket = requiredEnv('BUCKET');
@@ -283,7 +283,7 @@ export async function releaseDeck({ caller, params, body, deps }: RouteContext):
   if (deck.unreleased) {
     deck = await updateDeck(
       deck.slug,
-      { unreleased: false, updatedAt: new Date().toISOString() },
+      { unreleased: false, releasedRev: baseRev, updatedAt: new Date().toISOString() },
       allOf(DECK_NOT_DELETED, DECK_NOT_TAKEN_DOWN, headRevIs(baseRev)),
     );
   }

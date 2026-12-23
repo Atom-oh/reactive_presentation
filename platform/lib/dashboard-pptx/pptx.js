@@ -269,7 +269,7 @@ async function follow() {
   const { id } = job;
   if (job.progress.state === 'ready' && job.result) return showCompare();
   $('workingTitle').textContent = job.title;
-  $('leave').textContent = '보통 1~3분 걸립니다. 이 창을 닫아도 변환은 계속되고, 나중에 올린 파일 목록에서 열 수 있습니다.';
+  $('leave').textContent = '보통 1~4분 걸립니다. 이 창을 닫아도 변환은 계속되고, 나중에 올린 파일 목록에서 열 수 있습니다.';
   $('cancelUpload').hidden = true;
   $('toStart').hidden = false;
   const now = show('working', 'workingTitle');
@@ -283,7 +283,7 @@ async function follow() {
     if (label && label !== last) message(label + ' 단계입니다.');
     last = label ?? last;
     if (label) showStep(step, total && done ? label + ', ' + total + '장 중 ' + done + '장' : label, total && done ? done / total : undefined);
-    else showStep('check', '변환 순서를 기다리고 있습니다.');
+    else showStep('check', step === 'start' ? '변환 서버를 준비하고 있습니다. 1분 안에 시작합니다.' : '변환 순서를 기다리고 있습니다.');
     await wait(document.hidden ? 10000 : 2000);
     try {
       const next = await api(JOBS + '/' + id);
@@ -518,10 +518,11 @@ function zoom(slide, kind) {
 
 async function finishBuild(now) {
   while (now === turn) {
-    const { state, code } = job.build.progress;
+    const { state, step, code } = job.build.progress;
     if (state === 'ready') return true;
     if (state === 'failed') throw Object.assign(new Error('게시할 파일을 만들지 못했습니다. 다시 시도하세요.'), { code: code === 'internal' ? undefined : code });
-    message('게시할 파일을 만들고 점검하는 중입니다. 몇 초에서 30초쯤 걸립니다.');
+    message(state === 'waiting' ? '게시할 파일을 만들 순서를 기다리고 있습니다.' : step === 'start' ? '변환 서버를 준비하고 있습니다. 1분 안에 시작합니다.'
+      : '게시할 파일을 만들고 점검하는 중입니다. 몇 초에서 30초쯤 걸립니다.');
     await wait(1500);
     const next = await api(JOBS + '/' + job.id);
     if (now !== turn) return false;

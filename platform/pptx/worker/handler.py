@@ -1,4 +1,4 @@
-"""The conversion function. One job per call: `convert` an uploaded PPTX, or `build` the files to publish.
+"""One job per call: `convert` an uploaded PPTX, or `build` the files to publish.
 
 Everything it knows about S3 comes with the call: credentials that expire within the hour and open this job's
 folder only. The API reads `status.json` for progress and treats all of it as untrusted.
@@ -283,12 +283,12 @@ def build(job, event, folder):
 
 
 def handler(event, _context=None):
-    jail.protect_parent()
     jail.clear_temp()
     jail.peak[0] = 0
     job = Job(event)
     summary = {"job": event["prefix"][5:], "action": event["action"]}
     try:
+        jail.check()
         with tempfile.TemporaryDirectory(prefix="job-") as folder:
             job.folder = Path(folder).resolve()
             summary.update({"convert": convert, "build": build}[event["action"]](job, event, job.folder))

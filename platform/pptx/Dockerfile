@@ -1,7 +1,7 @@
-# Converts an uploaded PPTX (worker/handler.py). CDK builds it with this folder as the context (.dockerignore).
+# Converts an uploaded PPTX (worker/task.py), one job in one Fargate task. CDK builds it with this folder as the context (.dockerignore).
 # The base is pinned by digest; Debian packages are whatever trixie offers at build time, security fixes included.
 # Only the fonts named here: `playwright install --with-deps` would add others with licences of their own.
-# Debian and not the AWS base image: Amazon Linux 2023 has no LibreOffice.
+# Debian: Amazon Linux 2023 has no LibreOffice.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libreoffice-impress libreoffice-calc poppler-utils fontconfig ca-certificates \
@@ -19,7 +19,12 @@ COPY fonts.conf /etc/fonts/local.conf
 WORKDIR /var/task
 COPY converter converter
 COPY worker worker
-# Lambda runs as an unprivileged user, and COPY keeps the modes of the machine that built the image.
+# It runs as an unprivileged user, and COPY keeps the modes of the machine that built the image.
 RUN chmod -R a+rX . /etc/fonts/local.conf && fc-cache -f
-ENTRYPOINT ["/opt/venv/bin/python", "-m", "awslambdaric"]
-CMD ["worker.handler.handler"]
+# The process that holds the credentials runs from a copy that its user may execute but not read. The kernel then keeps
+# every other process of that user out of its memory and environment (worker/jail.py, check).
+RUN cp --remove-destination "$(readlink -f /opt/venv/bin/python)" /opt/venv/bin/python-parent && chmod 0111 /opt/venv/bin/python-parent
+# The only writable folder (lib/pptx-import.ts). As a volume of the image it keeps the mode that lets this user write.
+VOLUME /tmp
+USER 10001:10001
+ENTRYPOINT ["/opt/venv/bin/python-parent", "-m", "worker.task"]

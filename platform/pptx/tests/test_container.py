@@ -5,8 +5,12 @@
 """
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -15,19 +19,82 @@ IMAGE = os.environ.get("PPTX_IMAGE")
 INSIDE = os.environ.get("PPTX_INSIDE") == "1"
 
 
+PARENT, READABLE = "/opt/venv/bin/python-parent", "/opt/venv/bin/python"
+# Fargate (measured on 2026-12-23, kernel 6.1) allows every prctl call, seccomp(2) and Landlock, and refuses unshare. Lambda
+# refused all prctl calls and seccomp(2). A host in between must not open a gap: refuse every option except names and
+# reading, and what container hosts usually refuse.
+PRCTL_ALLOWED = (15, 16, 3, 21, 23, 39)
+HOST = [{"names": ["prctl"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1, "args": [{"index": 0, "value": n, "op": "SCMP_CMP_EQ"}]}
+        for n in range(1, 80) if n not in PRCTL_ALLOWED]
+HOST.append({"names": ["ptrace", "process_vm_readv", "process_vm_writev", "unshare", "setns", "mount", "umount2", "pivot_root", "chroot",
+                       "bpf", "perf_event_open", "userfaultfd", "keyctl", "add_key", "request_key", "io_uring_setup", "kcmp"],
+             "action": "SCMP_ACT_ERRNO", "errnoRet": 1})
+
+
+def refused(*names):
+    return [*HOST, {"names": list(names), "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]
+
+
 @unittest.skipUnless(IMAGE and not INSIDE, "set PPTX_IMAGE to a built image")
 class Image(unittest.TestCase):
-    def test_the_worker_in_its_image(self):
-        done = subprocess.run(
-            ["docker", "run", "--rm", "--network", "none", "--ipc", "none", "--read-only", "--tmpfs", "/tmp:size=2g", "--user", f"{os.getuid()}:{os.getgid()}",
-             "--memory", "5120m", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-v", f"{TESTS}:/tests:ro",
-             "-e", "PPTX_INSIDE=1", "-e", "SECRET_MARKER=parent-only", "-e", "AWS_DEFAULT_REGION=ap-northeast-2",
-             "--entrypoint", "/opt/venv/bin/python", IMAGE, "-B", "/tests/test_container.py"], capture_output=True, text=True)
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.tests = Path(folder.name, "tests")
+        shutil.copytree(TESTS, cls.tests, ignore=shutil.ignore_patterns("__pycache__"))
+        subprocess.run(["chmod", "-R", "a+rX", folder.name], check=True)  # for the image's user
+
+    def inside(self, tests, python=PARENT, refuse=None, init=False):
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as profile:
+            json.dump({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": refuse}, profile)
+            profile.flush()
+            host = ["--security-opt", f"seccomp={profile.name}", "--security-opt", "no-new-privileges"] if refuse else []
+            host += ["--init"] if init else []  # a readable process of the same user
+            done = subprocess.run(
+                ["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",  # /tmp is the image's volume, as in lib/pptx-import.ts
+                 "--memory", "8192m", "--cpus", "2", "--cap-drop", "ALL", *host, "-v", f"{self.tests}:/tests:ro",
+                 "-e", "PPTX_INSIDE=1", "-e", "SECRET_MARKER=parent-only", "-e", "AWS_DEFAULT_REGION=ap-northeast-2",
+                 "--entrypoint", python, IMAGE, "-B", "/tests/test_container.py", tests], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout[-4000:] + done.stderr[-4000:])
 
+    def test_the_worker_in_its_image(self):
+        self.inside("Inside")
 
-@unittest.skipUnless(INSIDE, "runs in the container")
-class Inside(unittest.TestCase):
+    def test_the_worker_where_the_host_refuses_more_than_fargate(self):
+        self.inside("Inside", refuse=HOST, init=True)
+
+    def test_the_task_around_it(self):
+        self.inside("Task")
+
+    def test_the_task_ends_at_once_when_ecs_stops_it(self):
+        name = f"pptx-stop-{os.getpid()}"
+        plan = json.dumps({"missing": 0, "code": "", "left": 60, "work": 60})
+        child = subprocess.Popen(
+            ["docker", "run", "--rm", "--name", name, "--network", "none", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
+             "-e", "PPTX_BUCKET=b", "-e", "PPTX_TASK_ROLE_ID=AROAROLE", "-e", "ECS_CONTAINER_METADATA_URI_V4=http://x",
+             "--entrypoint", PARENT, IMAGE, "-c", Task.PROGRAM, plan], stdout=subprocess.PIPE, text=True)
+        self.assertIn("delete", child.stdout.readline())
+        started = time.monotonic()
+        subprocess.run(["docker", "stop", "--time", "20", name], check=True, capture_output=True)
+        child.communicate(timeout=30)
+        self.assertEqual(child.returncode, 0)
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_nothing_is_opened_without_the_socket_filter(self):
+        self.inside("NoFilter", refuse=refused("seccomp"))
+
+    def test_nothing_is_opened_when_the_parent_can_be_read(self):
+        self.inside("Readable", python=READABLE, refuse=refused("landlock_create_ruleset"))
+
+    def test_nothing_is_opened_when_the_init_process_can_be_read(self):
+        self.inside("Readable", refuse=refused("landlock_create_ruleset"), init=True)
+
+    def test_the_worker_without_landlock_and_without_such_a_process(self):
+        self.inside("Inside", refuse=refused("landlock_create_ruleset"))
+
+
+class Call(unittest.TestCase):
     PREFIX = "jobs/00000000-0000-4000-8000-000000000001"
     BUILD = "00000000-0000-4000-8000-000000000002"
 
@@ -53,6 +120,91 @@ class Inside(unittest.TestCase):
         access = {"accessKeyId": "a", "secretAccessKey": "b", "sessionToken": "c"}
         return self.handler.handler({"action": action, "prefix": self.PREFIX, "bucket": "b", "credentials": access, **more})
 
+    def json(self, name):
+        return json.loads(self.store[f"{self.PREFIX}/{name}"])
+
+    def refuses(self, why):
+        """A failed job with a status, the reason in the log, and the upload never read."""
+        summary = self.call("convert", title="x", parts={"pptx": 1})
+        self.assertIn(why, summary["failed"])
+        self.assertEqual((list(self.store), self.json("status.json")["code"]), ([f"{self.PREFIX}/status.json"], "internal"))
+
+
+@unittest.skipUnless(INSIDE, "runs in the container")
+class Task(unittest.TestCase):
+    """worker/task.py with a pretended S3 and ECS, in a process of its own: it ends that process."""
+    KEY = "tasks/AROAROLE:0123abcd/request.json"
+    PROGRAM = """
+import io, json, os, sys, time, urllib.request
+from worker import handler, task
+from botocore.exceptions import ClientError
+plan = json.loads(sys.argv[1])
+log = []
+class S3:
+    def get_object(self, Bucket, Key):
+        log.append(["get", Bucket, Key])
+        if plan["missing"] < 0 or len(log) <= plan["missing"]:
+            raise ClientError({"Error": {"Code": plan["code"]}}, "GetObject")
+        return {"Body": io.BytesIO(json.dumps({"action": "convert", "deadline": time.time() + plan["left"]}).encode())}
+    def delete_object(self, Bucket, Key):
+        log.append(["delete", Bucket, Key])
+task.boto3.client = lambda *_, **__: S3()
+urllib.request.urlopen = lambda url, timeout: io.BytesIO(json.dumps({"TaskARN": "arn:aws:ecs:r:1:task/c/0123abcd"}).encode())
+def work(request):
+    print(json.dumps(log), flush=True)
+    time.sleep(plan["work"])
+handler.handler = work
+task.WAIT_SECONDS = plan.get("wait", 5)
+sys.exit(task.main())
+"""
+
+    def start(self, **plan):
+        plan = {"missing": 0, "code": "AccessDenied", "left": 60, "work": 0, **plan}
+        env = {**os.environ, "PPTX_BUCKET": "b", "PPTX_TASK_ROLE_ID": "AROAROLE", "ECS_CONTAINER_METADATA_URI_V4": "http://x"}
+        return subprocess.Popen([PARENT, "-c", self.PROGRAM, json.dumps(plan)], cwd="/var/task", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def ends(self, child, code, seconds=10):
+        out, errors = child.communicate(timeout=seconds)
+        self.assertEqual(child.returncode, code, out + errors)
+        return out
+
+    def test_takes_its_own_request_once_it_is_there_and_removes_it_before_the_work(self):
+        for code in ("AccessDenied", "NoSuchKey"):
+            log = json.loads(self.ends(self.start(missing=2, code=code), 0))
+            self.assertEqual(log, [["get", "b", self.KEY]] * 3 + [["delete", "b", self.KEY]])
+
+    def test_ends_without_a_request_and_on_any_other_error(self):
+        self.assertIn('"none"', self.ends(self.start(missing=-1, wait=1), 2))
+        self.ends(self.start(missing=-1, code="InternalError"), 1)
+
+    def test_a_job_that_hangs_or_starts_too_late_ends_at_the_deadline(self):
+        self.ends(self.start(work=60, left=1), 3)
+        self.ends(self.start(work=60, left=-100), 3)
+
+    def test_no_process_in_the_container_can_stop_it(self):
+        child = self.start(work=3)
+        child.stdout.readline()
+        for number in (signal.SIGTERM, signal.SIGINT):
+            child.send_signal(number)
+        time.sleep(1)
+        self.assertIsNone(child.poll())
+        self.ends(child, 0)
+
+
+@unittest.skipUnless(INSIDE, "runs in the container")
+class NoFilter(Call):
+    def test_fails_closed(self):
+        self.refuses("the kernel refused the socket filter")
+
+
+@unittest.skipUnless(INSIDE, "runs in the container")
+class Readable(Call):
+    def test_fails_closed(self):
+        self.refuses("the sandbox does not hold here, code 83")
+
+
+@unittest.skipUnless(INSIDE, "runs in the container")
+class Inside(Call):
     def convert(self, slides, pdf=None):
         import tempfile
 
@@ -66,9 +218,6 @@ class Inside(unittest.TestCase):
             self.store[f"{self.PREFIX}/in/pdf.000"] = pdf
             parts["pdf"] = 1
         return self.call("convert", title="시험", parts=parts)
-
-    def json(self, name):
-        return json.loads(self.store[f"{self.PREFIX}/{name}"])
 
     def test_convert_compare_and_build(self):
         import fixture
@@ -128,7 +277,7 @@ class Inside(unittest.TestCase):
     def test_a_step_reaches_neither_the_network_nor_this_process(self):
         import tempfile
         from worker import jail
-        jail.protect_parent()
+        jail.check()
         probe = """
 import os, socket, sys
 seen = []
@@ -139,7 +288,7 @@ for family in (socket.AF_INET, socket.AF_INET6):
         pass
 socket.socket(socket.AF_UNIX)
 if any("marker" in key.lower() or key.startswith("AWS") for key in os.environ): seen.append("environment")
-for name in ("environ", "mem"):
+for name in ("environ", "mem", "maps", "fd/0"):
     try:
         open(f"/proc/{sys.argv[2]}/{name}", "rb").read(1); seen.append(name)
     except (PermissionError, OSError):
@@ -154,13 +303,31 @@ open(sys.argv[1], "w").write(repr(seen))
     def test_time_and_memory_limits_end_a_step_and_its_children(self):
         import time
         from worker import jail
-        jail.protect_parent()
-        started = time.monotonic()
-        self.assertEqual(jail.run(["/bin/sh", "-c", "setsid sleep 60 & sleep 60"], timeout=1, memory_mb=500), -1)
+        started, before = time.monotonic(), jail.processes()
+        self.assertEqual(jail.run(["/bin/sh", "-c", "(setsid sleep 60 &) ; (setsid /opt/venv/bin/python-parent -c 'import time; time.sleep(60)' &) ; sleep 60"], timeout=1, memory_mb=500), -1)
         self.assertEqual(jail.run([sys.executable, "-c", "x = b'1' * (600 << 20); import time; time.sleep(60)"],
                                   timeout=30, memory_mb=300), -1)
         self.assertLess(time.monotonic() - started, 15)
-        self.assertEqual(jail.descendants(), [])
+        self.assertEqual(jail.processes(), before)
+
+    def test_a_process_that_looks_dead_is_ended_too(self):
+        import time
+        from worker import jail
+        with tempfile.TemporaryDirectory() as folder:
+            beat = Path(folder, "beat")
+            program = ("import ctypes, os, sys, threading, time\n"
+                       "if os.fork(): time.sleep(1); os._exit(0)\n"
+                       "os.setsid()\n"
+                       "def go():\n"
+                       "    while True: open(sys.argv[1], 'a').write('x'); time.sleep(0.05)\n"
+                       "threading.Thread(target=go).start()\n"
+                       "ctypes.CDLL(None).syscall(93, 0)\n")  # exit on arm64: this thread only
+            before = jail.processes()
+            self.assertEqual(jail.run([jail.PYTHON, "-c", program, str(beat)], timeout=20, memory_mb=500), 0)
+            size = beat.stat().st_size
+            time.sleep(0.5)
+            self.assertGreater(size, 5)
+            self.assertEqual((beat.stat().st_size, jail.processes()), (size, before))
 
 
 if __name__ == "__main__":

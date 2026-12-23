@@ -115,7 +115,7 @@ export function edgeHeader(secret: ISecret, versionId?: string): Record<string, 
 
 // CloudFront picks a behavior by normalized path but forwards the raw URI, so each behavior
 // accepts only its exact path, optionally rewritten for the origin.
-function exactPath(stack: Stack, id: string, path: string, target: string) {
+export function exactPath(stack: Stack, id: string, path: string, target: string) {
   return new cloudfront.Function(stack, id, {
     runtime: cloudfront.FunctionRuntime.JS_2_0,
     code: cloudfront.FunctionCode.fromInline(`function handler(event) {
@@ -127,7 +127,7 @@ function exactPath(stack: Stack, id: string, path: string, target: string) {
 }
 
 // Only the upgrade handshake and Origin. No Host, cookies (rp_c_*) or query strings.
-function socketRequestPolicy(stack: Stack, id: string, ...extra: string[]) {
+export function socketRequestPolicy(stack: Stack, id: string, ...extra: string[]) {
   return new cloudfront.OriginRequestPolicy(stack, id, {
     comment: 'Remarp relay WebSocket: handshake headers and Origin only',
     headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(

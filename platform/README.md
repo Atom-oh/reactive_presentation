@@ -47,6 +47,8 @@ Context values (`-c key=value`):
 | `publisherGroup` | no | when set, only members of this Cognito group may create or publish decks |
 | `passwordViewDeny` | no | comma-separated emails and Cognito subs that may never view customer passwords, or `none`; defaults to the shared demo account, by email `demo@atomai.click` and by its production-pool sub. Emails are compared case-insensitively with the `email` claim of the signature-verified ID token and subs with its `sub` claim; nothing the client sends takes part. A blank Lambda `PASSWORD_VIEW_DENY` counts as unset and keeps the default. List a sub for every account: the app clients in the shared pool let users write their own email, which would leave an email-only entry, and synth warns about a list with emails but no sub |
 | `translationDeny` | no | same format and default as `passwordViewDeny`: accounts that may not use live translation, which costs money per minute. The shared demo account is refused by default because its password is published. `none` allows everyone |
+| `liveWhisper` | no | `true` offers Korean captions from Whisper on TTOBAK's GPU hosts. `prepare` creates only the header secret that TTOBAK's side needs first. The default `false` creates nothing. See *Korean captions from Whisper*; commit the value in `cdk.json` whenever it changes, so that no later deploy goes back |
+| `liveWhisperSecretVersion` | no | Secrets Manager VersionId of the header CloudFront sends to TTOBAK's load balancer. Set it for a rotation. Without it the header keeps the version that was current when CloudFront last changed |
 | `pptxImport` | in `cdk.json` | `"true"` adds [PPTX upload and conversion](#pptx-upload-and-conversion-off-by-default); `"false"` adds nothing |
 | `productionCertificateArn` | production only | existing us-east-1 ACM certificate covering presentation.atomai.click. Include on every production synth, diff and deploy to retain the CloudFront alias. DNS is managed separately. |
 
@@ -790,6 +792,29 @@ Checks after the first deployment:
 - Bedrock model invocation logging must not deliver text, because it would store captions: `aws bedrock get-model-invocation-logging-configuration --region ap-northeast-2` shows `textDataDeliveryEnabled` false, or no configuration.
 - One session with the app: Korean and English captions appear, and the API log shows `translation` lines with `engine: 'model'`. `AccessDeniedException` as the `reason` means that the Bedrock grant is wrong.
 - One 55-minute session: the signing credentials last an hour. Whether Transcribe ends a stream when they expire is untested; the session limit stays below it.
+
+### Korean captions from Whisper
+
+Captions always start on Amazon Transcribe. When Korean is heard, the app asks for Whisper on the GPU hosts TTOBAK runs for its own live captions, and moves to it once a host is ready. English, and any failure, takes the captions back to Transcribe, which runs during the whole talk. The user chooses nothing. The code is `api/src/whisper-pool.ts` and `lib/live-whisper.ts`.
+
+- `POST /api/v1/translation/sessions/{id}/whisper` takes the user's place and starts a host when none has room. `GET` on the same path only looks, and `DELETE` frees the place when the talk goes on without Whisper. The first two need an open translation session and answer `ready` with the socket URL, or `starting`, `asleep`, `busy` or `unavailable` with `retryAfter`. `GET /api/v1/translation` has a `whisper` field only while this is switched on.
+- The app connects to `wss://presentation.atomai.click/live-stt/ws`: CloudFront, Remarp's own VPC origin, TTOBAK's internal load balancer, a host. Remarp creates no VPC, load balancer or security group. The load balancer is found during synthesis by its stack, `TtobakLiveSttStack`; none or several stop the synthesis.
+- TTOBAK owns the hosts, their scaling and the server. Remarp may only read the group and its target health, and run the group's scaling policies.
+
+Limits: one place per user, and one Remarp user per running host, so that TTOBAK keeps the rest. The API answers `ready` when more hosts have room than users asked before. It cannot see which hosts have a Remarp user, so it can start a host too many, within TTOBAK's maximum of three. But anybody with a token can open the socket without asking the API. **TTOBAK's server is what enforces both limits**, and it checks the Cognito ID token in the first message. It does not know `translationDeny` or the translation session, so TTOBAK has to refuse the same accounts for the Remarp client. Otherwise the shared demo account, whose password is published, could hold the only Remarp place on a running host. It cannot start a host through this API.
+
+Whisper counts neither as a session nor as audio time. A host costs about $0.99 an hour while it runs, including about 15 idle minutes at the end.
+
+Switching on, in this order:
+
+1. Commit `"liveWhisper": "prepare"` in `cdk.json` and deploy. This creates the secret `/remarp/live-stt/origin-verify` and the output `LiveWhisperProofArn`.
+2. TTOBAK deploys its side: the listener rule for that secret, the app client ID, the accounts to refuse, the Remarp limits, and fresh hosts.
+3. Check that all of step 2 is live, and that no deck or customer has the slug `live-stt`. The slug is not reserved: the path takes only `/live-stt/ws`, and the list of reserved slugs is part of the relay image, so a new entry would replace the relay task. Then change it to `"true"` and deploy.
+4. Check one Korean and one mixed talk with the app, and pull the network once while Whisper gives the captions. An answer of 403 on the socket means that the header value differs from TTOBAK's rule.
+
+To switch off, set it back to `prepare` and deploy. The captions stay on Transcribe. Do not go back to `false` after step 1: the stack would drop the secret but keep it in the account, and the next `prepare` or `true` would fail because the name is taken.
+
+Rotating the header secret: add a new version; TTOBAK's rule accepts both versions; deploy here with `liveWhisperSecretVersion` set to the new one and wait until CloudFront has deployed it; TTOBAK drops the old one. Replacing the app client works the same way: TTOBAK accepts the new client ID before Remarp deploys it. A missed step only means that captions stay on Transcribe.
 
 ### PPTX upload and conversion (off by default)
 

@@ -1,4 +1,6 @@
+import { AutoScalingClient, DescribeAutoScalingGroupsCommand, ExecutePolicyCommand } from '@aws-sdk/client-auto-scaling';
 import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
+import { DescribeTargetHealthCommand, ElasticLoadBalancingV2Client } from '@aws-sdk/client-elastic-load-balancing-v2';
 import { AssumeRoleCommand, STSClient } from '@aws-sdk/client-sts';
 import { TranslateClient, TranslateTextCommand } from '@aws-sdk/client-translate';
 import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
@@ -11,6 +13,8 @@ const db = mockClient(DynamoDBDocumentClient);
 const sts = mockClient(STSClient);
 const bedrock = mockClient(BedrockRuntimeClient);
 const translate = mockClient(TranslateClient);
+const scaling = mockClient(AutoScalingClient);
+const balancing = mockClient(ElasticLoadBalancingV2Client);
 const rows = new Map<string, Record<string, any>>();
 
 // 2026-12-22 12:00 in Seoul.
@@ -50,7 +54,7 @@ beforeEach(() => {
   vi.stubEnv('TRANSLATION_MODEL', 'global.model');
   logged = [vi.spyOn(console, 'log'), vi.spyOn(console, 'error')].map((spy) => spy.mockImplementation(() => {}));
   rows.clear();
-  for (const mock of [db, sts, bedrock, translate]) mock.reset();
+  for (const mock of [db, sts, bedrock, translate, scaling, balancing]) mock.reset();
   db.on(GetCommand).callsFake(({ Key }) => ({ Item: structuredClone(rows.get(Key.id)) }));
   db.on(TransactWriteCommand).callsFake(({ TransactItems }) => {
     for (const { Put } of TransactItems) {
@@ -353,5 +357,217 @@ describe('plausible', () => {
     ['네.', 'en', 'Yes. '.repeat(60), false],
   ] as const)('%s to %s: %s is %s', (text, target, output, expected) => {
     expect(plausible(sentence(text, target), output)).toBe(expected);
+  });
+});
+
+describe('Whisper on the GPU pool', () => {
+  const URL_READY = { state: 'ready', url: 'wss://presentation.atomai.click/live-stt/ws' };
+  const wake = (id: string, sub?: string) => call('POST', `/sessions/${id}/whisper`, undefined, sub);
+  const look = (id: string, sub?: string) => call('GET', `/sessions/${id}/whisper`, undefined, sub);
+  const open = async (sub?: string): Promise<string> => (await start(sub)).json.id;
+  const hosts = (desired: number, states: ('room' | 'full' | 'initial' | 'draining' | 'broken')[] = [], max = 3) => {
+    scaling.on(DescribeAutoScalingGroupsCommand).resolves({
+      AutoScalingGroups: [{ DesiredCapacity: desired, MaxSize: max, TargetGroupARNs: ['tg'] } as any],
+    });
+    balancing.on(DescribeTargetHealthCommand).resolves({
+      TargetHealthDescriptions: states.map((s) => ({
+        TargetHealth: {
+          room: { State: 'healthy' as const },
+          full: { State: 'unhealthy' as const, Reason: 'Target.ResponseCodeMismatch' as const },
+          initial: { State: 'initial' as const },
+          draining: { State: 'draining' as const },
+          broken: { State: 'unhealthy' as const, Reason: 'Target.Timeout' as const },
+        }[s],
+      })),
+    });
+  };
+  const started = () => scaling.commandCalls(ExecutePolicyCommand).map((c) => c.args[0].input);
+
+  beforeEach(() => {
+    vi.stubEnv('WHISPER_GROUP', 'pool');
+    vi.stubEnv('WHISPER_POLICY', 'wake');
+    vi.stubEnv('WHISPER_URL', URL_READY.url);
+    hosts(0);
+    scaling.on(ExecutePolicyCommand).resolves({});
+  });
+
+  it('is announced only where it exists, and changes nothing else in version 1', async () => {
+    const id = await open();
+    const withPool = (await call('GET', '')).json;
+    expect(withPool.whisper).toEqual({ languages: ['ko'] });
+    hosts(1, ['room']);
+    await wake(id);
+    const { whisper: _, ...rest } = (await call('GET', '')).json;
+    vi.stubEnv('WHISPER_GROUP', '');
+    const without = (await call('GET', '')).json;
+    expect(without).toEqual(rest);
+    expect(without).not.toHaveProperty('whisper');
+    // A place must not show up in the version 1 list.
+    expect(without.open).toEqual([{ id, startedAt: NOON, endsAt: NOON + 3300 }]);
+    expect(await wake(id)).toEqual({ status: 200, json: { state: 'unavailable', retryAfter: 300 } });
+  });
+
+  it('needs the same rights as translation and an open session of the caller', async () => {
+    hosts(1, ['room']);
+    const id = await open();
+    for (const route of [wake, look]) {
+      expect((await route(id, '')).status).toBe(401);
+      expect((await route(id, 'demo')).status).toBe(403);
+      for (const [sid, sub] of [[id, 'bob'], [UNKNOWN, 'alice'], ['nonsense', 'alice']]) {
+        expect(await route(sid, sub)).toMatchObject({ status: 409, json: { code: 'session_ended' } });
+      }
+      at(NOON + 3300);
+      expect((await route(id)).status).toBe(409);
+      at(NOON);
+    }
+    await end(id);
+    expect((await wake(id)).status).toBe(409);
+    expect(scaling.calls()).toHaveLength(0);
+  });
+
+  it('starts one host for a sleeping pool, then waits for it, then hands out the URL', async () => {
+    const id = await open();
+    expect((await look(id)).json).toEqual({ state: 'asleep', retryAfter: 10 });
+    expect(started()).toEqual([]);
+    expect((await wake(id)).json).toEqual({ state: 'starting', retryAfter: 5 });
+    expect(started()).toEqual([{ AutoScalingGroupName: 'pool', PolicyName: 'wake', HonorCooldown: true }]);
+    for (const state of [[], ['initial'], ['broken'], ['draining']] as const) {
+      hosts(1, [...state]);
+      expect((await wake(id)).json.state).toBe('starting');
+    }
+    at(NOON + 121);
+    expect((await look(id)).json).toEqual({ state: 'starting', retryAfter: 30 });
+    hosts(1, ['room']);
+    expect((await look(id)).json).toEqual(URL_READY);
+    expect(started()).toHaveLength(1);
+  });
+
+  it('starts another host only when all are full, never beyond the maximum or while the group is held at zero', async () => {
+    const id = await open();
+    hosts(1, ['full']);
+    expect((await look(id)).json).toEqual({ state: 'busy', retryAfter: 60 });
+    expect(started()).toHaveLength(0);
+    expect((await wake(id)).json.state).toBe('starting');
+    expect(started()).toHaveLength(1);
+    hosts(3, ['full', 'full', 'full']);
+    expect((await wake(id)).json.state).toBe('busy');
+    hosts(0, [], 0);
+    expect((await wake(id)).json).toEqual({ state: 'unavailable', retryAfter: 300 });
+    expect(started()).toHaveLength(1);
+  });
+
+  it('gives each host to one Remarp user, in the order they asked', async () => {
+    const [a, b] = [await open('alice'), await open('bob')];
+    hosts(1, ['initial']);
+    await wake(a, 'alice');
+    at(NOON + 1);
+    await wake(b, 'bob');
+    hosts(1, ['room']);
+    expect((await wake(a, 'alice')).json).toEqual(URL_READY);
+    expect((await look(b, 'bob')).json.state).toBe('busy');
+    expect(started()).toHaveLength(0);
+    // Bob's own request adds a host, since the first has its Remarp user.
+    expect((await wake(b, 'bob')).json.state).toBe('starting');
+    expect(started()).toHaveLength(1);
+    hosts(2, ['room', 'room']);
+    expect((await look(b, 'bob')).json).toEqual(URL_READY);
+    // The place ends with the session, by DELETE or by time.
+    hosts(1, ['room']);
+    await end(a, 'alice');
+    expect((await look(b, 'bob')).json).toEqual(URL_READY);
+  });
+
+  it('orders two requests of the same second, so that one of them gets the host', async () => {
+    const [a, b] = [await open('alice'), await open('bob')];
+    hosts(1, ['room']);
+    await Promise.all([wake(a, 'alice'), wake(b, 'bob')]);
+    const states = [(await look(a, 'alice')).json.state, (await look(b, 'bob')).json.state];
+    expect(states.sort()).toEqual(['busy', 'ready']);
+  });
+
+  it('starts a host instead of pointing to one that may already have its Remarp user', async () => {
+    const [a, b] = [await open('alice'), await open('bob')];
+    hosts(2, ['room', 'full']);
+    await wake(a, 'alice');
+    at(NOON + 1);
+    expect((await wake(b, 'bob')).json.state).toBe('starting');
+    expect(started()).toHaveLength(1);
+    hosts(3, ['room', 'full', 'room']);
+    expect((await look(b, 'bob')).json).toEqual(URL_READY);
+  });
+
+  it('frees the place on request and keeps the session', async () => {
+    const leave = (id: string, sub?: string) => call('DELETE', `/sessions/${id}/whisper`, undefined, sub);
+    const [a, b] = [await open('alice'), await open('bob')];
+    hosts(1, ['room']);
+    await wake(a, 'alice');
+    at(NOON + 1);
+    expect((await leave(a, 'bob')).status).toBe(204);
+    expect((await look(b, 'bob')).json.state).toBe('busy');
+    for (const id of [a, a, UNKNOWN, 'nonsense']) expect((await leave(id, 'alice')).status).toBe(204);
+    expect((await leave(a, '')).status).toBe(401);
+    expect((await wake(b, 'bob')).json).toEqual(URL_READY);
+    at(NOON + 2);
+    expect((await look(a, 'alice')).json.state).toBe('busy');
+    expect((await say(a, undefined, 'alice')).status).toBe(200);
+    expect(started()).toHaveLength(0);
+  });
+
+  it('starts no host for a user whose place only moves to the next session', async () => {
+    const first = await open();
+    hosts(1, ['room']);
+    await wake(first);
+    hosts(1, ['full']);
+    const second = await open();
+    expect((await wake(second)).json.state).toBe('busy');
+    expect(started()).toHaveLength(0);
+    // Asking again means that the user is not connected.
+    expect((await wake(second)).json.state).toBe('starting');
+    expect(started()).toHaveLength(1);
+  });
+
+  it('keeps one place per user and moves it, with its turn, to the next session', async () => {
+    hosts(1, ['room']);
+    const first = await open('alice');
+    await wake(first, 'alice');
+    at(NOON + 3200);
+    const other = await open('bob');
+    await wake(other, 'bob');
+    const second = await open('alice');
+    expect((await wake(second, 'alice')).json).toEqual(URL_READY);
+    const places = Object.entries<any>(rows.get('service')!.open).filter(([, s]) => s.whisperAt !== undefined);
+    expect(places.map(([id, s]) => [id, s.whisperAt]).sort()).toEqual([[second, NOON], [other, NOON + 3200]].sort());
+    await end(first, 'alice');
+    expect((await look(second, 'alice')).json).toEqual(URL_READY);
+    expect((await look(other, 'bob')).json.state).toBe('busy');
+    at(NOON + 3200 + 3300);
+    expect(await look(other, 'bob')).toMatchObject({ status: 409 });
+  });
+
+  it('counts no session and no audio time for Whisper, and writes nothing when only asked', async () => {
+    const id = await open();
+    hosts(1, ['room']);
+    const before = structuredClone(rows.get('user#alice')!);
+    await look(id);
+    expect(rows.get('user#alice')).toEqual(before);
+    await wake(id);
+    const after = rows.get('user#alice')!;
+    expect(after).toMatchObject({ starts: before.starts, seconds: before.seconds, chars: 0 });
+    await wake(id);
+    expect(rows.get('user#alice')!.version).toBe(after.version);
+  });
+
+  it('treats a start that is already under way as starting, and any other failure as temporary', async () => {
+    const id = await open();
+    scaling.on(ExecutePolicyCommand).rejects(failure('ScalingActivityInProgressFault'));
+    expect((await wake(id)).json.state).toBe('starting');
+    scaling.on(ExecutePolicyCommand).rejects(failure('AccessDenied', 'arn:aws:iam::111122223333:role/api'));
+    expect(await wake(id)).toMatchObject({ status: 503, json: { code: 'temporarily_unavailable', retryAfter: 30 } });
+    scaling.on(DescribeAutoScalingGroupsCommand).resolves({ AutoScalingGroups: [] });
+    expect((await wake(id)).status).toBe(503);
+    expect(logs()).toContain('AccessDenied');
+    expect(logs()).not.toContain('111122223333');
+    // Captions and their translation go on.
+    expect((await say(id)).status).toBe(200);
   });
 });

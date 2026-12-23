@@ -3,6 +3,6 @@
   "context": {
     "remoteRelayStage": "enforce",
     "remoteRelayBackend": "alb-only",
-    "pptxImport": "false"
+    "pptxImport": "true"
   }
 }

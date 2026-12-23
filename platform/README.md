@@ -49,7 +49,7 @@ Context values (`-c key=value`):
 | `translationDeny` | no | same format and default as `passwordViewDeny`: accounts that may not use live translation, which costs money per minute. The shared demo account is refused by default because its password is published. `none` allows everyone |
 | `liveWhisper` | no | `true` offers Korean captions from Whisper on TTOBAK's GPU hosts. `prepare` creates only the header secret that TTOBAK's side needs first. The default `false` creates nothing. See *Korean captions from Whisper*; commit the value in `cdk.json` whenever it changes, so that no later deploy goes back |
 | `liveWhisperSecretVersion` | no | Secrets Manager VersionId of the header CloudFront sends to TTOBAK's load balancer. Set it for a rotation. Without it the header keeps the version that was current when CloudFront last changed |
-| `pptxImport` | in `cdk.json` | `"true"` adds [PPTX upload and conversion](#pptx-upload-and-conversion-off-by-default); `"false"` adds nothing |
+| `pptxImport` | in `cdk.json` | `"true"` adds [PPTX upload and conversion](#pptx-upload-and-conversion); `"false"` adds nothing |
 | `productionCertificateArn` | production only | existing us-east-1 ACM certificate covering presentation.atomai.click. Include on every production synth, diff and deploy to retain the CloudFront alias. DNS is managed separately. |
 
 Check the template first (no AWS changes), then deploy with the output in a log and the exit code checked:
@@ -816,11 +816,11 @@ To switch off, set it back to `prepare` and deploy. The captions stay on Transcr
 
 Rotating the header secret: add a new version; TTOBAK's rule accepts both versions; deploy here with `liveWhisperSecretVersion` set to the new one and wait until CloudFront has deployed it; TTOBAK drops the old one. Replacing the app client works the same way: TTOBAK accepts the new client ID before Remarp deploys it. A missed step only means that captions stay on Transcribe.
 
-### PPTX upload and conversion (off by default)
+### PPTX upload and conversion
 
 A signed-in publisher uploads a PPTX on the dashboard, compares every converted slide with the original, may show single slides as the original's picture, and publishes. No AI takes part. The converter is `pptx/` (see `pptx/README.md`), the API `api/src/pptx/`, the page `lib/dashboard-pptx/`, the infrastructure `lib/pptx-import.ts`.
 
-The switch is `pptxImport` in `cdk.json`. While it is `"false"` the synthesized template is the one without this feature, and the dashboard has neither the page nor the link to it.
+The switch is `pptxImport` in `cdk.json`, on since 2026-12-23. While it is `"false"` the synthesized template is the one without this feature, and the dashboard has neither the page nor the link to it.
 
 1. The API takes the file in 4 MiB pieces (`/api/v1/pptx/jobs`, its own Lambda function behind CloudFront with IAM auth and OAC) and starts the converter: one Fargate task (arm64, 2 vCPU, 8 GB) for each conversion and each build, which ends after 15 minutes at the latest.
 2. The converter runs in `fsi-demo-vpc`'s two isolated subnets, looked up by Name tag. They have no route to the internet, and it has no public address. Its security group lets nothing in, and out only to S3 through the gateway endpoint and to the endpoint group that ECR and CloudWatch Logs share (Secrets Manager has it too). The groups are looked up during synthesis; when another project changes them, deploy again. The S3 endpoint is shared and has no policy for this feature, so code that broke out of the sandbox could still send its own job's files to a bucket of another account.
@@ -838,7 +838,7 @@ Time: a task needs 33 to 50 seconds from the request to its first step (median 3
 
 Cost: no task runs while idle. A task costs $0.107 an hour, for at least a minute: $0.002 for the 4 slides and $0.007 for the 180. With 1 vCPU the 180 slides took 216 seconds and with 4 vCPU 187, because LibreOffice uses one. The image costs about $0.06 a month in ECR. Prices are those of ap-northeast-2 in December 2026.
 
-To turn it on:
+To turn it on again after it was off:
 
 1. Docker with `linux/arm64` has to work on the deploying machine; the first build downloads about 1 GB. The deploying identity needs the CDK lookup role for the VPC, its endpoints and the S3 prefix list.
 2. Set `"pptxImport": "true"` in `cdk.json`, then follow [Deploy](#deploy) with the usual context. Expect only additions in the diff, except the distribution and what names its origins: the new behavior comes before `/api/*`, so CDK numbers that origin anew.

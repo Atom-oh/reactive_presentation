@@ -22,6 +22,47 @@ def png(width=64, height=64, colour=(20, 120, 200)):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
+def record(kind, form="", *values, tail=b""):
+    """One EMF record."""
+    body = struct.pack("<" + form, *values) + tail
+    return struct.pack("<II", kind, 8 + len(body)) + body
+
+
+def emf(*records, width=100, height=100):
+    head = struct.pack("<8i4sIIIHHIII4i", 0, 0, width - 1, height - 1, 0, 0, width * 10, height * 10, b" EMF", 0x10000,
+                       108 + sum(map(len, records)) + 20, len(records) + 2, 2, 0, 0, 0, 0, 1000, 1000, 100, 100)
+    return record(1, tail=head + b"\0" * (100 - len(head))) + b"".join(records) + record(14, "III", 0, 16, 20)
+
+
+def emf_brush(handle, colour):
+    return record(39, "4I", handle, 0, colour, 0) + record(37, "I", handle)
+
+
+def emf_bits(width, height, bits, colours=(0, 0xFFFFFF), rop=0xCC0020):
+    """A bitmap of one bit a pixel over the whole picture."""
+    head = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 1, 0, 0, 0, 0, 0, 0) + struct.pack("<2I", *colours)
+    return record(81, "4i6i4I2I2i", 0, 0, 99, 99, 0, 0, 0, 0, width, height, 80, len(head), 80 + len(head), len(bits), 0, rop, 100, 100,
+                  tail=head + bits)
+
+
+def wmf(*records):
+    body = b"".join(struct.pack("<IH", 3 + len(data) // 2, kind) + data for kind, data in (*records, (0, b"")))
+    placeable = struct.pack("<IH4hHI", 0x9AC6CDD7, 0, 0, 0, 100, 100, 96, 0)
+    check = 0
+    for value in struct.unpack("<10H", placeable):
+        check ^= value
+    largest = max(3 + len(data) // 2 for _, data in (*records, (0, b"")))
+    return placeable + struct.pack("<H", check) + struct.pack("<HHHIHIH", 1, 9, 0x300, 9 + len(body) // 2, 4, largest, 0) + body
+
+
+# A blue square with a bitmap of stripes in the lower half, and a green ellipse in a window of 100 by 100.
+EMF = emf(emf_brush(1, 0xEB6325), record(43, "4i", 0, 0, 100, 50),
+          record(81, "4i6i4I2I2i", 0, 50, 99, 99, 0, 50, 0, 0, 32, 2, 80, 48, 128, 8, 0, 0xCC0020, 100, 50,
+                 tail=struct.pack("<IiiHHIIiiII", 40, 32, 2, 1, 1, 0, 0, 0, 0, 0, 0) + struct.pack("<2I", 0x2626DC, 0xFFFFFF) + b"\xf0" * 8))
+WMF = wmf((0x20B, struct.pack("<2h", 0, 0)), (0x20C, struct.pack("<2h", 100, 100)), (0x2FC, struct.pack("<HIH", 0, 0x4AA316, 0)),
+          (0x12D, struct.pack("<H", 0)), (0x418, struct.pack("<4h", 100, 100, 0, 0)))
+
+
 def rels(items):
     return (HEAD + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + "".join(
         f'<Relationship Id="{key}" Type="{OFFICE}{kind}" Target="{target}"{extra}/>' for key, kind, target, extra in items) + "</Relationships>")
@@ -48,7 +89,7 @@ def theme():
 
 
 def parts(slides):
-    """`slides`: [{lines, notes?, picture?, hidden?, external?, extra?}]; `extra` is shape XML."""
+    """`slides`: [{lines, notes?, picture?, hidden?, external?, metafiles?: {name: bytes}, extra?}]; `extra` is shape XML."""
     count = len(slides)
     kinds = {"presentation.xml": "presentation.main", "slideMasters/slideMaster1.xml": "slideMaster",
              "slideLayouts/slideLayout1.xml": "slideLayout"}
@@ -81,6 +122,12 @@ def parts(slides):
             shapes += ('<p:pic><p:nvPicPr><p:cNvPr id="90" name="pic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId3"/>'
                        '<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="8000000" y="3000000"/><a:ext cx="3000000" cy="3000000"/>'
                        '</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>')
+        for i, (name, body) in enumerate(slide.get("metafiles", {}).items()):
+            links.append((f"rIdV{i}", "image", f"../media/{name}", ""))
+            out[f"ppt/media/{name}"] = body
+            shapes += (f'<p:pic><p:nvPicPr><p:cNvPr id="{80 + i}" name="{name}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rIdV{i}"/>'
+                       f'<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="{1000000 + i * 5000000}" y="2600000"/>'
+                       '<a:ext cx="3500000" cy="3500000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>')
         shapes += slide.get("extra", "")
         if slide.get("external"):
             links.append(("rId4", "image", slide["external"], ' TargetMode="External"'))
@@ -101,7 +148,8 @@ def parts(slides):
     out["[Content_Types].xml"] = (
         f'{HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" '
         'ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
-        '<Default Extension="png" ContentType="image/png"/>'
+        '<Default Extension="png" ContentType="image/png"/><Default Extension="emf" ContentType="image/x-emf"/>'
+        '<Default Extension="wmf" ContentType="image/x-wmf"/>'
         + "".join(f'<Override PartName="/ppt/{name}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.{kind}+xml"/>'
                   for name, kind in kinds.items())
         + '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>')

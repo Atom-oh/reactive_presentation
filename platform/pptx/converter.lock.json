@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/Atom-oh/oh-my-cloud-skills",
-  "commit": "665f6b9828f93120c23f169c14ee67290ab8838f",
+  "commit": "9e472b7091f8208fbf0bffe33a6eb454abe130a2",
   "files": {
     "LICENSE": "0ae938abd52e36526902727e1a058b6f6dfbc8ad281197798de1cd7d56487634",
     "_fw/4.0/contract.json": "36f10a74685d7bf084aea3eddf2fc380b2ad3e21357f4d9b0935db1390561e92",
@@ -10,7 +10,8 @@
     "_fw/4.0/slide-renderer.js": "0432334b9baf0c0b0607cef1416797322961f44db87c3a47a0252d001b6b0741",
     "_fw/4.0/theme.css": "69a85bda7bc065bc1aee726917fcf6f43a04fd8607cbce38ad5fb0eb99f0a26e",
     "app/compile.py": "71396b265887bc031a3299d76dd6f8616ed866b76f9a618ad164020c39a28df3",
-    "app/document_html.py": "532e6a926021ac1d510a9b5c1418a92e5481ceaf1f9d362eb1ee2ab884a06b66",
+    "app/document_html.py": "9f47f806d1b1d68493f112305d81df7f259bbd7cdda8fbe573887bfac7a39c58",
+    "app/metafile.py": "864b9a8318df74325d027a31c34b588f4186305655dd53d967d5e8003288a807",
     "app/pptx_chart.py": "8d08e9b4f16d31c2c6bb14b69d566ce397bf3362c33ad3afad5d5d42a2689a4e",
     "app/pptx_shapes.py": "46357ab070cdfa846d9df57a09203d084e4acb3a062a921aafb292e28619d801",
     "app/publish_check.py": "30a5df21828b20b12e581eba752b61f6d56f6eed27899152eaf3555bb1d8c75b",

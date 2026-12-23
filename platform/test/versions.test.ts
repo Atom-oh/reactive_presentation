@@ -1427,3 +1427,127 @@ describe('new public folder/deck paths', () => {
     expect(edgeMap.put).not.toHaveBeenCalled();
   });
 });
+
+describe('unreleased decks', () => {
+  const api = async (method: string, path: string, token: string, body?: unknown, query?: Record<string, string>) => {
+    const res = await handle({ ...req(method, `/api/v1/${path}`, token, body), queryStringParameters: query });
+    return { ...res, json: res.body ? JSON.parse(res.body) : undefined };
+  };
+  const version = (baseRev: number, requestId: string, more = {}) => ({ baseRev, requestId, files: deckFiles(), ...more });
+  const routed = () => edgeMap.put.mock.calls.filter(([key]) => key === 'secret-deck');
+  /** Every listing the platform wrote or serves, as one text. */
+  async function listings() {
+    const written = [...objects].filter(([key]) => key.startsWith('meta/')).map(([, o]) => o.body);
+    const served = await Promise.all(['customer-library', 'customers/acme/catalog'].map(path => api('GET', path, 'stranger')));
+    expect(served.map(r => r.statusCode)).toEqual([200, 200]);
+    expect(written.length).toBeGreaterThan(2);
+    return [...written, ...served.map(r => r.body)].join('\n');
+  }
+
+  beforeEach(() => {
+    vi.mocked(edgeMap.get).mockImplementation(async key => key === 'acme' ? 'c:hash' : undefined);
+    vi.mocked(edgeMap.list).mockResolvedValue([{ key: 'acme', value: 'c:hash' }]);
+  });
+
+  it.each([
+    ['public', undefined, 'd:'],
+    ['customer', 'acme', 'p:acme:'],
+  ])('keeps a %s deck private through every read path until its owner releases it', async (_kind, customer, prefix) => {
+    const created = await api('POST', 'decks', 'owner', { slug: 'secret-deck', title: 'Secret title', customer, unreleased: true });
+    expect(created.statusCode).toBe(201);
+    expect(created.json.unreleased).toBe(true);
+    expect((await commit(version(0, RID_A, { unreleased: true }), 'owner', 'secret-deck')).statusCode).toBe(201);
+    // Later writes that know nothing about the flag: an older client's update, a repeat, a rename and another deck's publish.
+    expect((await commit(version(1, RID_B), 'owner', 'secret-deck')).statusCode).toBe(201);
+    expect((await commit(version(1, RID_B), 'owner', 'secret-deck')).statusCode).toBe(200);
+    expect((await api('PATCH', 'decks/secret-deck', 'owner', { title: 'Secret title 2' })).statusCode).toBe(200);
+    seedDeck({ slug: 'deck-a' });
+    expect((await commit(version(0, RID_A))).statusCode).toBe(201);
+
+    expect(routed()).toEqual([]);
+    const hidden = await listings();
+    expect(hidden).toContain('deck-a');
+    expect(hidden).not.toMatch(/secret/i);
+    expect((await api('GET', 'customers', 'stranger')).json.customers).toMatchObject([{ name: 'acme', decks: 0 }]);
+    for (const [method, path, body, query] of [
+      ['GET', 'decks/secret-deck'], ['GET', 'decks/secret-deck/files'], ['GET', 'decks/secret-deck/files', undefined, { rev: '1' }],
+      ['POST', 'decks/secret-deck/release', { baseRev: 2 }],
+      ['POST', 'decks/secret-deck/uploads', { files: [{ path: 'index.html', sha256: sha('x'), size: 1 }] }],
+      ['POST', 'decks/secret-deck/versions', version(2, RID_A)],
+    ] as [string, string, unknown?, Record<string, string>?][]) {
+      expect((await api(method, path, 'stranger', body, query)).statusCode, path).toBe(404);
+    }
+    expect((await api('GET', 'workspace', 'stranger')).body).not.toMatch(/secret/i);
+    for (const reader of ['owner', 'admin']) {
+      expect((await api('GET', 'decks/secret-deck/files', reader)).json.rev).toBe(2);
+      const { decks: rows, unreleasedDecks } = (await api('GET', 'workspace', reader)).json;
+      expect(unreleasedDecks).toBe(true);
+      expect(rows.find((d: DeckItem) => d.slug === 'secret-deck')).toMatchObject({ unreleased: true, headRev: 2 });
+    }
+
+    const released = await api('POST', 'decks/secret-deck/release', 'owner', { baseRev: 2 });
+    expect(released.statusCode).toBe(200);
+    expect(released.json).toMatchObject({ slug: 'secret-deck', unreleased: false, headRev: 2 });
+    expect(kvs.get('secret-deck')).toBe(prefix + decks.get('secret-deck')!.headVid);
+    const shown = (key: string) => JSON.parse(objects.get(key)!.body).map((d: DeckItem) => d.slug);
+    expect(shown('meta/catalog.json').includes('secret-deck')).toBe(!customer);
+    expect(shown('meta/customers/acme/catalog.json').includes('secret-deck')).toBe(!!customer);
+    expect((await api('GET', 'decks/secret-deck/files', 'stranger')).statusCode).toBe(200);
+  });
+
+  it('is released only by its owner with publish permission, at the version the owner saw', async () => {
+    const deck = seedDeck({ slug: 'secret-deck', headRev: 2, headVid: 'v2-aaaaaaaa', unreleased: true });
+    const release = (token: string, body: unknown = { baseRev: 2 }) => api('POST', 'decks/secret-deck/release', token, body);
+    for (const token of ['editor', 'admin']) expect((await release(token)).statusCode).toBe(403);
+    for (const body of [{}, { baseRev: 0 }, { baseRev: '2' }]) expect((await release('owner', body)).statusCode).toBe(400);
+    expect(await release('owner', { baseRev: 1 })).toMatchObject({ statusCode: 409, json: { code: 'stale_base', headRev: 2 } });
+    vi.stubEnv('PUBLISHER_GROUP', 'publishers');
+    expect((await release('owner')).statusCode).toBe(403);
+    decks.set('secret-deck', { ...deck, takenDown: true });
+    expect(await release('publisher')).toMatchObject({ statusCode: 403, json: { code: 'taken_down' } });
+    expect(edgeMap.put).not.toHaveBeenCalled();
+    decks.set('secret-deck', deck);
+    expect((await release('publisher')).statusCode).toBe(200);
+  });
+
+  it('stays unreleased when an admin takes it down and restores it', async () => {
+    seedDeck({ slug: 'secret-deck', headRev: 1, headVid: 'v1-aaaaaaaa', unreleased: true });
+    for (const hidden of [true, false]) {
+      expect((await api('POST', 'decks/secret-deck/takedown', 'admin', { hidden })).statusCode).toBe(200);
+    }
+    expect(routed()).toEqual([]);
+    expect(await listings()).not.toMatch(/secret/);
+  });
+
+  it('finishes a release whose edge write failed when it is repeated', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => log.mockRestore());
+    seedDeck({ slug: 'secret-deck', headRev: 1, headVid: 'v1-aaaaaaaa', unreleased: true });
+    edgeMap.put.mockRejectedValueOnce(new Error('kvs down'));
+    expect((await api('POST', 'decks/secret-deck/release', 'owner', { baseRev: 1 })).statusCode).toBe(500);
+    expect((await api('POST', 'decks/secret-deck/release', 'owner', { baseRev: 1 })).statusCode).toBe(200);
+    expect(kvs.get('secret-deck')).toBe('d:v1-aaaaaaaa');
+  });
+
+  it('refuses a version meant to stay private once the deck is released, also when the release wins the race', async () => {
+    const deck = seedDeck({ slug: 'secret-deck', headRev: 1, headVid: 'v1-aaaaaaaa' });
+    const early = await commit(version(1, RID_A, { unreleased: true }), 'owner', 'secret-deck');
+    expect(early).toMatchObject({ statusCode: 409, json: { code: 'released' } });
+    decks.set('secret-deck', { ...deck, unreleased: true });
+    beforeTransact = async () => { decks.set('secret-deck', { ...deck, unreleased: false }); };
+    const raced = await commit(version(1, RID_A, { unreleased: true }), 'owner', 'secret-deck');
+    expect(raced).toMatchObject({ statusCode: 409, json: { code: 'released' } });
+    expect(decks.get('secret-deck')!.headRev).toBe(1);
+    expect(versions).toEqual([]);
+  });
+
+  it('never takes the flag from a commit and accepts only a boolean at creation', async () => {
+    seedDeck({ slug: 'secret-deck' });
+    expect((await commit(version(0, RID_A, { unreleased: false }), 'owner', 'secret-deck')).statusCode).toBe(400);
+    expect((await commit(version(0, RID_A, { unreleased: true }), 'owner', 'secret-deck')).statusCode).toBe(409);
+    for (const unreleased of ['true', 1, null]) {
+      expect((await api('POST', 'decks', 'owner', { slug: 'other-deck', unreleased })).statusCode).toBe(400);
+    }
+    expect(decks.has('other-deck')).toBe(false);
+  });
+});

@@ -60,10 +60,12 @@ export async function workspace({ caller }: RouteContext): Promise<RouteResult> 
     .filter(d => caller.isAdmin || (canEdit(d, caller) && (!d.customer || canPublish)))
     .map(d => ({
       slug: d.slug, title: d.title, headRev: d.headRev, customer: d.customer, takenDown: d.takenDown,
+      unreleased: d.unreleased,
       folderId: d.folderId, folderRevision: d.folderRevision,
       editable: canEdit(d, caller), owned: d.ownerSub === caller.sub,
     }));
-  return { status: 200, body: { drafts, decks, canPublish, folders: canPublish ? await listFolders() : [] } };
+  // `unreleasedDecks`: POST /decks takes `unreleased` here. An older API ignores the field and makes a public deck.
+  return { status: 200, body: { drafts, decks, canPublish, unreleasedDecks: true, folders: canPublish ? await listFolders() : [] } };
 }
 
 export async function getDraft(ctx: RouteContext): Promise<RouteResult> {

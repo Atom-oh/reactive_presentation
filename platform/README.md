@@ -284,6 +284,19 @@ The dashboard's 로고 삭제 action sends `{"logo":null}` and clears both artwo
 The page returns to `장표 목록` and the original catalog titles. To restore the name, submit the
 poster and display name together through the admin API again.
 
+## Unreleased decks
+
+A deck can be uploaded before anyone may open it. `POST /api/v1/decks` with `"unreleased": true` creates it that way, before its first version, so no version is ever live in between. Remarp for Mac calls this 비공개 게시.
+
+- While a deck is unreleased it has no key in the key-value store. Its public or customer address, every file under it and its PDF answer 404. `listDecks` leaves it out, so it is in no catalog, sitemap, customer page, customer library or count. The API answers 404 for it to everyone except its owner, the editors its owner added and admins. They read it through the API, for example with `remarp pull` or by opening it in the Mac app.
+- New versions, restores and web publishes of an unreleased deck keep it unreleased. A commit that sends `"unreleased": true` is refused with 409 `released` when the deck was released in the meantime.
+- `POST /api/v1/decks/{slug}/release` with `{ "baseRev": N }` makes it live at the address and for the audience it was created with. Only the owner may call it, with publish permission. A version newer than N is refused with 409 `stale_base`, and a deck an admin took down with 403 `taken_down`. It can be repeated after a failure.
+- A released deck never becomes unreleased again. The route, the listings, `/files` and the PDF all follow the one head version, so a public deck cannot keep its old version live while a newer one waits. Use a new address for the private copy.
+- The slug is taken from the start: another publisher who asks for it gets 409 `slug_taken`, without a title or owner.
+- `GET /api/v1/workspace` answers `unreleasedDecks: true`. An API without it ignores the field and would create a public deck, so clients check it and the `unreleased` of the created deck before they upload.
+
+This is not the Markdown draft of the web dashboard (`/api/v1/drafts`), which is text that was never published.
+
 ## Shared PDF rollout
 
 The **PDF로 저장** buttons (hub, customer list, decks with the direct-link viewer) all call `common/share-pdf.js`. It downloads the deck's stored PDF when there is one and opens the browser's print dialog otherwise. A deck's PDF is the object `decks/<slug>/<headVid>/<slug>.pdf`, so it is served at `/<slug>/<slug>.pdf` or `/<customer>/<slug>/<slug>.pdf` behind the deck's own route and password. Every publish and restore queues a new one, which is ready within a few minutes; until then the button prints. The stored PDF is always the full deck, also from a block's own button.
@@ -299,7 +312,7 @@ aws s3 cp common/share-pdf.js "s3://${BUCKET:?}/static/common/share-pdf.js" --re
 
 The Decks table's stream reports each new live version to `DeckPdfStart`, which starts `DeckPdf` (`platform/pdf`, a container image with Chromium and Korean fonts). `DeckPdf` opens the version's own files, shows each slide with its fragments and canvas steps played, and writes one page per slide. Tabs, quizzes, steppers and canvases started with a Play button are printed in their opening state. Content that scrolls inside a slide is cut at the slide's edge. A page without slides, such as a document, is printed in full.
 
-- The PDF belongs to the version: a new version gets its own, a takedown or delete removes its route, and a password deck's PDF stays behind the password. A deck that ships its own `<slug>.pdf` keeps that file. The file name carries the title the deck had when the version went live.
+- The PDF belongs to the version: a new version gets its own, a takedown or delete removes its route, an unreleased deck's PDF has no route until the release, and a password deck's PDF stays behind the password. A deck that ships its own `<slug>.pdf` keeps that file. The file name carries the title the deck had when the version went live.
 - A failed render never fails a publish. It is retried once; then the button keeps printing. The log of `DeckPdf` has the error, and the backfill script lists every deck without a PDF.
 - Deck scripts run in this browser. They reach the deck's own files, the public site and a few font and library CDNs (`CDN_HOSTS` in `render.mjs`). In case a deck breaks out of the browser, `DeckPdf` has no access of its own: `DeckPdfStart` hands it credentials for that one version's folder, and tenant isolation gives every deck its own execution environment.
 
@@ -373,6 +386,8 @@ A normal CLI publish with identical content skips the commit, so a change to `co
 `cd platform && npx cdk destroy -c userPoolId="$POOL" -c authDomain="$DOMAIN"` removes the distribution, Lambda, key-value store, the `remarp-app` client, its branding and the SSM parameters. `presentation.atomai.click` now points at this distribution, so destroying the stack takes the public site offline.
 
 Deploying an older commit is different. Before deploying any commit from before customer decks while customer decks exist, take down every customer deck (or delete it). Code from before customer decks does not know about them: its `reconcileRoute` writes `d:<vid>` for a customer deck on its next commit or restore, which serves it at the public `/<slug>/` with no password, and its listings put every live deck, customer decks included, in the public `catalog.json` and `sitemap.xml`. A takedown removes the deck's key-value store entry, and the older listings skip taken-down decks. Restore the decks only after deploying this code again, because a restore under the older code is itself one of those writes.
+
+The same applies to unreleased decks: code from before them ignores `unreleased`, lists the deck on the next publish of any deck and routes it on its own next commit. Take down every deck with `unreleased = true` before deploying such a commit.
 
 The S3 bucket and both DynamoDB tables (`RETAIN`) stay behind with the imported content. To remove them by hand: empty and delete the bucket, then delete the two tables. A later deploy does not reuse them: it creates a new, empty bucket and tables under new generated names, so delete the old ones by hand when you no longer need them.
 

@@ -55,7 +55,7 @@ describe('listDecks', () => {
     expect(calls[1].ExclusiveStartKey).toEqual({ slug: 'a' });
     const { FilterExpression, ExpressionAttributeNames, ConsistentRead } = calls[0];
     expect(ConsistentRead).toBe(true);
-    expect(ExpressionAttributeNames).toEqual({ '#cTakenDown': 'takenDown', '#cDeleted': 'deleted' });
+    expect(ExpressionAttributeNames).toEqual({ '#cTakenDown': 'takenDown', '#cDeleted': 'deleted', '#cUnreleased': 'unreleased' });
     expectOnlyAliases(FilterExpression!, ExpressionAttributeNames!);
   });
 

@@ -15,7 +15,7 @@ export function requireCustomerReader(caller: Caller): void {
 export const isOwner = (d: DeckItem, c: Caller) => d.ownerSub === c.sub;
 export const isEditor = (d: DeckItem, c: Caller) => d.editors.includes(c.sub);
 export const canEdit = (d: DeckItem, c: Caller) => isOwner(d, c) || isEditor(d, c);
-/** Owner, editors and admins see a deck's private fields and its taken-down state. */
+/** Owner, editors and admins see a deck's private fields, and the deck while it is taken down or unreleased. */
 export const isPrivileged = (d: DeckItem, c: Caller) => canEdit(d, c) || c.isAdmin;
 
 /** A deck that exists and is not deleted, else 404. */
@@ -26,10 +26,10 @@ export async function loadDeck(slug: string): Promise<DeckItem> {
   return deck;
 }
 
-/** As loadDeck, but a taken-down deck is 404 for anyone without privileges. */
+/** As loadDeck, but a taken-down or unreleased deck is 404 for anyone without privileges. */
 export async function loadVisibleDeck(slug: string, caller: Caller): Promise<DeckItem> {
   const deck = await loadDeck(slug);
-  if (deck.takenDown && !isPrivileged(deck, caller)) throw notFound();
+  if ((deck.takenDown || deck.unreleased) && !isPrivileged(deck, caller)) throw notFound();
   if (deck.customer) requireCustomerReader(caller);
   return deck;
 }

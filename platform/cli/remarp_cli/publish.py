@@ -161,6 +161,11 @@ def deck_url(api: Any, slug: str, customer: Optional[str]) -> str:
     return '%s%s/%s/' % (api.session.base_url, prefix, slug)
 
 
+def _note_unreleased(deck: dict) -> None:
+    if deck.get('unreleased'):
+        print('Not public yet: the URL answers 404 until the owner releases the deck in Remarp for Mac.')
+
+
 def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = False,
             request_id: Optional[str] = None, base_rev: Optional[int] = None, write_state: bool = True,
             overwrite: bool = False, customer: Optional[str] = None, framework_root: Optional[Path] = None,
@@ -214,6 +219,7 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
         if local == head and not refresh_viewer:
             print('%s: no changes (rev %d)' % (slug, head_rev))
             print('URL: %s' % url)
+            _note_unreleased(deck)
             if write_state:
                 _write_state(folder, slug, head_rev, head_vid)
             return head_rev
@@ -230,6 +236,7 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
     rev = int(result.get('rev') or 0)
     print('Published %s rev %d (%d files, %d uploaded)' % (slug, rev, len(files), sent))
     print('URL: %s' % url)
+    _note_unreleased(deck)
     if write_state:
         _write_state(folder, slug, rev, result.get('vid'))
     return rev

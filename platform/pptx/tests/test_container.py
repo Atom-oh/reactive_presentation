@@ -238,6 +238,34 @@ class Inside(Call):
         self.assertEqual({k.split("/files/")[1] for k in files}, {f["path"] for f in built["files"]})
         self.assertFalse([k for k, v in files.items() if b"NOTE-MARKER" in v])
 
+    def test_emf_and_wmf_pictures_are_drawn_and_only_in_the_sandbox(self):
+        import fixture
+        self.convert([{"lines": ["옛 그림 형식"], "metafiles": {"a.emf": fixture.EMF, "b.wmf": fixture.WMF}}])
+        result = self.json("work/result.json")
+        self.assertFalse([line for line in result["notice"] if "EMF" in line], result["notice"])
+        self.assertLess(result["slides"][0]["difference"], 5)
+        self.assertNotIn("metafile", sys.modules)
+        self.call("build", buildId=self.BUILD, pictures=[], ratio=result["ratio"])
+        built = self.json(f"build/{self.BUILD}/result.json")
+        self.assertEqual(sorted(Path(f["path"]).suffix for f in built["files"] if f["path"].startswith("images/")), [".png", ".svg", ".svg"])
+
+    def test_a_huge_bitmap_in_an_emf_ends_in_time(self):
+        import fixture
+        width, height = 6000, 8000  # as many pixels as metafile.py draws for one document
+        big = fixture.emf(fixture.emf_bits(width, height, os.urandom((width + 31) // 32 * 4 * height)))
+        slides = [{"lines": ["큰 비트맵"], "metafiles": {"a.emf": big}}]
+        started = time.monotonic()
+        self.convert(slides)
+        print("huge bitmap:", round(time.monotonic() - started), "s", self.store[f"{self.PREFIX}/status.json"].decode(), file=sys.stderr)
+        self.assertEqual(self.json("status.json")["state"], "ready")
+        # The same deck where the step gets less time than the picture needs: the step is ended, and the job says why.
+        step = self.handler.jail.step
+        self.addCleanup(setattr, self.handler.jail, "step", step)
+        self.handler.jail.step = lambda name, request, **limits: step(name, request, **{**limits, **({"timeout": 2} if name == "convert" else {})})
+        self.convert(slides)
+        status = self.json("status.json")
+        self.assertEqual((status["state"], status["code"]), ("failed", "too_big"))
+
     def test_the_users_pdf_is_the_reference_only_when_it_shows_these_slides(self):
         import fixture
         import tempfile

@@ -41,9 +41,12 @@ export async function handler(event: Event): Promise<void> {
     await dispatch(event.detail);
     return;
   }
-  if ('Records' in event && event.Records) await removeDecks(event.Records);
-  else await sweep();
-  await dispatch();
+  try {
+    if ('Records' in event && event.Records) await removeDecks(event.Records);
+    else await sweep();
+  } finally {
+    await dispatch(); // whatever else fails: this is what frees a place when an event was lost
+  }
 }
 
 async function removeDecks(records: DynamoDBStreamEvent['Records']): Promise<void> {

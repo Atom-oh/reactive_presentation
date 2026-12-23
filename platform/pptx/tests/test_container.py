@@ -6,9 +6,11 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -64,6 +66,20 @@ class Image(unittest.TestCase):
 
     def test_the_task_around_it(self):
         self.inside("Task")
+
+    def test_the_task_ends_at_once_when_ecs_stops_it(self):
+        name = f"pptx-stop-{os.getpid()}"
+        plan = json.dumps({"missing": 0, "code": "", "left": 60, "work": 60})
+        child = subprocess.Popen(
+            ["docker", "run", "--rm", "--name", name, "--network", "none", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
+             "-e", "PPTX_BUCKET=b", "-e", "PPTX_TASK_ROLE_ID=AROAROLE", "-e", "ECS_CONTAINER_METADATA_URI_V4=http://x",
+             "--entrypoint", PARENT, IMAGE, "-c", Task.PROGRAM, plan], stdout=subprocess.PIPE, text=True)
+        self.assertIn("delete", child.stdout.readline())
+        started = time.monotonic()
+        subprocess.run(["docker", "stop", "--time", "20", name], check=True, capture_output=True)
+        child.communicate(timeout=30)
+        self.assertEqual(child.returncode, 0)
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_nothing_is_opened_without_the_socket_filter(self):
         self.inside("NoFilter", refuse=refused("seccomp"))
@@ -165,11 +181,14 @@ sys.exit(task.main())
         self.ends(self.start(work=60, left=1), 3)
         self.ends(self.start(work=60, left=-100), 3)
 
-    def test_ends_at_once_when_ecs_stops_it(self):
-        child = self.start(work=60)
+    def test_no_process_in_the_container_can_stop_it(self):
+        child = self.start(work=3)
         child.stdout.readline()
-        child.terminate()
-        self.ends(child, 0, 3)
+        for number in (signal.SIGTERM, signal.SIGINT):
+            child.send_signal(number)
+        time.sleep(1)
+        self.assertIsNone(child.poll())
+        self.ends(child, 0)
 
 
 @unittest.skipUnless(INSIDE, "runs in the container")

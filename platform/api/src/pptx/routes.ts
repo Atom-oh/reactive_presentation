@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { DeleteObjectCommand, ListObjectsV2Command, PutObjectCommand, type ListObjectsV2CommandOutput } from '@aws-sdk/client-s3';
+import { ListObjectsV2Command, PutObjectCommand, type ListObjectsV2CommandOutput } from '@aws-sdk/client-s3';
 import { canPublishAtAll } from '../auth.js';
 import { s3 } from '../aws-clients.js';
 import { forbidden, notFound } from '../deck-access.js';
@@ -40,7 +40,7 @@ const fileSize = (value: unknown): number => {
   return value;
 };
 
-const conversion = (job: Job): Promise<Progress> | undefined => (job.startedAt ? readProgress(statusKey(job), job.startedAt) : undefined);
+const conversion = (job: Job): Promise<Progress> | undefined => (job.startedAt ? readProgress(statusKey(job), job.startedAt, job.run) : undefined);
 const building = (job: Job) => (job.build ? readProgress(`${buildKey(job, job.build.id)}status.json`, job.build.startedAt) : undefined);
 const busy = (progress?: Progress) => progress?.state === 'waiting' || progress?.state === 'running';
 
@@ -121,11 +121,11 @@ async function start(ctx: RouteContext): Promise<RouteResult> {
   if (!(await uploaded(job))) throw new HttpError(409, 'not_uploaded');
   await checkPlace(job);
   await countUse(ctx.caller.sub, 'conversions');
-  await s3().send(new DeleteObjectCommand({ Bucket: jobBucket(), Key: statusKey(job) }));
   const startedAt = seconds();
-  await patchJob(job, { startedAt }, 'startedAt');
+  const run = randomUUID();
+  await patchJob(job, { startedAt, run }, 'run');
   await runConverter(job, {
-    runId: randomUUID(), startedAt, statusKey: statusKey(job), payload: {
+    runId: run, startedAt, statusKey: statusKey(job), payload: {
       action: 'convert', title: job.title, parts: { pptx: pieces(job.pptxBytes), ...(job.pdfBytes ? { pdf: pieces(job.pdfBytes) } : {}) },
     },
   });

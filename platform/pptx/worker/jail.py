@@ -174,6 +174,7 @@ def lock():
 
 
 if __name__ == "__main__":
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])  # task.py blocks some, and children inherit that
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * MB, 1024 * MB))
     try:

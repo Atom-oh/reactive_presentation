@@ -28,6 +28,22 @@ def end_after(seconds):
     timer.start()
 
 
+def end_when_stopped():
+    """As process 1 this one would ignore StopTask for 30 seconds. Only a signal from outside the container ends it: a
+    program that reads the document runs as the same user and could send one too, but then the kernel names the sender.
+    The signals stay blocked, so no handler runs; jail.py unblocks them for the programs it starts."""
+    signals = {signal.SIGTERM, signal.SIGINT}
+    signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+
+    def wait():
+        while True:
+            sent = signal.sigwaitinfo(signals)
+            if sent.si_code == 0 and sent.si_pid == 0:  # SI_USER, which only the kernel can say, from no process in here
+                os._exit(0)
+
+    threading.Thread(target=wait, daemon=True).start()
+
+
 def session():
     """This task's role session. ECS names it after the task."""
     with urllib.request.urlopen(os.environ["ECS_CONTAINER_METADATA_URI_V4"] + "/task", timeout=5) as answer:
@@ -56,7 +72,7 @@ def take():
 
 
 def main():
-    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))  # as process 1 it would ignore StopTask for 30 seconds
+    end_when_stopped()
     end_after(WAIT_SECONDS + RUN_SECONDS)
     request = take()
     if request is None:

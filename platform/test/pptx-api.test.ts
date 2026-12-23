@@ -56,7 +56,9 @@ const verifier: IdTokenVerifier = {
 let rows: Map<string, Record<string, any>>;
 let files: Map<string, Buffer>;
 /** Calls to break once. */
-let broken: { run?: Error | { failures: { reason: string }[] }; describe?: Error; access?: Error };
+let broken: { run?: Error | { failures: { reason: string }[] }; describe?: Error; access?: Error; write?: Error; remove?: Error; sweep?: Error };
+/** The key `broken.write` is about. */
+let brokenKey: string;
 const breaks = (name: keyof typeof broken) => {
   const now = broken[name];
   delete broken[name];
@@ -116,6 +118,7 @@ beforeEach(() => {
     return {};
   });
   ddb.on(DeleteCommand).callsFake(input => {
+    breaks('remove');
     if (input.ConditionExpression && !holds(rows.get(rowKey(input.TableName, input.Key)), input)) throw refused();
     rows.delete(rowKey(input.TableName, input.Key));
     return {};
@@ -137,9 +140,13 @@ beforeEach(() => {
       ? row.publishedSlug === input.ExpressionAttributeValues[':slug'] : row.ownerSub === input.ExpressionAttributeValues[':owner'])))
       .sort((a, b) => (a.jobId < b.jobId ? -1 : 1)).slice(0, input.Limit),
   }));
-  ddb.on(ScanCommand).callsFake(input => ({ Items: jobs().filter(row => row.expiresAt <= input.ExpressionAttributeValues[':now']) }));
+  ddb.on(ScanCommand).callsFake(input => {
+    breaks('sweep');
+    return { Items: jobs().filter(row => row.expiresAt <= input.ExpressionAttributeValues[':now']) };
+  });
 
   s3.on(PutObjectCommand).callsFake(input => {
+    if (input.Key === brokenKey) breaks('write');
     files.set(`${input.Bucket}/${input.Key}`, Buffer.from(input.Body));
     return {};
   });
@@ -378,7 +385,7 @@ describe('conversion', () => {
     const { json: { id } } = await create();
     await upload(id);
     vi.spyOn(console, 'error').mockImplementationOnce(() => {});
-    broken.run = new Error('down');
+    broken.run = Object.assign(new Error('no'), { name: 'AccessDeniedException', $metadata: { httpStatusCode: 400 } });
     expect(await call('ana', 'POST', `${JOBS}/${id}/start`)).toMatchObject({ status: 503, json: { code: 'not_started' } });
     expect((await call('ana', 'GET', `${JOBS}/${id}`)).json.progress).toMatchObject({ state: 'failed', code: 'not_started' });
     expect((await call('ana', 'POST', `${JOBS}/${id}/start`)).status).toBe(202);
@@ -520,6 +527,99 @@ describe('the three places', () => {
     await tick();
     expect(partition('#running')).toHaveLength(1);
     later(2);
+    await tick();
+    expect(partition('#running')).toEqual([]);
+    expect(await progressOf(id)).toMatchObject({ state: 'failed', code: 'not_started' });
+  });
+
+  it.each([
+    ['too large', () => Buffer.alloc(9 * 1024 * 1024, 32)],
+    ['no JSON', () => Buffer.from('{')],
+    ['locked with a key of its own', () => Object.assign(new Error('SSE-C'), { name: 'InvalidRequest', $metadata: { httpStatusCode: 400 } })],
+  ])('goes on when a job left a status that is %s', async (_name, make) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const ids = await five();
+    const [bad, key] = [make(), `private/jobs/${ids[0]}/status.json`];
+    if (bad instanceof Error) {
+      files.delete(key);
+      s3.on(GetObjectCommand, { Key: `jobs/${ids[0]}/status.json` }).callsFake(() => {
+        const body = files.get(key);
+        if (!body) throw bad;
+        return { ContentLength: body.length, Body: { transformToByteArray: async () => body } };
+      });
+    } else {
+      files.set(key, bad);
+    }
+    await ended(ids[0]);
+    expect(await progressOf(ids[0])).toMatchObject({ state: 'failed', code: 'stopped' });
+    expect(await progressOf(ids[3], 'bo')).toMatchObject({ step: 'start' });
+    expect((await call('ana', 'DELETE', `${JOBS}/${ids[0]}`)).status).toBe(204);
+  });
+
+  it('settles the other places when one cannot be, and tries that one again', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const ids = await five();
+    brokenKey = `jobs/${ids[0]}/status.json`;
+    broken.write = new Error('down');
+    for (const task of tasks.values()) task.lastStatus = 'STOPPED';
+    await tick();
+    expect(partition('#running').map(row => row.job).sort()).toEqual([ids[0], ids[3], ids[4]].sort());
+    await tick();
+    expect(partition('#running').map(row => row.job).sort()).toEqual([ids[3], ids[4]].sort());
+  });
+
+  it('dispatches although the sweep fails', async () => {
+    const ids = await five();
+    for (const task of tasks.values()) task.lastStatus = 'STOPPED';
+    broken.sweep = new Error('down');
+    await expect(tick()).rejects.toThrow('down');
+    expect(await progressOf(ids[4], 'admin')).toMatchObject({ step: 'start' });
+  });
+
+  it('runs a job once when its first try was queued after all', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { json: { id } } = await create();
+    await upload(id);
+    const lost = (input: any) => {
+      rows.set(rowKey(input.TableName, input.Item), JSON.parse(JSON.stringify(input.Item)));
+      if (input.Item.ownerSub === '#waiting' && !lostOnce) { lostOnce = true; throw new Error('timeout'); }
+      return {};
+    };
+    let lostOnce = false;
+    ddb.on(PutCommand).callsFake(lost);
+    broken.remove = new Error('timeout'); // and the row cannot be taken back either
+    vi.useFakeTimers({ toFake: ['Date'] }); // both tries in the same second
+    expect((await call('ana', 'POST', `${JOBS}/${id}/start`)).status).toBe(503);
+    expect(partition('#waiting')).toHaveLength(1);
+    expect((await call('ana', 'POST', `${JOBS}/${id}/start`)).status).toBe(202);
+    await tick();
+    expect(tasks.size).toBe(1);
+    expect([partition('#running').length, partition('#waiting')]).toEqual([1, []]);
+    expect(partition('#running')[0].runId).toBe(jobs().find(row => row.jobId === id)!.run);
+  });
+
+  it('keeps the end of an old try away from a new one of the same second', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { json: { id } } = await create();
+    await upload(id);
+    brokenKey = 'tasks/AROATASK:1/request.json';
+    broken.write = new Error('down');
+    expect((await call('ana', 'POST', `${JOBS}/${id}/start`)).status).toBe(503);
+    expect((await call('ana', 'POST', `${JOBS}/${id}/start`)).status).toBe(202);
+    tasks.get('arn:aws:ecs:r:1:task/cluster/1')!.lastStatus = 'STOPPED';
+    await tick();
+    expect(await progressOf(id)).toMatchObject({ state: 'running', step: 'start' });
+    expect((await call('ana', 'POST', `${JOBS}/${id}/start`)).status).toBe(409);
+  });
+
+  it('keeps the place of a start ECS did not answer, whose task may exist', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    broken.run = Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+    const id = await started();
+    expect(partition('#running')).toHaveLength(1);
+    expect(await progressOf(id)).toMatchObject({ state: 'running', step: 'start' });
+    later(7);
     await tick();
     expect(partition('#running')).toEqual([]);
     expect(await progressOf(id)).toMatchObject({ state: 'failed', code: 'not_started' });

@@ -1,11 +1,11 @@
-import { DescribeTasksCommand, ECSClient, RunTaskCommand, StopTaskCommand, type Task } from '@aws-sdk/client-ecs';
+import { DescribeTasksCommand, ECSClient, RunTaskCommand, StopTaskCommand, type RunTaskCommandOutput, type Task } from '@aws-sdk/client-ecs';
 import { DeleteObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { AssumeRoleCommand, STSClient } from '@aws-sdk/client-sts';
 import { DeleteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
-import { dynamo, s3 } from '../aws-clients.js';
+import { dynamo, httpStatus, s3 } from '../aws-clients.js';
 import { requiredEnv } from '../env.js';
 import { HttpError } from '../http-error.js';
-import { deleteFiles, folder, isCondition, jobBucket, readReport, seconds, table, type Job } from './jobs.js';
+import { deleteFiles, folder, isCondition, jobBucket, readStatus, seconds, table, type Job } from './jobs.js';
 
 /**
  * Starts the converter: one Fargate task for each conversion or build, three at once at most.
@@ -32,7 +32,7 @@ type Run = {
   runId: string;
   owner: string;
   job: string;
-  /** The conversion this run is, to tell it from a later try. A build has a status file of its own. */
+  /** When its conversion was started. A build has a status file of its own. */
   startedAt?: number;
   statusKey: string;
   payload: Record<string, unknown>;
@@ -49,12 +49,17 @@ const ecsClient = () => (ecs ??= new ECSClient({}));
 
 export async function runConverter(job: Job, run: Pick<Run, 'runId' | 'startedAt' | 'statusKey' | 'payload'>): Promise<void> {
   const item: Run = { ...run, owner: job.ownerSub, job: job.jobId, at: seconds() };
+  const Key = { ownerSub: WAITING, jobId: `${String(Date.now()).padStart(15, '0')}/${run.runId}` };
   try {
-    await dynamo().send(new PutCommand({
-      TableName: table(), Item: { ownerSub: WAITING, jobId: `${String(Date.now()).padStart(15, '0')}/${run.runId}`, ...item },
-    }));
+    await dynamo().send(new PutCommand({ TableName: table(), Item: { ...Key, ...item } }));
   } catch (error) {
     report('converter not queued', error);
+    // The row may be there all the same. If it stays, it runs only until the user tries again (isCurrent).
+    try {
+      await dynamo().send(new DeleteCommand({ TableName: table(), Key }));
+    } catch (left) {
+      report('queue row left', left);
+    }
     await fail(item, 'not_started'); // otherwise the job would look like it is waiting for half an hour
     throw new HttpError(503, 'not_started');
   }
@@ -80,9 +85,9 @@ export async function dispatch(stopped?: Stopped): Promise<string[]> {
     const place = PLACES.find(number => !taken.some(row => row.jobId === number));
     if (!next || !place) break;
     const outcome = await begin(place, next);
-    if (outcome !== 'done') failed.push(next.runId);
+    if (outcome === 'late' || outcome === 'broken') failed.push(next.runId);
     // No capacity, or a service that is down, would fail everyone who waits: they keep their turn for the next call.
-    if (outcome === 'broken') break;
+    if (outcome === 'broken' || outcome === 'unclear') break;
   }
   return failed;
 }
@@ -100,12 +105,21 @@ async function jobOf(run: Run): Promise<Job | undefined> {
   return Item as Job | undefined;
 }
 
-/** `late`: it waited too long. `broken`: it could not be started. Both runs have failed. */
-async function begin(place: string, queued: Queued): Promise<'done' | 'late' | 'broken'> {
+/** Whether this is still the run its job waits for: the job is not deleted, and nobody has started it again. */
+async function isCurrent(run: Run): Promise<boolean> {
+  const job = await jobOf(run);
+  return job?.run === run.runId || job?.build?.id === run.runId;
+}
+
+/**
+ * `late`: it waited too long. `broken`: it could not be started. Both runs have failed. `unclear`: ECS may have started
+ * a task without saying which. That one ends by itself, and the run keeps its place until then (START_SECONDS).
+ */
+async function begin(place: string, queued: Queued): Promise<'done' | 'late' | 'broken' | 'unclear'> {
   const { ownerSub: _, jobId, ...run } = queued;
   const waiting = { TableName: table(), Key: { ownerSub: WAITING, jobId } };
   const late = seconds() - run.at > QUEUE_SECONDS;
-  if (late || !(await jobOf(run))) {
+  if (late || !(await isCurrent(run))) {
     if (late) await fail(run, 'not_started');
     await dynamo().send(new DeleteCommand(waiting));
     return late ? 'late' : 'done';
@@ -122,14 +136,14 @@ async function begin(place: string, queued: Queued): Promise<'done' | 'late' | '
   }
   let task: string | undefined;
   try {
-    await write(run.statusKey, { state: 'running', step: 'start', at: seconds() });
+    await write(run.statusKey, { state: 'running', step: 'start', at: seconds(), run: run.runId });
     const credentials = await jobCredentials(run.job);
     task = await startTask(run.runId);
     await dynamo().send(new UpdateCommand({
       TableName: table(), Key: { ownerSub: RUNNING, jobId: place },
       UpdateExpression: 'SET task = :task', ConditionExpression: 'runId = :run', ExpressionAttributeValues: { ':task': task, ':run': run.runId },
     }));
-    if (!(await jobOf(run))) throw new Error('job deleted');
+    if (!(await isCurrent(run))) throw new Error('job deleted or started again');
     await write(requestKey(task), {
       ...run.payload, bucket: jobBucket(), prefix: folder(run.job).slice(0, -1), credentials, deadline: taken.at + RUN_SECONDS,
     });
@@ -140,6 +154,8 @@ async function begin(place: string, queued: Queued): Promise<'done' | 'late' | '
       // It keeps its place until it has stopped. Without its request it would also end by itself.
       await stop(task);
       await fail(taken, 'not_started');
+    } else if (error instanceof UnclearStart) {
+      return 'unclear';
     } else {
       await release({ ...taken, jobId: place }, 'not_started');
     }
@@ -147,18 +163,33 @@ async function begin(place: string, queued: Queued): Promise<'done' | 'late' | '
   }
 }
 
+class UnclearStart extends Error {
+  constructor(cause: unknown) {
+    super('no answer from ECS', { cause });
+    this.name = cause instanceof Error ? cause.name : 'UnclearStart';
+  }
+}
+
 async function startTask(runId: string): Promise<string> {
-  const { tasks, failures } = await ecsClient().send(new RunTaskCommand({
-    cluster: requiredEnv('PPTX_CLUSTER'),
-    taskDefinition: requiredEnv('PPTX_TASK'),
-    launchType: 'FARGATE',
-    count: 1,
-    clientToken: runId, // a request the SDK repeats starts nothing twice
-    enableExecuteCommand: false,
-    networkConfiguration: { awsvpcConfiguration: {
-      subnets: requiredEnv('PPTX_SUBNETS').split(','), securityGroups: [requiredEnv('PPTX_SECURITY_GROUP')], assignPublicIp: 'DISABLED',
-    } },
-  }));
+  let answer: RunTaskCommandOutput;
+  try {
+    answer = await ecsClient().send(new RunTaskCommand({
+      cluster: requiredEnv('PPTX_CLUSTER'),
+      taskDefinition: requiredEnv('PPTX_TASK'),
+      launchType: 'FARGATE',
+      count: 1,
+      clientToken: runId, // a request the SDK repeats starts nothing twice
+      enableExecuteCommand: false,
+      networkConfiguration: { awsvpcConfiguration: {
+        subnets: requiredEnv('PPTX_SUBNETS').split(','), securityGroups: [requiredEnv('PPTX_SECURITY_GROUP')], assignPublicIp: 'DISABLED',
+      } },
+    }));
+  } catch (error) {
+    const status = error instanceof Error && httpStatus(error);
+    if (typeof status === 'number' && status >= 400 && status < 500) throw error; // refused: nothing runs
+    throw new UnclearStart(error);
+  }
+  const { tasks, failures } = answer;
   const task = tasks?.[0]?.taskArn;
   if (!task) throw Object.assign(new Error('no task'), { name: failures?.[0]?.reason ?? 'NoTask' });
   return task;
@@ -186,10 +217,14 @@ async function settle(stopped?: Stopped): Promise<void> {
   for (const place of places) {
     const age = seconds() - place.at;
     const task = place.task ? found.get(place.task) : undefined;
-    if (task ? task.lastStatus === 'STOPPED' : age > START_SECONDS) {
-      await release(place, task?.startedAt ? 'stopped' : 'not_started');
-    } else if (task?.taskArn && (age > RUN_SECONDS + 60 || (!task.startedAt && age > START_SECONDS) || !(await jobOf(place)))) {
-      await stop(task.taskArn); // its place is free once it has stopped
+    try {
+      if (task ? task.lastStatus === 'STOPPED' : age > START_SECONDS) {
+        await release(place, task?.startedAt ? 'stopped' : 'not_started');
+      } else if (task?.taskArn && (age > RUN_SECONDS + 60 || (!task.startedAt && age > START_SECONDS) || !(await isCurrent(place)))) {
+        await stop(task.taskArn); // its place is free once it has stopped
+      }
+    } catch (error) {
+      report('place not settled', error); // the next call tries again; the other places and the queue go on
     }
   }
 }
@@ -211,10 +246,9 @@ async function release(place: Place, code: string): Promise<void> {
 
 /** Says that a run ended without a result, unless it has one, or its job is gone or already in a later try. */
 async function fail(run: Run, code: string): Promise<void> {
-  const [status, job] = await Promise.all([readReport(run.statusKey), jobOf(run)]);
-  if (status?.state === 'ready' || status?.state === 'failed') return;
-  if (!job || (run.startedAt && job.startedAt !== run.startedAt)) return;
-  await write(run.statusKey, { state: 'failed', code, at: seconds() });
+  const [status, current] = await Promise.all([readStatus(run.statusKey, run.startedAt ?? 0, run.runId), isCurrent(run)]);
+  if (!current || status?.state === 'ready' || status?.state === 'failed') return;
+  await write(run.statusKey, { state: 'failed', code, at: seconds(), run: run.runId });
 }
 
 const write = (Key: string, value: unknown) => s3().send(new PutObjectCommand({ Bucket: jobBucket(), Key, Body: JSON.stringify(value) }));

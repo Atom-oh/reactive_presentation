@@ -11,7 +11,7 @@ import { HttpError } from '../http-error.js';
 
 export const PIECE = 4 * 1024 * 1024;
 const DAY = 86_400;
-/** After this no request finds the job, and the hourly cleanup deletes it with its files. */
+/** After this no request finds the job, and the cleanup deletes it with its files. */
 export const KEEP_SECONDS = 3 * DAY;
 export const LIMITS = { uploads: 40, conversions: 20, builds: 100 } as const;
 export const MAX_RUNNING = 2;
@@ -33,6 +33,8 @@ export type Job = {
   createdAt: string;
   expiresAt: number;
   startedAt?: number;
+  /** The run of the latest conversion; a build's is its own id. A run that is not named here is of an earlier try. */
+  run?: string;
   build?: { id: string; pictures: number[]; startedAt: number };
   published?: { rev: number; vid: string; buildId: string };
   /** Only once published: the key deck deletion looks jobs up by. */
@@ -86,7 +88,7 @@ export async function recordPublished(job: Job, published: NonNullable<Job['publ
 }
 
 /** Sets fields only while `unchanged` still has the value this request read. */
-export async function patchJob(job: Job, patch: Partial<Job>, unchanged: 'startedAt' | 'build'): Promise<void> {
+export async function patchJob(job: Job, patch: Partial<Job>, unchanged: 'run' | 'build'): Promise<void> {
   const fields = Object.entries(patch);
   const before = job[unchanged];
   try {
@@ -135,8 +137,8 @@ export async function readObject(key: string, limit: number, client: S3Client = 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** A JSON file the converter wrote. It is untrusted: callers pick the fields they know and check them. */
-export async function readReport(key: string): Promise<Record<string, unknown> | null> {
-  const raw = await readObject(key, 8 * 1024 * 1024);
+export async function readReport(key: string, limit = 8 * 1024 * 1024): Promise<Record<string, unknown> | null> {
+  const raw = await readObject(key, limit);
   if (!raw) return null;
   try {
     const value: unknown = JSON.parse(raw.toString('utf8'));
@@ -146,21 +148,36 @@ export async function readReport(key: string): Promise<Record<string, unknown> |
   }
 }
 
+/**
+ * What the converter last said about one run; null when it said nothing about this one. Something unreadable counts
+ * as nothing too: the converter reads untrusted documents, and a file it left must not be able to stop the cleanup.
+ */
+export async function readStatus(key: string, startedAt: number, run?: string): Promise<Record<string, unknown> | null> {
+  let status: Record<string, unknown> | null = null;
+  try {
+    status = await readReport(key, 64 * 1024);
+  } catch (error) {
+    const code = error instanceof HttpError ? error.status : error instanceof Error && httpStatus(error);
+    if (typeof code !== 'number' || code < 400 || code >= 500) throw error; // S3 is down: ask again
+  }
+  if (!status || count(status.at) < startedAt || (run && status.run !== undefined && status.run !== run)) return null;
+  return status;
+}
+
 export const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
 export const text = (value: unknown, limit = 300): string => (typeof value === 'string' ? value.slice(0, limit) : '');
 
 export type Progress = { state: 'waiting' | 'running' | 'ready' | 'failed'; step?: string; done?: number; total?: number; code?: string; message?: string };
 
 /** What the converter last said about one run, or that it stopped saying anything. */
-export async function readProgress(key: string, startedAt: number): Promise<Progress> {
-  const status = await readReport(key);
-  // A file from an earlier try of the same job is not about this run.
-  const at = count(status?.at);
-  if (!status || at < startedAt) {
+export async function readProgress(key: string, startedAt: number, run?: string): Promise<Progress> {
+  const status = await readStatus(key, startedAt, run);
+  if (!status) {
     return seconds() - startedAt > WAITING_SECONDS ? { state: 'failed', code: 'not_started' } : { state: 'waiting' };
   }
   if (status.state === 'ready') return { state: 'ready' };
   if (status.state === 'failed') return { state: 'failed', code: text(status.code, 40), message: text(status.message) };
+  const at = count(status.at);
   // A time in the future would keep the job busy, and so undeletable, for good.
   if (Math.abs(seconds() - at) > SILENT_SECONDS) return { state: 'failed', code: 'stopped' };
   return { state: 'running', step: text(status.step, 40), done: count(status.done), total: count(status.total) };

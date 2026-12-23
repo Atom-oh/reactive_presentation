@@ -119,6 +119,9 @@ describe('pptxImport switch', () => {
 
   it('runs the converter without a way in, and out only to S3 and the endpoints Fargate needs', () => {
     expect(egress(on)).toEqual([['pl-0123456789abcdef0', 443, 443], ['sg-0000000000000000b', 443, 443]]);
+    // Which of two shared groups admits the converter is not known here.
+    expect(egress(synth({ pptxImport: 'true', ...endpoint('logs', ['sg-0000000000000000a', 'sg-0000000000000000b']) })))
+      .toEqual([['pl-0123456789abcdef0', 443, 443], ...['a', 'b'].map(end => [`sg-0000000000000000${end}`, 443, 443])]);
     expect(egress(synth({ pptxImport: 'true', ...endpoint('logs', ['sg-0000000000000000c']) })))
       .toEqual([['pl-0123456789abcdef0', 443, 443], ...['a', 'b', 'c'].map(end => [`sg-0000000000000000${end}`, 443, 443])]);
     expect(added().filter(([, r]) => r.Type === 'AWS::EC2::SecurityGroupIngress')).toEqual([]);

@@ -43,8 +43,8 @@ export const pptxPage = (enabled: boolean): s3deploy.ISource[] => (enabled
   ? [s3deploy.Source.asset(file('./dashboard-pptx')), s3deploy.Source.data('index.html', dashboardWithPptx())] : []);
 
 /**
- * The security groups in front of the endpoints Fargate pulls the image and writes the log through. A group that all
- * of them share opens the fewest other endpoints; without one, each endpoint's own groups are opened.
+ * The security groups in front of the endpoints Fargate pulls the image and writes the log through. Groups that
+ * all of them share open the fewest other endpoints; without one, each endpoint's own groups are opened.
  */
 function endpointGroups(scope: Construct, vpcId: string): string[] {
   const found = ['ecr.api', 'ecr.dkr', 'logs'].map(name => {
@@ -59,7 +59,7 @@ function endpointGroups(scope: Construct, vpcId: string): string[] {
     return endpoint.SecurityGroupIds;
   });
   const shared = found[0].filter(group => found.every(groups => groups.includes(group))).sort();
-  return shared.length ? shared.slice(0, 1) : [...new Set(found.flat())].sort();
+  return shared.length ? shared : [...new Set(found.flat())].sort();
 }
 
 type Options = {
@@ -195,6 +195,7 @@ export function addPptxImport(scope: Construct, o: Options): Record<string, clou
     ...node,
     description: 'Remarp: starts waiting PPTX conversions, deletes expired jobs and those of deleted decks',
     entry: file('../api/src/pptx/cleanup.ts'),
+    memorySize: 512,
     timeout: Duration.minutes(5),
     environment: own,
   });

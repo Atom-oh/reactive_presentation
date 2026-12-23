@@ -535,6 +535,18 @@ describe('the three places', () => {
     expect(partition('#waiting')).toEqual([]);
   });
 
+  it('fails one waiting run at most while there is no capacity, and starts the others later', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const ids = await five();
+    for (const task of tasks.values()) task.lastStatus = 'STOPPED';
+    broken.run = { failures: [{ reason: 'Capacity is unavailable at this time' }] };
+    await tick();
+    expect(await progressOf(ids[3], 'bo')).toMatchObject({ state: 'failed', code: 'not_started' });
+    expect(await progressOf(ids[4], 'admin')).toEqual({ state: 'waiting' });
+    await tick();
+    expect(await progressOf(ids[4], 'admin')).toMatchObject({ step: 'start' });
+  });
+
   it('keeps a run in the queue when ECS cannot be asked, and starts it with the next call', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await started('ana', 'q1');

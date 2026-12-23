@@ -79,7 +79,10 @@ export async function dispatch(stopped?: Stopped): Promise<string[]> {
     const [taken, [next]] = await Promise.all([rows<Place>(RUNNING), rows<Queued>(WAITING, 1)]);
     const place = PLACES.find(number => !taken.some(row => row.jobId === number));
     if (!next || !place) break;
-    if (!(await begin(place, next))) failed.push(next.runId);
+    const outcome = await begin(place, next);
+    if (outcome !== 'done') failed.push(next.runId);
+    // No capacity, or a service that is down, would fail everyone who waits: they keep their turn for the next call.
+    if (outcome === 'broken') break;
   }
   return failed;
 }
@@ -97,15 +100,15 @@ async function jobOf(run: Run): Promise<Job | undefined> {
   return Item as Job | undefined;
 }
 
-/** False when the run failed. */
-async function begin(place: string, queued: Queued): Promise<boolean> {
+/** `late`: it waited too long. `broken`: it could not be started. Both runs have failed. */
+async function begin(place: string, queued: Queued): Promise<'done' | 'late' | 'broken'> {
   const { ownerSub: _, jobId, ...run } = queued;
   const waiting = { TableName: table(), Key: { ownerSub: WAITING, jobId } };
   const late = seconds() - run.at > QUEUE_SECONDS;
   if (late || !(await jobOf(run))) {
     if (late) await fail(run, 'not_started');
     await dynamo().send(new DeleteCommand(waiting));
-    return !late;
+    return late ? 'late' : 'done';
   }
   const taken: Run = { ...run, at: seconds() };
   try {
@@ -114,7 +117,7 @@ async function begin(place: string, queued: Queued): Promise<boolean> {
       { Put: { TableName: table(), Item: { ownerSub: RUNNING, jobId: place, ...taken }, ConditionExpression: 'attribute_not_exists(jobId)' } },
     ] }));
   } catch (error) {
-    if (error instanceof Error && error.name === 'TransactionCanceledException') return true; // another request was faster
+    if (error instanceof Error && error.name === 'TransactionCanceledException') return 'done'; // another request was faster
     throw error;
   }
   let task: string | undefined;
@@ -130,7 +133,7 @@ async function begin(place: string, queued: Queued): Promise<boolean> {
     await write(requestKey(task), {
       ...run.payload, bucket: jobBucket(), prefix: folder(run.job).slice(0, -1), credentials, deadline: taken.at + RUN_SECONDS,
     });
-    return true;
+    return 'done';
   } catch (error) {
     report('converter did not start', error);
     if (task) {
@@ -140,7 +143,7 @@ async function begin(place: string, queued: Queued): Promise<boolean> {
     } else {
       await release({ ...taken, jobId: place }, 'not_started');
     }
-    return false;
+    return 'broken';
   }
 }
 

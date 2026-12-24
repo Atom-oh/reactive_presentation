@@ -463,13 +463,13 @@ describe('PlatformStack', () => {
       expect(bedrock.map((s) => s.Action)).toEqual(Array(3).fill('bedrock:InvokeModel'));
       const [profile, regional, global] = bedrock;
       const text = (v: unknown) => JSON.stringify(v);
-      expect(text(profile.Resource)).toContain(':inference-profile/global.anthropic.claude-haiku-5-5');
+      expect(text(profile.Resource)).toContain(':inference-profile/global.openai.gpt-6-luna');
       expect(profile.Condition).toBeUndefined();
-      expect(text(regional.Resource)).toContain(':bedrock:ap-northeast-2::foundation-model/anthropic.claude-haiku-5-5');
+      expect(text(regional.Resource)).toContain(':bedrock:ap-northeast-2::foundation-model/openai.gpt-6-luna');
       expect(regional.Condition).toEqual({ StringEquals: { 'bedrock:InferenceProfileArn': profile.Resource } });
-      expect(text(global.Resource)).toContain(':bedrock:::foundation-model/anthropic.claude-haiku-5-5');
+      expect(text(global.Resource)).toContain(':bedrock:::foundation-model/openai.gpt-6-luna');
       expect(global.Condition).toEqual({ StringEquals: { 'bedrock:InferenceProfileArn': profile.Resource, 'aws:RequestedRegion': 'unspecified' } });
-      expect(apiFunction().Environment.Variables.TRANSLATION_MODEL).toBe('global.anthropic.claude-haiku-5-5');
+      expect(apiFunction().Environment.Variables.TRANSLATION_MODEL).toBe('global.openai.gpt-6-luna');
     });
 
     it('keeps only expiring counters', () => {

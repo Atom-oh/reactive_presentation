@@ -12,7 +12,7 @@ const MAX_PASSES = 3;
 
 /** The KVS value a deck should have while live: `p:<customer>:<headVid>` or `d:<headVid>`; else no key. */
 export function desiredRoute(deck: DeckItem | null): string | undefined {
-  if (!deck || deck.deleted || deck.takenDown || !deck.headVid) return undefined;
+  if (!deck || deck.deleted || deck.takenDown || deck.unreleased || !deck.headVid) return undefined;
   return deck.customer ? `p:${deck.customer}:${deck.headVid}` : `d:${deck.headVid}`;
 }
 

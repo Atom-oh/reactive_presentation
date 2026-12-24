@@ -79,6 +79,7 @@ describe('reconcileRoute', () => {
   it.each([
     ['deleted', deck({ deleted: true })],
     ['taken down', deck({ takenDown: true })],
+    ['unreleased', deck({ unreleased: true })],
     ['missing', null],
   ])('removes the key for a %s deck', async (_, d) => {
     const h = harness([d]);

@@ -12,6 +12,7 @@ import {
   getMe,
   patchDeck,
   putEditors,
+  releaseDeck,
   takedownDeck,
 } from './decks.js';
 import { customerLibrary } from './customer-library.js';
@@ -60,6 +61,7 @@ export const routes: Route[] = [
   { method: 'GET', path: '/api/v1/decks/{slug}/files', run: getDeckFiles },
   { method: 'PUT', path: '/api/v1/decks/{slug}/editors', run: putEditors },
   { method: 'POST', path: '/api/v1/decks/{slug}/takedown', run: takedownDeck },
+  { method: 'POST', path: '/api/v1/decks/{slug}/release', run: releaseDeck },
   { method: 'POST', path: '/api/v1/decks/{slug}/uploads', run: requestUploads },
   { method: 'POST', path: '/api/v1/decks/{slug}/versions', run: commitVersion },
   { method: 'POST', path: '/api/v1/admin/uploads', run: requestAdminUploads },

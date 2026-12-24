@@ -48,6 +48,7 @@ const sha256Hex = (text: string) => createHash('sha256').update(text).digest('he
 const byCodeUnit = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 const tooLarge = (message: string) => new HttpError(413, 'too_large', message);
+const released = () => new HttpError(409, 'released', 'the deck is already released; a new version would be live');
 const badPath = (path: string) => new HttpError(400, 'bad_path', `bad path: ${JSON.stringify(path)}`);
 
 function envLimit(name: string, fallback: number): number {
@@ -277,6 +278,8 @@ export async function commitVersion(
   if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 0) throw badRequest('invalid baseRev');
   if (typeof b.requestId !== 'string' || !UUID_V4.test(b.requestId)) throw badRequest('requestId must be a v4 UUID');
   const requestId = b.requestId.toLowerCase();
+  // Only an assertion: the flag itself is set when the deck is created and cleared by releaseDeck.
+  if (b.unreleased !== undefined && b.unreleased !== true) throw badRequest('unreleased must be true');
   const files = parseFiles(b.files, false);
   const deck = initial?.deck ?? await loadWritableDeck(params.slug, caller);
   const slug = deck.slug;
@@ -285,6 +288,7 @@ export async function commitVersion(
   if (prior) return repeatCommit(prior, deps);
   // Early check only; the transaction below is the real guard.
   if (baseRev !== deck.headRev) throw staleBase(deck.headRev);
+  if (b.unreleased && !deck.unreleased) throw released();
   const change = await folderChange(deck, b);
 
   const manifest = (await storedEntries(files)).sort((x, y) => byCodeUnit(x.path, y.path));
@@ -308,7 +312,7 @@ export async function commitVersion(
     titleAtCommit: titleOverride ?? deck.title,
     bytes: manifest.reduce((a, e) => a + e.size, 0),
   };
-  const committed = initial ? await commitFirst(version, initial) : await commitHead(version, titleOverride, change);
+  const committed = initial ? await commitFirst(version, initial) : await commitHead(version, titleOverride, change, b.unreleased);
   if (!committed) {
     // A duplicate of this same request may have won.
     const raced = await findVersionByRequestId(slug, requestId);
@@ -319,6 +323,7 @@ export async function commitVersion(
     if (raced) return repeatCommit(raced, deps);
     const latest = await getDeck(slug);
     if (change && (!latest || latest.deleted)) throw notFound();
+    if (b.unreleased && latest && !latest.unreleased) throw released();
     if (change && latest?.takenDown) throw new HttpError(403, 'taken_down');
     if (change && latest?.headRev === baseRev) {
       throw new HttpError(409, latest.folderRevision === deck.folderRevision ? 'conflict' : 'folder_changed');

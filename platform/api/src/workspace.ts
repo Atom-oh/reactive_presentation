@@ -60,10 +60,12 @@ export async function workspace({ caller }: RouteContext): Promise<RouteResult> 
     .filter(d => caller.isAdmin || (canEdit(d, caller) && (!d.customer || canPublish)))
     .map(d => ({
       slug: d.slug, title: d.title, headRev: d.headRev, customer: d.customer, takenDown: d.takenDown,
+      unreleased: d.unreleased,
       folderId: d.folderId, folderRevision: d.folderRevision,
       editable: canEdit(d, caller), owned: d.ownerSub === caller.sub,
     }));
-  return { status: 200, body: { drafts, decks, canPublish, folders: canPublish ? await listFolders() : [] } };
+  // `unreleasedDecks`: POST /decks takes `unreleased` here. An older API ignores the field and makes a public deck.
+  return { status: 200, body: { drafts, decks, canPublish, unreleasedDecks: true, folders: canPublish ? await listFolders() : [] } };
 }
 
 export async function getDraft(ctx: RouteContext): Promise<RouteResult> {
@@ -212,14 +214,15 @@ export async function preview(ctx: RouteContext): Promise<RouteResult> {
 
 function target(ctx: RouteContext) {
   if (!canPublishAtAll(ctx.caller, process.env.PUBLISHER_GROUP)) throw forbidden();
-  const { customer, baseRev, requestId, folderId, folderRevision } = objectBody(ctx.body);
+  const { customer, baseRev, requestId, folderId, folderRevision, unreleased } = objectBody(ctx.body);
   if (customer !== null && (typeof customer !== 'string' || !validateSlug(customer).ok)) throw badRequest();
   if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 0 ||
       typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) {
     throw badRequest();
   }
   if (customer && (folderId !== undefined || folderRevision !== undefined)) throw badRequest();
-  return { customer: customer ?? undefined, baseRev, requestId, folderId, folderRevision };
+  // commitVersion checks `unreleased`: the caller saw a deck that is not public and expects it to stay so.
+  return { customer: customer ?? undefined, baseRev, requestId, folderId, folderRevision, unreleased };
 }
 
 export async function previewPath(ctx: RouteContext): Promise<RouteResult> {
@@ -282,7 +285,7 @@ export async function publishDraft(ctx: RouteContext): Promise<RouteResult> {
   const { slug, title } = draft;
   const deck = await getDeck(slug);
   if (!deck) {
-    if (destination.baseRev !== 0) throw conflict();
+    if (destination.baseRev !== 0 || destination.unreleased !== undefined) throw conflict();
     if (destination.folderId !== undefined || destination.folderRevision !== undefined) {
       if (destination.folderRevision !== 0 || destination.folderId === undefined) throw badRequest();
       if (destination.folderId !== null) await lookupFolder(destination.folderId);

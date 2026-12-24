@@ -194,6 +194,23 @@ class PublishExistingDeckTest(Base):
         self.assertEqual(rev, 2)
         self.assertEqual([c[1] for c in self.api.calls if c[1].endswith('/files?rev=1')], ['/api/v1/decks/deck-a/files?rev=1'])
 
+    def test_an_unreleased_deck_says_that_its_url_is_not_open_yet(self):
+        self.api.decks['deck-a']['unreleased'] = True
+        for body in (DECK['01-intro.html'], b'v2'):  # no changes, then a new version
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                publish.publish(self.api, self.folder(dict(DECK, **{'01-intro.html': body})), 'deck-a')
+            self.assertIn('Not public yet', out.getvalue())
+        commits = [c[2] for c in self.api.calls if c[0] == 'POST' and c[1].endswith('/versions')]
+        self.assertEqual([c.get('unreleased') for c in commits], [True])
+
+    def test_a_deck_released_meanwhile_is_not_updated_as_a_private_one(self):
+        self.api.decks['deck-a']['unreleased'] = True
+        self.api.commit_errors = [ApiError(409, 'released', {'code': 'released'})]
+        with self.assertRaises(publish.CommandExit) as cm:
+            publish.publish(self.api, self.folder(dict(DECK, **{'01-intro.html': b'v2'})), 'deck-a')
+        self.assertIn('nothing was published', str(cm.exception))
+
     def test_stale_base_exits_4_with_the_head_rev(self):
         self.api.commit_errors = [ApiError(409, 'stale_base', {'code': 'stale_base', 'headRev': 7})]
         with self.assertRaises(publish.CommandExit) as cm:

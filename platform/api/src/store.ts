@@ -35,6 +35,13 @@ export type DeckItem = {
   createdAt: string;
   updatedAt: string;
   takenDown?: boolean;
+  /**
+   * Published but not public yet: no edge route and no listing until the owner releases it. Set only when the
+   * deck is created, so no version of it is ever live before that. Not the Markdown drafts of TABLE_DRAFTS.
+   */
+  unreleased?: boolean;
+  /** The version that was released. Earlier ones were private and stay so for everyone without privileges. */
+  releasedRev?: number;
   deleted?: boolean;
 };
 
@@ -94,6 +101,18 @@ export const DECK_NOT_DELETED: DeckCondition = {
 export const DECK_NOT_TAKEN_DOWN: DeckCondition = {
   expression: '(attribute_not_exists(#cTakenDown) OR #cTakenDown <> :cTrue)',
   names: { '#cTakenDown': 'takenDown' },
+  values: { ':cTrue': true },
+};
+
+export const DECK_RELEASED: DeckCondition = {
+  expression: '(attribute_not_exists(#cUnreleased) OR #cUnreleased <> :cTrue)',
+  names: { '#cUnreleased': 'unreleased' },
+  values: { ':cTrue': true },
+};
+
+const DECK_UNRELEASED: DeckCondition = {
+  expression: '#cUnreleased = :cTrue',
+  names: { '#cUnreleased': 'unreleased' },
   values: { ':cTrue': true },
 };
 
@@ -197,12 +216,12 @@ async function scanDecks(filter: DeckCondition): Promise<DeckItem[]> {
   return out;
 }
 
-/** Live decks: not taken down and not deleted. */
+/** Live decks: released, not taken down and not deleted. */
 export function listDecks(): Promise<DeckItem[]> {
-  return scanDecks(allOf(DECK_NOT_TAKEN_DOWN, DECK_NOT_DELETED));
+  return scanDecks(allOf(DECK_NOT_TAKEN_DOWN, DECK_NOT_DELETED, DECK_RELEASED));
 }
 
-/** Every deck that is not deleted, taken-down ones included. */
+/** Every deck that is not deleted, taken-down and unreleased ones included. */
 export function listUndeletedDecks(): Promise<DeckItem[]> {
   return scanDecks(DECK_NOT_DELETED);
 }
@@ -303,14 +322,18 @@ export async function commitFirst(version: VersionItem, initial: FirstPublicatio
 
 /**
  * Records `version` and moves the deck head to it in one transaction, only if the head is still
- * `version.rev - 1` and the deck is live. Returns false when that guard fails.
+ * `version.rev - 1` and the deck is live (with `unreleased`: and still not released). Returns false when that
+ * guard fails.
  */
-export async function commitHead(version: VersionItem, titleOverride?: string, change?: FolderChange): Promise<boolean> {
+export async function commitHead(
+  version: VersionItem, titleOverride?: string, change?: FolderChange, unreleased = false,
+): Promise<boolean> {
   const guard = allOf(
     headRevIs(version.rev - 1),
     DECK_NOT_DELETED,
     DECK_NOT_TAKEN_DOWN,
     ...(change ? [change.guard] : []),
+    ...(unreleased ? [DECK_UNRELEASED] : []),
   );
   let folderUpdate = '';
   if (change) {

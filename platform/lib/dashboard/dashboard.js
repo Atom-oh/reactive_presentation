@@ -174,10 +174,13 @@ on('newTopic', newTopic);
 on('createTopic', newTopic);
 $('topicFilter').onchange = renderDecks;
 
+// Only a live deck has an address that opens. An unreleased one is made public from Remarp for Mac.
+const isLive = deck => !!deck.headRev && !deck.takenDown && !deck.unreleased;
+
 function renderDecks() {
   const filter = $('topicTools').hidden ? '*' : $('topicFilter').value;
   $('topicLink').hidden = !filter || filter === '*' || !workspace.decks.some(
-    d => d.folderId === filter && !d.customer && d.headRev && !d.takenDown
+    d => d.folderId === filter && !d.customer && isLive(d)
   );
   $('topicLink').href = baseUrl + '/?folder=' + encodeURIComponent(filter);
   $('decks').replaceChildren();
@@ -188,6 +191,7 @@ function renderDecks() {
     const topic = workspace.folders?.find(item => item.id === deck.folderId);
     const scope = topic && !deck.customer ? '공개 / ' + topic.name : audience(deck.customer);
     const [state, status] = deck.takenDown ? ['게시 중단', 'withdrawn']
+      : deck.unreleased ? ['비공개', 'pending']
       : deck.headRev ? [scope, 'published'] : ['게시 대기', 'pending'];
     card(deck.editable ? 'decks' : 'managed', role + ' / ' + state, deck.title,
       '/' + deck.slug + ' / 버전 ' + deck.headRev, () => historyView(deck.slug), status);
@@ -342,7 +346,7 @@ function confirmDeletion(deck, button) {
   $('deleteTitle').textContent = deck.title;
   $('deleteAddress').textContent = deckPath(deck.slug, deck.customer);
   $('deleteScope').textContent = '공개 범위 / ' + audience(deck.customer) +
-    (deck.takenDown ? ' (게시 중단)' : '') + ' / 버전 ' + deck.headRev;
+    (deck.takenDown ? ' (게시 중단)' : deck.unreleased ? ' (비공개)' : '') + ' / 버전 ' + deck.headRev;
   $('cancelDelete').onclick = () => dialog.close();
   $('confirmDelete').onclick = () => {
     if (!dialog.open) return;
@@ -416,7 +420,7 @@ async function deletePublished(deck, button) {
       return;
     }
     const latest = await api(path);
-    const fields = ['slug', 'ownerSub', 'headRev', 'headVid', 'title', 'customer', 'takenDown', 'folderId', 'updatedAt'];
+    const fields = ['slug', 'ownerSub', 'headRev', 'headVid', 'title', 'customer', 'takenDown', 'unreleased', 'folderId', 'updatedAt'];
     if (!button.isConnected || $('history').hidden || !canDelete(account, latest) ||
         fields.some(key => latest[key] !== deck[key])) {
       throw new Error('자료 또는 권한이 변경되었습니다. 목록에서 다시 선택하세요.');
@@ -464,7 +468,12 @@ async function historyView(slug) {
   link.rel = 'noopener noreferrer';
   link.target = '_blank';
   link.textContent = (deck.customer ? '고객용 ' : '전체 공개 ') + link.pathname + ' ↗';
-  if (!deck.takenDown && deck.headRev) $('deckActions').append(link);
+  if (isLive(deck)) $('deckActions').append(link);
+  else if (deck.unreleased) {
+    const note = document.createElement('span');
+    note.textContent = '비공개 / 소유자, 편집자와 관리자만 봅니다. 공개는 소유자가 Remarp Mac 앱에서 합니다.';
+    $('deckActions').append(note);
+  }
   if (workspace.folders && workspace.canPublish && info?.editable && deck.headRev && !deck.customer && !deck.takenDown) {
     const select = document.createElement('select');
     select.setAttribute('aria-label', '공개 폴더');
@@ -607,14 +616,14 @@ function renderBrowser() {
   for (const deck of workspace.decks) {
     if ((deck.customer ?? null) !== folder) continue;
     if (!$('topicChoice').hidden && (deck.folderId ?? '') !== publishing.topic) continue;
-    const live = deck.headRev && !deck.takenDown;
+    const live = isLive(deck);
     const row = document.createElement(live ? 'a' : 'p');
     if (live) {
       row.href = deckPath(deck.slug, folder);
       row.target = '_blank';
       row.rel = 'noopener noreferrer';
     }
-    const state = deck.takenDown ? '게시 중단' : live ? '버전 ' + deck.headRev + ' ↗' : '게시 대기';
+    const state = deck.takenDown ? '게시 중단' : deck.unreleased ? '비공개' : live ? '버전 ' + deck.headRev + ' ↗' : '게시 대기';
     row.textContent = (deck.slug === slug ? '갱신 대상 / ' : '') + deck.title + ' / ' + deck.slug + ' / ' + state;
     entries.append(row);
   }
@@ -626,10 +635,13 @@ function confirmPublish(slug, customer, existing, rev) {
   $('confirmation').hidden = false;
   $('scope').textContent = $('topicChoice').hidden ? audience(customer) : $('publishTopic').selectedOptions[0].text;
   $('path').textContent = deckPath(slug, customer);
-  $('warning').textContent = (customer ? '고객 비밀번호로 열람합니다.' : '누구나 열람할 수 있습니다.') +
+  $('warning').textContent = (existing?.unreleased ? '비공개 자료입니다. 소유자가 공개하기 전에는 주소가 열리지 않습니다.'
+    : customer ? '고객 비밀번호로 열람합니다.' : '누구나 열람할 수 있습니다.') +
     (existing ? ' 기존 자료 “' + existing.title + '” 전체를 새 버전으로 교체합니다.' : '');
   const path = rev ? 'decks/' + slug + '/restore' : 'drafts/' + slug + '/publish';
   const request = { customer, rev, revision, baseRev: existing?.headRev || 0, requestId: crypto.randomUUID() };
+  // Refused when the owner released the deck after this page was read.
+  if (existing?.unreleased) request.unreleased = true;
   if (!$('topicChoice').hidden && (existing?.folderId ?? '') !== publishing.topic) {
     request.folderId = publishing.topic || null;
     request.folderRevision = existing?.folderRevision ?? 0;

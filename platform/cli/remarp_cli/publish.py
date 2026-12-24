@@ -106,16 +106,18 @@ def upload_missing(api: Any, uploads_path: str, files: Sequence[manifest.Scanned
 
 
 def _commit(api: Any, slug: str, base_rev: int, files: Sequence[manifest.ScannedFile],
-            request_id: Optional[str]) -> dict:
+            request_id: Optional[str], unreleased: bool = False) -> dict:
     rid = request_id or str(uuid.uuid4())
     body_files = [{'path': f.path, 'sha256': f.sha256} for f in files]
+    # Refused when the owner released the deck after it was read, so a private version never goes live by surprise.
+    guard = {'unreleased': True} if unreleased else {}
     stale_retries = 0
     transport_retries = 0
     fresh_id_used = False
     while True:
         try:
             return api.post(deck_path(slug, '/versions'),
-                            {'baseRev': base_rev, 'requestId': rid, 'files': body_files}) or {}
+                            {'baseRev': base_rev, 'requestId': rid, 'files': body_files, **guard}) or {}
         except ApiError as e:
             if e.status == 409 and e.code == 'stale_base':
                 head = e.body.get('headRev') if isinstance(e.body, dict) else None
@@ -127,6 +129,9 @@ def _commit(api: Any, slug: str, base_rev: int, files: Sequence[manifest.Scanned
                                   'Pull the head (remarp pull %s) and reapply your changes.'
                                   % (slug, head if head is not None else '?', base_rev, slug),
                                   EXIT_STALE_BASE) from e
+            if e.status == 409 and e.code == 'released':
+                raise CommandExit('%s: its owner released the deck in the meantime; nothing was published. Publish '
+                                  'again to update the live deck.' % slug, EXIT_STALE_BASE) from e
             if e.status == 409 and e.code == 'vid_collision' and not fresh_id_used:
                 fresh_id_used = True
                 rid = str(uuid.uuid4())
@@ -159,6 +164,11 @@ def _create_deck(api: Any, slug: str, title: str, customer: Optional[str]) -> di
 def deck_url(api: Any, slug: str, customer: Optional[str]) -> str:
     prefix = '/%s' % customer if customer else ''
     return '%s%s/%s/' % (api.session.base_url, prefix, slug)
+
+
+def _note_unreleased(deck: dict) -> None:
+    if deck.get('unreleased'):
+        print('Not public yet: the URL answers 404 until the owner releases the deck in Remarp for Mac.')
 
 
 def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = False,
@@ -214,6 +224,7 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
         if local == head and not refresh_viewer:
             print('%s: no changes (rev %d)' % (slug, head_rev))
             print('URL: %s' % url)
+            _note_unreleased(deck)
             if write_state:
                 _write_state(folder, slug, head_rev, head_vid)
             return head_rev
@@ -226,10 +237,11 @@ def publish(api: Any, folder: Path, slug: str, allow_common_changes: bool = Fals
                 EXIT_COMMON_CHANGED)
 
     sent = upload_missing(api, deck_path(slug, '/uploads'), files)
-    result = _commit(api, slug, head_rev, files, request_id)
+    result = _commit(api, slug, head_rev, files, request_id, bool(deck.get('unreleased')))
     rev = int(result.get('rev') or 0)
     print('Published %s rev %d (%d files, %d uploaded)' % (slug, rev, len(files), sent))
     print('URL: %s' % url)
+    _note_unreleased(deck)
     if write_state:
         _write_state(folder, slug, rev, result.get('vid'))
     return rev

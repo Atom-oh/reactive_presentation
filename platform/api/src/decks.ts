@@ -6,7 +6,7 @@ import { canPublishAtAll } from './auth.js';
 import { cognito, s3 } from './aws-clients.js';
 import { isCustomerValue } from './customer.js';
 import { reconcileRoute } from './deck-route.js';
-import { canEdit, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound, staleBase } from './deck-access.js';
+import { canEdit, canReadVersion, forbidden, isOwner, isPrivileged, loadDeck, loadVisibleDeck, notFound, staleBase } from './deck-access.js';
 import type { EdgeMap } from './edge-map.js';
 import { requiredEnv } from './env.js';
 import { HttpError } from './http-error.js';
@@ -18,6 +18,7 @@ import { validateSlug } from './slug.js';
 import {
   allOf,
   DECK_NOT_DELETED,
+  DECK_NOT_TAKEN_DOWN,
   editorsUnchanged,
   getDeck,
   getVersion,
@@ -65,6 +66,7 @@ export async function prepareDeck({ caller, body, deps }: RouteContext): Promise
   const b = objectBody(body);
   if (typeof b.slug !== 'string') throw badRequest('slug is required');
   if (b.title !== undefined && typeof b.title !== 'string') throw badRequest('title must be a string');
+  if (b.unreleased !== undefined && typeof b.unreleased !== 'boolean') throw badRequest('unreleased must be a boolean');
   const check = validateSlug(b.slug);
   if (!check.ok) throw new HttpError(400, check.reason === 'reserved' ? 'reserved' : 'invalid_slug');
   if (isCustomerValue(await deps.edgeMap.get(b.slug))) throw new HttpError(400, 'reserved');
@@ -85,6 +87,7 @@ export async function prepareDeck({ caller, body, deps }: RouteContext): Promise
     createdAt: now,
     updatedAt: now,
     ...(customer === undefined ? {} : { customer }),
+    ...(b.unreleased ? { unreleased: true } : {}),
   };
   return item;
 }
@@ -97,7 +100,7 @@ export async function createDeck(ctx: RouteContext): Promise<RouteResult> {
 
 export async function getDeckDetail({ caller, params }: RouteContext): Promise<RouteResult> {
   const deck = await loadVisibleDeck(params.slug, caller);
-  const versions = await listVersions(deck.slug);
+  const versions = (await listVersions(deck.slug)).filter(({ rev }) => canReadVersion(deck, caller, rev));
   return {
     status: 200,
     body: { ...deckView(deck, isPrivileged(deck, caller)), versions: versions.map(({ rev, createdAt }) => ({ rev, createdAt })) },
@@ -113,7 +116,7 @@ export async function getDeckFiles({ caller, params, query }: RouteContext): Pro
   } else if (rev === 0) {
     throw new HttpError(404, 'no_versions');
   }
-  const version = await getVersion(deck.slug, rev);
+  const version = canReadVersion(deck, caller, rev) ? await getVersion(deck.slug, rev) : null;
   if (!version) throw notFound();
 
   const bucket = requiredEnv('BUCKET');
@@ -263,4 +266,28 @@ export async function takedownDeck({ caller, params, body, deps }: RouteContext)
   await reconcileRoute(deck.slug, deps);
   await publishListings(deps.edgeMap);
   return { status: 200, body: { slug: deck.slug, takenDown: b.hidden } };
+}
+
+/**
+ * Makes an unreleased deck live at the address and audience it was created with. One way: nothing makes a released
+ * deck unreleased again. `baseRev` is the version the owner looked at, so a newer one is never released unseen.
+ * Repeating it reconciles again, so a retry finishes a failed KVS or listing step.
+ */
+export async function releaseDeck({ caller, params, body, deps }: RouteContext): Promise<RouteResult> {
+  const { baseRev } = objectBody(body);
+  if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 1) throw badRequest('invalid baseRev');
+  let deck = await loadVisibleDeck(params.slug, caller);
+  if (!isOwner(deck, caller) || !canPublishAtAll(caller, process.env.PUBLISHER_GROUP)) throw forbidden();
+  if (deck.takenDown) throw new HttpError(403, 'taken_down');
+  if (deck.headRev !== baseRev) throw staleBase(deck.headRev);
+  if (deck.unreleased) {
+    deck = await updateDeck(
+      deck.slug,
+      { unreleased: false, releasedRev: baseRev, updatedAt: new Date().toISOString() },
+      allOf(DECK_NOT_DELETED, DECK_NOT_TAKEN_DOWN, headRevIs(baseRev)),
+    );
+  }
+  await reconcileRoute(deck.slug, deps);
+  await publishListings(deps.edgeMap);
+  return { status: 200, body: deckView(deck, true) };
 }

@@ -15,7 +15,7 @@ def classify(api, apply=False):
     for slug in SLUGS:
         deck = decks.get(slug)
         if (not deck or not deck.get('editable') or deck.get('customer') or
-                deck.get('takenDown') or not deck.get('headRev')):
+                deck.get('takenDown') or deck.get('unreleased') or not deck.get('headRev')):
             raise CliError(f'{slug} must be an editable, live public deck.')
         if deck.get('folderId') not in (None, 'claude'):
             raise CliError(f'{slug} is already classified elsewhere.')

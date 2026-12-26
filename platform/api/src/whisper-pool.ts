@@ -8,7 +8,8 @@ import { errorName } from './translation-usage.js';
  * - starting: a host is on its way
  * - asleep: no host runs
  * - busy: every host is full or already has a Remarp user
- * - unavailable: TTOBAK holds the group at zero, for example during a rollout
+ * - unavailable: TTOBAK holds the group at zero, for example during a rollout, or it is at its maximum with no
+ *   host that works
  */
 export type PoolState = 'ready' | 'starting' | 'asleep' | 'busy' | 'unavailable';
 export type Pool = { group: string; policy: string; url: string };
@@ -23,10 +24,11 @@ let scaling: AutoScalingClient | undefined;
 let balancing: ElasticLoadBalancingV2Client | undefined;
 
 /**
- * Reads the pool the way TTOBAK's own API does: a host that is up answers its health check with 200 while it has
- * room and with 503 when it is full. Each host takes one Remarp user, and nothing tells which hosts have one. So the
- * caller's turn comes when more hosts have room than users asked `ahead`: that can start a host too many, but never
- * sends the caller again and again to a host that refuses. The host itself enforces the limits.
+ * A host that is up answers its health check with 200 while it has room and with 503 when it is full. A host that
+ * fails it any other way has no room and is not on its way, so another one is started beside it. Each host takes one
+ * Remarp user, and nothing tells which hosts have one. So the caller's turn comes when more hosts have room than
+ * users asked `ahead`: that can start a host too many, but never sends the caller again and again to a host that
+ * refuses. The host itself enforces the limits.
  *
  * With `start`, one more host is started when no host has room and none is on its way.
  */
@@ -42,17 +44,24 @@ export async function poolState({ group: name, policy }: Pool, ahead: number, st
 
   let room = 0;
   let full = 0;
+  let broken = 0;
   if (desired > 0) {
     const { TargetHealthDescriptions = [] } = await balancing.send(new DescribeTargetHealthCommand({ TargetGroupArn: targets[0] }), limit);
     for (const { TargetHealth: health } of TargetHealthDescriptions) {
       if (health?.State === 'healthy') room++;
-      else if (health?.State === 'unhealthy' && health.Reason === 'Target.ResponseCodeMismatch') full++;
+      else if (health?.State === 'unhealthy') {
+        // The load balancer gives the status code only in this text.
+        if (health.Reason === 'Target.ResponseCodeMismatch' && health.Description?.includes('[503]')) full++;
+        else broken++;
+      }
     }
   }
+  if (broken) console.error('whisper pool unhealthy hosts', { broken, desired });
   if (ahead < room) return 'ready';
-  if (room + full !== desired) return 'starting';
+  // Fewer or more targets than asked for, or some still in registration or draining.
+  if (room + full + broken !== desired) return 'starting';
   if (max === 0) return 'unavailable';
-  if (desired >= max) return 'busy';
+  if (desired >= max) return room + full ? 'busy' : 'unavailable';
   if (!start) return desired > 0 ? 'busy' : 'asleep';
   try {
     // A fixed +1 step that respects the group's cooldown and maximum: requests at the same time start one host.

@@ -460,7 +460,7 @@ describe('Whisper on the GPU pool', () => {
   const wake = (id: string, sub?: string) => call('POST', `/sessions/${id}/whisper`, undefined, sub);
   const look = (id: string, sub?: string) => call('GET', `/sessions/${id}/whisper`, undefined, sub);
   const open = async (sub?: string): Promise<string> => (await start(sub)).json.id;
-  const hosts = (desired: number, states: ('room' | 'full' | 'initial' | 'draining' | 'broken')[] = [], max = 3) => {
+  const hosts = (desired: number, states: ('room' | 'full' | 'error' | 'initial' | 'draining' | 'broken')[] = [], max = 3) => {
     scaling.on(DescribeAutoScalingGroupsCommand).resolves({
       AutoScalingGroups: [{ DesiredCapacity: desired, MaxSize: max, TargetGroupARNs: ['tg'] } as any],
     });
@@ -468,7 +468,8 @@ describe('Whisper on the GPU pool', () => {
       TargetHealthDescriptions: states.map((s) => ({
         TargetHealth: {
           room: { State: 'healthy' as const },
-          full: { State: 'unhealthy' as const, Reason: 'Target.ResponseCodeMismatch' as const },
+          full: { State: 'unhealthy' as const, Reason: 'Target.ResponseCodeMismatch' as const, Description: 'Health checks failed with these codes: [503]' },
+          error: { State: 'unhealthy' as const, Reason: 'Target.ResponseCodeMismatch' as const, Description: 'Health checks failed with these codes: [500]' },
           initial: { State: 'initial' as const },
           draining: { State: 'draining' as const },
           broken: { State: 'unhealthy' as const, Reason: 'Target.Timeout' as const },
@@ -526,7 +527,7 @@ describe('Whisper on the GPU pool', () => {
     expect(started()).toEqual([]);
     expect((await wake(id)).json).toEqual({ state: 'starting', retryAfter: 5 });
     expect(started()).toEqual([{ AutoScalingGroupName: 'pool', PolicyName: 'wake', HonorCooldown: true }]);
-    for (const state of [[], ['initial'], ['broken'], ['draining']] as const) {
+    for (const state of [[], ['initial'], ['draining']] as const) {
       hosts(1, [...state]);
       expect((await wake(id)).json.state).toBe('starting');
     }
@@ -550,6 +551,31 @@ describe('Whisper on the GPU pool', () => {
     expect((await wake(id)).json).toEqual({ state: 'unavailable', retryAfter: 300 });
     expect(started()).toHaveLength(1);
   });
+
+  it.each([['broken', 'that does not answer its health check'], ['error', 'that answers it with another code than 503']] as const)(
+    'starts another host beside a %s host, one %s, and does not call it full', async (state, _how) => {
+      const id = await open();
+      hosts(1, [state]);
+      expect((await look(id)).json).toEqual({ state: 'busy', retryAfter: 60 });
+      expect(started()).toHaveLength(0);
+      expect((await wake(id)).json).toEqual({ state: 'starting', retryAfter: 5 });
+      expect(started()).toHaveLength(1);
+      // The new host is on its way: no further one.
+      for (const next of [[state], [state, 'initial']] as const) {
+        hosts(2, [...next]);
+        expect((await wake(id)).json.state).toBe('starting');
+      }
+      expect(started()).toHaveLength(1);
+      hosts(2, [state, 'room']);
+      expect((await look(id)).json).toEqual(URL_READY);
+      // At the maximum, a pool with nothing but such hosts is not busy but out of order.
+      hosts(3, [state, state, state]);
+      expect((await wake(id)).json).toEqual({ state: 'unavailable', retryAfter: 300 });
+      hosts(3, [state, 'full', 'full']);
+      expect((await wake(id)).json.state).toBe('busy');
+      expect(started()).toHaveLength(1);
+      expect(logs()).toContain('whisper pool unhealthy hosts');
+    });
 
   it('gives each host to one Remarp user, in the order they asked', async () => {
     const [a, b] = [await open('alice'), await open('bob')];

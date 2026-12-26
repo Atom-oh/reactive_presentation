@@ -4,6 +4,6 @@
     "remoteRelayStage": "enforce",
     "remoteRelayBackend": "alb-only",
     "pptxImport": "true",
-    "liveWhisper": "prepare"
+    "liveWhisper": "true"
   }
 }
